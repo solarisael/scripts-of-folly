@@ -21,7 +21,9 @@ import { visible_clip } from "./visibility.js";
 // pixels, so one pass draws all of them and the frame waits for the GPU once.
 // A batch stays within MAX_ATLAS_PIXELS on each side (the WebGL2 leg's safe
 // texture size); more effects start another batch. An effect larger than
-// that gets a batch of its own, as before.
+// that gets a batch of its own, as before. A batch draws into the top left of
+// the canvas, and the canvas only grows: the visible and due effects change
+// while the page scrolls, and a new size of the canvas is a new backing.
 const MAX_ATLAS_PIXELS = 4096;
 const ATLAS_GAP = 2;
 
@@ -197,7 +199,7 @@ export function create_frame_loop({
     for (const [scale, group] of by_scale) {
       const density = dpr * scale;
       for (const batch of pack_atlas(group, density)) {
-        lifecycle.renderer.resize(
+        lifecycle.renderer.fit(
           batch.width / density,
           batch.height / density,
           dpr,

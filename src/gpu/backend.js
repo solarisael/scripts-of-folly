@@ -205,6 +205,9 @@ export async function create_gpu_backend(
   // The shader keeps the real dpr, so a lower scale changes only the pixel
   // count, not the look.
   let current_density = 1;
+  // The part of the surface that the next render draws into, from its top
+  // left, in device pixels. `fit` leaves the surface larger than this part.
+  let current_extent = current_size;
   let canvas_surface;
   let unsubscribe_error;
   let unsubscribe_uncaptured = () => {};
@@ -305,25 +308,44 @@ export async function create_gpu_backend(
     if (!idle_draws.get("text")?.length) give_draw("text", make_draw("text"));
   };
 
-  // `scale` (0 to 1) renders the surface with fewer pixels than the dpr asks.
-  const resize = (width, height, dpr = 1, scale = 1) => {
-    if (disposed) return;
-
+  // Sets the density and the extent of the next render: `width` x `height`
+  // CSS pixels. `scale` (0 to 1) renders with fewer pixels than the dpr asks.
+  const set_extent = (width, height, dpr, scale) => {
     current_dpr = Math.max(1, finite(dpr, 1));
     current_density =
       current_dpr * Math.min(1, Math.max(0.1, finite(scale, 1)));
-    const next_size = [
+    current_extent = [
       Math.max(1, Math.round(finite(width, current_size[0]) * current_density)),
       Math.max(
         1,
         Math.round(finite(height, current_size[1]) * current_density),
       ),
     ];
-
+  };
+  const resize_surface = (next_size) => {
     if (next_size[0] === current_size[0] && next_size[1] === current_size[1])
       return;
     canvas_surface.resize(next_size);
     current_size = next_size;
+  };
+
+  // The surface takes the size, and the next render fills it.
+  const resize = (width, height, dpr = 1, scale = 1) => {
+    if (disposed) return;
+    set_extent(width, height, dpr, scale);
+    resize_surface(current_extent);
+  };
+
+  // The next render fills the top left `width` x `height` of the surface.
+  // The surface only grows to hold it, so the batches of a shared atlas
+  // reallocate nothing when their size changes from frame to frame.
+  const fit = (width, height, dpr = 1, scale = 1) => {
+    if (disposed) return;
+    set_extent(width, height, dpr, scale);
+    resize_surface([
+      Math.max(current_size[0], current_extent[0]),
+      Math.max(current_size[1], current_extent[1]),
+    ]);
   };
 
   const prepare = async (
@@ -461,11 +483,14 @@ export async function create_gpu_backend(
 
   const render = async (entries = [], time_seconds = 0) => {
     if (disposed || !is_alive()) return;
+    const [width, height] = current_extent;
     const viewport = {
-      width: current_size[0] / current_density,
-      height: current_size[1] / current_density,
+      width: width / current_density,
+      height: height / current_density,
       dpr: current_dpr,
     };
+    // The draws map their CSS rects onto the extent, not onto the surface.
+    const area = { x: 0, y: 0, width, height };
     const live = entries.filter(
       (entry) =>
         entry?.handle && !entry.handle.disposed && handles.has(entry.handle),
@@ -473,7 +498,7 @@ export async function create_gpu_backend(
     api.frame(gpu, (current_frame) => {
       if (!timer || !live.length) {
         current_frame.pass(
-          { target: canvas_surface, clear: [0, 0, 0, 0] },
+          { target: canvas_surface, clear: [0, 0, 0, 0], viewport: area },
           (pass) => {
             for (const entry of live) {
               update_values(entry.handle, entry, time_seconds, viewport);
@@ -490,6 +515,7 @@ export async function create_gpu_backend(
             target: canvas_surface,
             // The first pass clears the atlas; the others keep it.
             clear: index === 0 ? [0, 0, 0, 0] : false,
+            viewport: area,
             timer: span_of(entry.handle),
           },
           (pass) => pass.draw(entry.handle.drawable),
@@ -521,6 +547,7 @@ export async function create_gpu_backend(
     timed: Boolean(timer),
     gpu,
     resize,
+    fit,
     prepare,
     render,
     warm,

@@ -61,7 +61,7 @@ function make_page({ reduced_motion }) {
     dead: false,
     renderer: {
       canvas: {},
-      resize() {},
+      fit() {},
       render(entries) {
         renders.push(entries.length);
         return new Promise((resolve) => (release = resolve));

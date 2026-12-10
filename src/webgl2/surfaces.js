@@ -1,10 +1,11 @@
 // Targets, surfaces and frame for the WebGL2 leg.
 //
 // A surface renders into its own framebuffer. After the frame callback
-// returns, frame() presents the touched surfaces together: blit each surface
-// (flipped) into its own rows of the hidden canvas, take the hidden canvas as
-// one bitmap, then copy each surface from the bitmap with a 2d drawImage. A
-// surface canvas must not hold another context already.
+// returns, frame() presents the touched surfaces together: blit the part of
+// each surface that the frame drew (flipped) into its own rows of the hidden
+// canvas, take the hidden canvas as one bitmap, then copy each part from the
+// bitmap with a 2d drawImage. A surface canvas must not hold another context
+// already.
 
 import { allocate_texture, create_texture } from "./textures.js";
 import { encode } from "./programs.js";
@@ -88,11 +89,12 @@ const open_presenter = (canvas) => {
 // one surface is taller.
 const PAGE_ROWS = 4096;
 
-const pages_of = (surfaces) => {
+// `drawn` holds [surface, [width, height]]: the top-left part of each surface
+// that the frame drew.
+const pages_of = (drawn) => {
   const pages = [];
   let page = null;
-  for (const surface of surfaces) {
-    const [width, height] = surface.size;
+  for (const [surface, [width, height]] of drawn) {
     if (!page || page.height + height > PAGE_ROWS) {
       page = { width: 0, height: 0, rows: [] };
       pages.push(page);
@@ -104,10 +106,10 @@ const pages_of = (surfaces) => {
   return pages;
 };
 
-const present = (gpu, surfaces) => {
+const present = (gpu, drawn) => {
   const { gl, canvas: hidden } = gpu;
   if (gl.isContextLost()) return;
-  for (const page of pages_of(surfaces)) {
+  for (const page of pages_of(drawn)) {
     if (hidden.width < page.width) hidden.width = page.width;
     if (hidden.height < page.height) hidden.height = page.height;
     gl.colorMask(true, true, true, true);
@@ -206,11 +208,20 @@ export const surface = (gpu, canvas, options = {}) => {
   return surface;
 };
 
-const open_pass = (gpu, target, clear) => {
-  const { gl } = gpu;
+// The part of `target` that a pass draws into: its viewport, or all of it.
+// Rows grow downward in every target here, as on WebGPU, so a viewport keeps
+// its numbers.
+const pass_area = (target, viewport) => {
   const [width, height] = target.size;
+  if (!viewport) return { x: 0, y: 0, width, height };
+  const { x = 0, y = 0 } = viewport;
+  return { x, y, width: viewport.width, height: viewport.height };
+};
+
+const open_pass = (gpu, target, clear, area) => {
+  const { gl } = gpu;
   gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-  gl.viewport(0, 0, width, height);
+  gl.viewport(area.x, area.y, area.width, area.height);
   if (clear === false) return;
   gl.colorMask(true, true, true, true);
   gl.clearBufferfv(
@@ -222,10 +233,22 @@ const open_pass = (gpu, target, clear) => {
   );
 };
 
+// Keeps the top-left part of `surface` that the passes of a frame draw into.
+const touch = (touched, surface, area) => {
+  const [width, height] = surface.size;
+  const [drawn_width, drawn_height] = touched.get(surface) ?? [0, 0];
+  touched.set(surface, [
+    Math.max(drawn_width, Math.min(width, Math.ceil(area.x + area.width))),
+    Math.max(drawn_height, Math.min(height, Math.ceil(area.y + area.height))),
+  ]);
+};
+
+const PASS_OPTIONS = new Set(["target", "clear", "viewport"]);
+
 const pass_options = (target_or_options) => {
   if (target_or_options.framebuffer) return { target: target_or_options };
   const extra = Object.keys(target_or_options).filter(
-    (key) => key !== "target" && key !== "clear",
+    (key) => !PASS_OPTIONS.has(key),
   );
   if (extra.length) {
     throw new Error(`The WebGL2 leg does not mirror pass options ${extra}.`);
@@ -242,12 +265,17 @@ export const frame = (gpu, body) => {
     if (live.autoResize) apply_auto_resize();
   }
 
-  const touched = new Set();
+  const touched = new Map();
   const current = {
     pass(target_or_options, drawable) {
-      const { target: pass_target, clear } = pass_options(target_or_options);
-      open_pass(gpu, pass_target, clear);
-      if (gpu.surfaces.has(pass_target)) touched.add(pass_target);
+      const {
+        target: pass_target,
+        clear,
+        viewport,
+      } = pass_options(target_or_options);
+      const area = pass_area(pass_target, viewport);
+      open_pass(gpu, pass_target, clear, area);
+      if (gpu.surfaces.has(pass_target)) touch(touched, pass_target, area);
       if (typeof drawable !== "function") {
         encode(drawable);
         return;
@@ -261,7 +289,7 @@ export const frame = (gpu, body) => {
   body(current);
   present(
     gpu,
-    [...touched].filter((live) => gpu.surfaces.has(live)),
+    [...touched].filter(([live]) => gpu.surfaces.has(live)),
   );
   return current;
 };
