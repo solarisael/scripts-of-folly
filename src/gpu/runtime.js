@@ -111,6 +111,8 @@ export function install_gpu_effects({
   let viewport_changed = false;
   let settle_timer = null;
   let resize_frame = null;
+  // The animation frame that the next capture pass of mutations waits for.
+  let capture_frame = null;
   let full_refresh = false;
   // The refresh is idle, running, or running with one more run queued.
   // `schedule_refresh()` owns both values.
@@ -412,6 +414,18 @@ export function install_gpu_effects({
     });
   }
 
+  // Mutations and Pretext layouts of one frame share one capture pass, on
+  // the next animation frame: a pass makes new capture textures for each
+  // target it captures. They do not wait for the settle of a resize: until
+  // its next capture, a presenter shows the old text.
+  function request_capture() {
+    if (capture_frame !== null) return;
+    capture_frame = view.requestAnimationFrame(() => {
+      capture_frame = null;
+      schedule_refresh();
+    });
+  }
+
   // Asks the renderer for a spare draw while the page is idle. The next new
   // capture then does not wait for the shader text.
   function warm_when_idle() {
@@ -482,7 +496,7 @@ export function install_gpu_effects({
       }
     }
 
-    if (changed) schedule_refresh();
+    if (changed) request_capture();
   }
 
   function add_listener(target, name, callback, options) {
@@ -531,6 +545,7 @@ export function install_gpu_effects({
     cleanup.push(() => {
       view.clearTimeout(settle_timer);
       if (resize_frame !== null) view.cancelAnimationFrame(resize_frame);
+      if (capture_frame !== null) view.cancelAnimationFrame(capture_frame);
       resized.clear();
     });
 
@@ -609,7 +624,7 @@ export function install_gpu_effects({
 
     add_listener(document_value, "folly:pretext-layout", (event) => {
       mark_affected(event.detail?.element || event.target);
-      schedule_refresh();
+      request_capture();
     });
 
     add_listener(document_value.fonts, "loadingdone", () => {
