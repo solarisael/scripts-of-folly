@@ -11,14 +11,14 @@ const VISIBLE_STYLE = {
   overflowY: "visible",
 };
 
-function make_item() {
+function make_item(parent = null) {
   const attributes = new Map();
   return {
     target: {
       getAttribute: (name) => attributes.get(name) ?? null,
       setAttribute: (name, value) => attributes.set(name, value),
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20 }),
-      parentElement: null,
+      parentElement: parent,
     },
     names: ["glow"],
     kind: "text",
@@ -38,6 +38,7 @@ function make_page({ reduced_motion }) {
   const frames = [];
   const timers = [];
   const renders = [];
+  const styles_read = [];
   let release = () => {};
   const element = { getAttribute: () => null, clientWidth: 800, clientHeight: 600 };
   const view = {
@@ -46,7 +47,10 @@ function make_page({ reduced_motion }) {
     innerHeight: 600,
     performance: { now: () => 0 },
     matchMedia: () => ({ matches: reduced_motion }),
-    getComputedStyle: () => VISIBLE_STYLE,
+    getComputedStyle: (node) => {
+      styles_read.push(node);
+      return VISIBLE_STYLE;
+    },
     requestAnimationFrame: (callback) => frames.push(callback),
     cancelAnimationFrame() {},
     setTimeout: (callback) => timers.push(callback),
@@ -84,6 +88,7 @@ function make_page({ reduced_motion }) {
     frame,
     items,
     renders,
+    styles_read,
     // Runs the frame that the loop asked for, after the timer that paces it.
     // False when the loop asked for none.
     run_frame() {
@@ -125,4 +130,23 @@ test("reduced motion: an effect added during a frame gets the next frame", async
 
   // The picture is now valid, so reduced motion asks for no more frames.
   expect(page.run_frame()).toBe(false);
+});
+
+test("one frame reads the style of an ancestor that 20 effects share once", async () => {
+  const page = make_page({ reduced_motion: true });
+  const section = { parentElement: null };
+  for (let index = 0; index < 20; index += 1) {
+    const item = make_item(section);
+    page.items.set(item.target, item);
+  }
+
+  page.frame.schedule();
+  expect(page.run_frame()).toBe(true);
+  await page.finish_render();
+  expect(page.renders).toEqual([20]);
+  expect(
+    page.styles_read.filter((element) => element === section),
+  ).toHaveLength(1);
+  // And each target once.
+  expect(page.styles_read).toHaveLength(21);
 });

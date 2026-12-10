@@ -15,7 +15,7 @@ import { LEVELS } from "./budget.js";
 import { PANEL_READY_ATTRIBUTE, TEXT_READY_ATTRIBUTE } from "./markers.js";
 import { effect_dpr, present_tile } from "./presentation.js";
 import { is_element } from "./targets.js";
-import { visible_clip } from "./visibility.js";
+import { create_visible_clip } from "./visibility.js";
 
 // Lays the visible effects out in rows on the one source canvas, in device
 // pixels, so one pass draws all of them and the frame waits for the GPU once.
@@ -164,8 +164,8 @@ export function create_frame_loop({
     animation_frame = view.requestAnimationFrame(draw_frame);
   }
 
-  function item_entry(item) {
-    if (!visible_clip(item, document_value, view)) {
+  function item_entry(item, visible_clip) {
+    if (!visible_clip(item)) {
       restore_target(item.target);
       return null;
     }
@@ -271,8 +271,10 @@ export function create_frame_loop({
       // This frame shows the items as they are now.
       render_dirty = false;
       const entries = [];
+      // One reader for the frame: an ancestor of many effects is read once.
+      const visible_clip = create_visible_clip(document_value, view);
       for (const item of items.values()) {
-        const entry = item_entry(item);
+        const entry = item_entry(item, visible_clip);
         if (entry) entries.push(entry);
       }
       if (!entries.length) {

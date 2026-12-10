@@ -254,6 +254,9 @@ function make_page({ reduced_motion = false } = {}) {
     for (const callback of page.mutation_callbacks)
       callback([{ type: "characterData", target: page.text }]);
   };
+  page.scroll = () => {
+    for (const listener of view_listeners.get("scroll") ?? []) listener();
+  };
   page.install = () =>
     install_gpu_effects({
       root: page.document,
@@ -288,5 +291,29 @@ test("a burst of 10 mutations in one frame gives 1 capture pass", async () => {
   await page.idle();
   expect(page.leg.record.textures).toHaveLength(2);
   expect(page.settled).toBe(2);
+  runtime.dispose();
+});
+
+test("a scroll reads no layout and asks for one frame", async () => {
+  const page = make_page({ reduced_motion: true });
+  const runtime = page.install();
+  await page.idle();
+  // The first frame draws the panel. With reduced motion the loop then stops.
+  page.run_frame();
+  await page.idle();
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.frames.size).toBe(0);
+
+  page.clock = 1000;
+  page.layout_reads = 0;
+  page.scroll();
+  page.scroll();
+  expect(page.layout_reads).toBe(0);
+  expect(page.frames.size).toBe(1);
+
+  // The frame reads the layout to find what is on screen.
+  page.run_frame();
+  await page.idle();
+  expect(page.layout_reads).toBeGreaterThan(0);
   runtime.dispose();
 });
