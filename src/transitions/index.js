@@ -15,6 +15,10 @@
 // `{ draw(frame), dispose() }`. `draw` must cover the line with opaque ink and
 // stay within `width * 2` of it. Until the painter opens, and after it fails,
 // the ring draws a soft band on a 2D canvas.
+//
+// A ring can start before the change exists: `lead(origin)` grows a drop of
+// ink at the origin and holds it there, and the next `run` grows the ring
+// out of that drop. `end_lead()` removes a drop that no change followed.
 export const TRANSITION_MODES = Object.freeze(["ink", "fade", "off"]);
 
 const STYLE_ID = "folly-transition-style";
@@ -25,6 +29,11 @@ const MS_PROPERTY = "--folly-transition-ms";
 const HTMX_BOUND = Symbol.for("scripts-of-folly.transitions.htmx");
 const MAX_PIXEL_RATIO = 2;
 const EMPTY_CLIP = "circle(0px at 50% 50%)";
+// A lead drop grows to this part of the half band in DROP_MS. Its line stays
+// in the dense middle of the band, so the band hides the small circle where
+// the new page first shows when the ring grows out of the drop.
+const DROP_RADIUS = 0.5;
+const DROP_MS = 180;
 
 // One stylesheet for every transition on the page. A class on <html> picks
 // the mode. The ring layer has its own view-transition-name, so the live
@@ -64,6 +73,8 @@ html.folly-transition-fade::view-transition-new(root) {
 
 const ease_in_out = (value) => 0.5 - Math.cos(Math.PI * value) / 2;
 const clamp01 = (value) => Math.min(1, Math.max(0, value));
+const clip_at = (x, y, radius) =>
+  `circle(${radius.toFixed(1)}px at ${x.toFixed(1)}px ${y.toFixed(1)}px)`;
 
 const read_rgb = (document_value, css_color) => {
   const canvas = document_value.createElement("canvas");
@@ -147,8 +158,10 @@ export function create_page_transition({
   let painter = null;
   let opening = null;
   let painter_failed = false;
-  // The running transition: { view_transition, frame }.
+  // The running transition: { view_transition, frame, drop }.
   let current = null;
+  // A lead drop that waits for its change: { ring, started, frame, drawing }.
+  let lead = null;
 
   const resolved_mode = () => {
     if (motion.matches) return "off";
@@ -223,14 +236,41 @@ export function create_page_transition({
     painter?.canvas.removeAttribute(ACTIVE_ATTRIBUTE);
   };
 
-  // The ring at `elapsed_ms`. The line starts at the origin and ends past
+  // A new ring at `origin`, the viewport point [0..1, 0..1].
+  const ring_from = (origin) => {
+    const view_width = view.innerWidth;
+    const view_height = view.innerHeight;
+    const x = clamp01(origin[0]) * view_width;
+    const y = clamp01(origin[1]) * view_height;
+    return {
+      x,
+      y,
+      view_width,
+      view_height,
+      reach: Math.max(
+        Math.hypot(x, y),
+        Math.hypot(view_width - x, y),
+        Math.hypot(x, view_height - y),
+        Math.hypot(view_width - x, view_height - y),
+      ),
+      width: ring_width(view_width, view_height),
+      // Each run starts the ink at a different place in its motion.
+      seconds: Math.random() * 100,
+      // The radius of the line when the page changes: 0, or a lead drop's.
+      start: 0,
+      painter,
+    };
+  };
+
+  // The ring at `elapsed_ms`. The line starts at `ring.start` and ends past
   // the farthest corner by the whole band, so the ink leaves the screen.
   const ring_at = (ring, elapsed_ms) => {
     const progress = clamp01(elapsed_ms / ring_ms);
+    const end = ring.reach + ring.width * 2;
     return {
       x: ring.x,
       y: ring.y,
-      radius: (ring.reach + ring.width * 2) * ease_in_out(progress),
+      radius: ring.start + (end - ring.start) * ease_in_out(progress),
       width: ring.width,
       progress,
       seconds: ring.seconds + elapsed_ms / 1000,
@@ -238,6 +278,14 @@ export function create_page_transition({
       view_height: ring.view_height,
     };
   };
+
+  // The lead drop at `elapsed_ms`: it grows out of the origin, then holds.
+  const drop_at = (ring, elapsed_ms) => ({
+    ...ring_at(ring, 0),
+    radius:
+      ring.width * DROP_RADIUS * (1 - (1 - clamp01(elapsed_ms / DROP_MS)) ** 2),
+    seconds: ring.seconds + elapsed_ms / 1000,
+  });
 
   // Draws with the surface this run started on. A painter that fails mid-run
   // hands the rest of the ring to the 2D band.
@@ -255,9 +303,48 @@ export function create_page_transition({
     soft.draw(frame);
   };
 
-  const play_ring = async (view_transition, ring) => {
+  // Draws the drop on each frame until stop_drop. A WebGPU canvas can lose
+  // its last frame while the page changes under it, so the drop keeps
+  // drawing until the ring that grows out of it draws its first frame.
+  const start_drop = (ring) => {
+    const drop = {
+      ring,
+      started: view.performance.now(),
+      frame: 0,
+      drawing: true,
+    };
+    const step = () => {
+      if (!drop.drawing) return;
+      draw(ring, drop_at(ring, view.performance.now() - drop.started));
+      drop.frame = view.requestAnimationFrame(step);
+    };
+    step();
+    return drop;
+  };
+
+  const stop_drop = (drop) => {
+    if (!drop) return;
+    drop.drawing = false;
+    view.cancelAnimationFrame(drop.frame);
+  };
+
+  const end_lead = () => {
+    if (!lead) return;
+    stop_drop(lead);
+    lead = null;
+    if (!current) clean_up();
+  };
+
+  // The ring of a run that continues `drop`: the line starts at the drop's
+  // radius, and the water moves on from where the drop left it.
+  const continue_drop = (drop) => {
+    const frame = drop_at(drop.ring, view.performance.now() - drop.started);
+    return { ...drop.ring, start: frame.radius, seconds: frame.seconds };
+  };
+
+  const play_ring = async (running, ring) => {
     try {
-      await view_transition.ready;
+      await running.view_transition.ready;
     } catch {
       // Not an error to handle here: the update failed or a newer transition
       // skipped this one, the page shows its final state, and run() reports
@@ -273,16 +360,17 @@ export function create_page_transition({
 
     const started = view.performance.now();
     const step = () => {
-      if (current?.view_transition !== view_transition) return;
+      if (current !== running) return;
       const elapsed = view.performance.now() - started;
       const frame = ring_at(ring, elapsed);
       root.style.setProperty(
         CLIP_PROPERTY,
-        `circle(${frame.radius.toFixed(1)}px at ${frame.x.toFixed(1)}px ${frame.y.toFixed(1)}px)`,
+        clip_at(frame.x, frame.y, frame.radius),
       );
       draw(ring, frame);
-      if (elapsed < ring_ms) current.frame = view.requestAnimationFrame(step);
+      if (elapsed < ring_ms) running.frame = view.requestAnimationFrame(step);
     };
+    stop_drop(running.drop);
     step();
   };
 
@@ -296,7 +384,7 @@ export function create_page_transition({
       if (resolved_mode() !== "ink") return;
       const first = !painter;
       await ensure_painter();
-      if (!first || !painter || current) return;
+      if (!first || !painter || current || lead) return;
       try {
         painter.draw({
           x: 0,
@@ -313,15 +401,37 @@ export function create_page_transition({
       }
     },
 
+    // Starts the ring at `origin` before the change exists, so a slow answer
+    // still shows ink at once: a drop grows there and waits. The next run()
+    // grows the ring out of it; end_lead() removes it if no change follows.
+    lead(origin = [0.5, 0.35]) {
+      if (current || resolved_mode() !== "ink") return;
+      end_lead();
+      ensure_layer();
+      clean_up();
+      ensure_painter();
+      const ring = ring_from(origin);
+      (ring.painter ?? soft).canvas.setAttribute(ACTIVE_ATTRIBUTE, "");
+      root.classList.add("folly-transition-ink");
+      lead = start_drop(ring);
+    },
+
+    end_lead,
+
     // Changes the page with `change` (it may return a promise) inside the
     // transition. `origin` is the viewport point, [0..1, 0..1], where the
-    // ring starts. Resolves when the transition has finished.
+    // ring starts; a waiting lead drop overrides it. Resolves when the
+    // transition has finished.
     async run(change, { origin = [0.5, 0.35] } = {}) {
       const kind = resolved_mode();
+      const drop = lead;
+      lead = null;
       if (current) {
         view.cancelAnimationFrame(current.frame);
+        stop_drop(current.drop);
         current.view_transition.skipTransition();
       }
+      if (kind !== "ink") stop_drop(drop);
       if (kind === "off") {
         clean_up();
         current = null;
@@ -334,47 +444,32 @@ export function create_page_transition({
       let ring = null;
       if (kind === "ink") {
         ensure_painter();
-        const view_width = view.innerWidth;
-        const view_height = view.innerHeight;
-        const x = clamp01(origin[0]) * view_width;
-        const y = clamp01(origin[1]) * view_height;
-        ring = {
-          x,
-          y,
-          view_width,
-          view_height,
-          reach: Math.max(
-            Math.hypot(x, y),
-            Math.hypot(view_width - x, y),
-            Math.hypot(x, view_height - y),
-            Math.hypot(view_width - x, view_height - y),
-          ),
-          width: ring_width(view_width, view_height),
-          // Each run starts the ink at a different place in its motion.
-          seconds: Math.random() * 100,
-          painter,
-        };
-        (painter ?? soft).canvas.setAttribute(ACTIVE_ATTRIBUTE, "");
-        root.style.setProperty(CLIP_PROPERTY, EMPTY_CLIP);
+        ring = drop ? continue_drop(drop) : ring_from(origin);
+        (ring.painter ?? soft).canvas.setAttribute(ACTIVE_ATTRIBUTE, "");
+        root.style.setProperty(
+          CLIP_PROPERTY,
+          clip_at(ring.x, ring.y, ring.start),
+        );
       } else {
         root.style.setProperty(MS_PROPERTY, `${fade_ms}ms`);
       }
       root.classList.add(`folly-transition-${kind}`);
 
       const view_transition = document_value.startViewTransition(change);
-      const running = { view_transition, frame: 0 };
+      const running = { view_transition, frame: 0, drop: ring ? drop : null };
       current = running;
       emit("folly:transition-started", {
         mode: kind,
         painter: ring?.painter ? "host" : "soft",
       });
-      if (kind === "ink") play_ring(view_transition, ring);
+      if (kind === "ink") play_ring(running, ring);
 
       try {
         await view_transition.finished;
       } finally {
         if (current === running) {
           view.cancelAnimationFrame(running.frame);
+          stop_drop(running.drop);
           current = null;
           clean_up();
         }
@@ -383,8 +478,11 @@ export function create_page_transition({
     },
 
     dispose() {
+      stop_drop(lead);
+      lead = null;
       if (current) {
         view.cancelAnimationFrame(current.frame);
+        stop_drop(current.drop);
         current.view_transition.skipTransition();
         current = null;
       }
@@ -400,12 +498,18 @@ export function create_page_transition({
 }
 
 // The swap spec for a navigation: no swap or settle delay, inside a view
-// transition. The swap style and the other tokens stay.
-export const navigation_swap = (spec) => {
+// transition when `transition` is true. The swap style and the other tokens
+// stay.
+export const navigation_swap = (spec, transition = true) => {
   const tokens = String(spec ?? "")
     .split(/\s+/u)
     .filter((token) => token && !/^(swap|settle|transition):/u.test(token));
-  return [...tokens, "swap:0ms", "settle:0ms", "transition:true"].join(" ");
+  return [
+    ...tokens,
+    "swap:0ms",
+    "settle:0ms",
+    `transition:${transition}`,
+  ].join(" ");
 };
 
 const inherited_swap = (htmx, element) => {
@@ -424,10 +528,12 @@ const origin_of = (element, view) => {
     clamp01((rect.top + rect.height / 2) / Math.max(1, view.innerHeight)),
   ];
 };
-// Plays the transition on every htmx navigation that swaps `target`. The
-// request goes out at once. When the response arrives, the binding asks
-// htmx to swap inside a view transition, and hands that view transition to
-// `transition`, so the ring starts at the clicked link.
+// Plays the transition on each htmx navigation that swaps `target` and goes
+// to a path that `animate(path)` accepts; other navigations swap at once,
+// with no transition. The ring starts when the request goes out: the binding
+// grows a lead drop at the clicked link. When the response arrives, the
+// binding asks htmx to swap inside a view transition and hands that view
+// transition to `transition`, which grows the ring out of the drop.
 //
 // htmx calls document.startViewTransition itself and keeps no reference to
 // it. So at htmx:beforeTransition the binding puts a one-call
@@ -451,6 +557,7 @@ export function bind_htmx_navigation(
     target,
     document: document_value = globalThis.document,
     animate_history = true,
+    animate = () => true,
   } = {},
 ) {
   if (htmx[HTMX_BOUND]) return htmx[HTMX_BOUND];
@@ -461,6 +568,8 @@ export function bind_htmx_navigation(
   const ours = (detail) => Boolean(target_of(detail)?.matches?.(target));
   const preloaded = (detail) =>
     detail?.requestConfig?.headers?.["HX-Preloaded"] === "true";
+  const request_path = (detail) =>
+    detail?.pathInfo?.requestPath ?? detail?.requestConfig?.path ?? "";
   const navigation = view?.navigation;
 
   let origin;
@@ -468,6 +577,8 @@ export function bind_htmx_navigation(
   let traverse = 0;
   // A restore swap that waits in a view transition: { detail, done }.
   let restore = null;
+  // The request whose lead drop waits for its page.
+  let lead_request = null;
 
   const on_entry_change = (event) => {
     if (event.navigationType !== "traverse") return;
@@ -522,6 +633,20 @@ export function bind_htmx_navigation(
   };
 
   const listeners = {
+    "htmx:beforeSend"(event) {
+      const detail = event.detail;
+      if (!ours(detail) || preloaded(detail)) return;
+      if (!animate(request_path(detail))) return;
+      lead_request = detail.xhr;
+      transition.lead(origin_of(detail.elt, view));
+    },
+    // A request that ends without a page change (an error, an abort, an
+    // answer that does not swap) removes its drop.
+    "htmx:afterRequest"(event) {
+      if (!lead_request || event.detail?.xhr !== lead_request) return;
+      lead_request = null;
+      transition.end_lead();
+    },
     "htmx:beforeSwap"(event) {
       const detail = event.detail;
       if (!detail?.shouldSwap || !ours(detail) || preloaded(detail)) return;
@@ -529,6 +654,7 @@ export function bind_htmx_navigation(
       origin = origin_of(element, view);
       detail.swapOverride = navigation_swap(
         detail.swapOverride ?? inherited_swap(htmx, element),
+        animate(request_path(detail)),
       );
     },
     "htmx:historyCacheHit": on_restore_hit,

@@ -196,6 +196,41 @@ function draw_native_text({
   return first_owner;
 }
 
+// A viewport change can reflow text inside an unchanged border box.
+// Read one range per text node, never the per-grapheme capture path.
+export function resize_key(element, dpr, names) {
+  return with_native_ink(element, () => {
+    const doc = element.ownerDocument;
+    const view = doc.defaultView;
+    const bounds = element.getBoundingClientRect();
+    const key = [bounds.width, bounds.height, dpr];
+    const style = view.getComputedStyle(element);
+    for (const name of names) {
+      for (const channel of ["intensity", "motion", "speed", "color"]) {
+        key.push(style.getPropertyValue(`--text_fx_${name}_${channel}`));
+      }
+      key.push(style.getPropertyValue(`--site_fx_${name}_max_intensity`));
+    }
+      for (const channel of ["intensity", "motion", "speed", "color"]) {
+        key.push(style.getPropertyValue(`--text_fx_marker_${channel}`),
+          style.getPropertyValue(`--block_fx_marker_${channel}`));
+      }
+    for (const property of ["--site_fx_color", "--site_style_accent", "--site_fx_glow_mult",
+      "--site_fx_motion_mult", "--site_fx_max_intensity"]) key.push(style.getPropertyValue(property));
+    key.push(style.color, style.fontSize);
+    const range = doc.createRange();
+    for (const node of text_nodes(element, view)) {
+      const owner = node.parentElement;
+      const ink = view.getComputedStyle(owner);
+      key.push(font_string(ink), ink.letterSpacing, ink.textTransform, ink.whiteSpace, ink_color(owner, view));
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects())
+        key.push(rect.x - bounds.x, rect.y - bounds.y, rect.width, rect.height);
+    }
+    return JSON.stringify(key);
+  });
+}
+
 /**
  * Capture settled native text ink into a reusable transparent canvas.
  * `owns(node)` limits the capture to the text nodes and Pretext fragments it
@@ -211,20 +246,7 @@ export function capture_text(
   const inset = Number.isFinite(padding) && padding >= 0 ? padding : 0;
   const doc = element.ownerDocument;
   const view = doc.defaultView;
-  // A ready ancestor makes all of its descendants transparent. Its marker is
-  // lifted for the capture so the ink keeps the authored colour.
-  const ready_values = new Map();
-  for (let current = element; current; current = current.parentElement) {
-    if (current.hasAttribute(READY_ATTRIBUTE))
-      ready_values.set(current, current.getAttribute(READY_ATTRIBUTE));
-  }
-  const hadCapture = element.hasAttribute(CAPTURE_ATTRIBUTE);
-  const captureValue = element.getAttribute(CAPTURE_ATTRIBUTE);
-  for (const ready of ready_values.keys())
-    ready.removeAttribute(READY_ATTRIBUTE);
-  element.setAttribute(CAPTURE_ATTRIBUTE, "");
-
-  try {
+  return with_native_ink(element, () => {
     const bounds = element.getBoundingClientRect();
     const width = Math.max(1, bounds.width + inset * 2);
     const height = Math.max(1, bounds.height + inset * 2);
@@ -298,10 +320,24 @@ export function capture_text(
         ? ink_color(first_owner, view)
         : "rgba(255, 255, 255, 1)",
     };
+  });
+}
+
+function with_native_ink(element, read) {
+  const ready_values = new Map();
+  for (let current = element; current; current = current.parentElement) {
+    if (current.hasAttribute(READY_ATTRIBUTE))
+      ready_values.set(current, current.getAttribute(READY_ATTRIBUTE));
+  }
+  const captureValue = element.getAttribute(CAPTURE_ATTRIBUTE);
+  for (const ready of ready_values.keys()) ready.removeAttribute(READY_ATTRIBUTE);
+  element.setAttribute(CAPTURE_ATTRIBUTE, "");
+  try {
+    return read();
   } finally {
     for (const [ready, value] of ready_values)
       ready.setAttribute(READY_ATTRIBUTE, value);
-    if (hadCapture) element.setAttribute(CAPTURE_ATTRIBUTE, captureValue ?? "");
+    if (captureValue !== null) element.setAttribute(CAPTURE_ATTRIBUTE, captureValue);
     else element.removeAttribute(CAPTURE_ATTRIBUTE);
   }
 }

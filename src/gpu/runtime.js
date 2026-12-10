@@ -7,7 +7,7 @@
 //   ./frame_loop.js    when a frame draws, and the frame itself
 //   ./lifecycle.js     the renderer: boot, loss, fallback, failure
 import { WIDE_CAPTURE_PADDING } from "./blur_levels.js";
-import { capture_text } from "./text_capture.js";
+import { capture_text, resize_key } from "./text_capture.js";
 import { read_effect_parameters } from "./parameters.js";
 import { create_frame_budget } from "./budget.js";
 import { create_frame_loop } from "./frame_loop.js";
@@ -107,6 +107,11 @@ export function install_gpu_effects({
   const dirty_targets = new Set();
   const observed_sizes = new WeakMap();
   let resize_observer = null;
+  const resized = new Set();
+  let viewport_changed = false;
+  let settle_timer = null;
+  let resize_frame = null;
+  let full_refresh = false;
   // The refresh is idle, running, or running with one more run queued.
   // `schedule_refresh()` owns both values.
   let refresh_promise = null;
@@ -160,6 +165,7 @@ export function install_gpu_effects({
 
     items.delete(target);
     dirty_targets.delete(target);
+    resized.delete(target);
     mark_owners_above(target);
     resize_observer?.unobserve?.(target);
     restore_target(target);
@@ -241,6 +247,7 @@ export function install_gpu_effects({
     const previous = items.get(target);
     if (!previous) restore_target(target);
 
+    const layout_key = resize_key(target, effect_dpr(view), names);
     let captured = panel ? make_panel_capture(target) : null;
     const soft = !panel && names.some((name) => SOFT_EFFECTS.has(name));
     if (!panel) {
@@ -301,6 +308,7 @@ export function install_gpu_effects({
       target,
       names,
       kind: panel ? "panel" : "text",
+      layout_key,
       handle,
       width: captured?.width ?? rect.width,
       height: captured?.height ?? rect.height,
@@ -335,16 +343,19 @@ export function install_gpu_effects({
     return true;
   }
 
-  async function refresh_targets() {
+  async function refresh_targets(scoped = false) {
     if (lifecycle.dead || lifecycle.failed) return;
 
     const token = lifecycle.epoch;
     await lifecycle.boot();
 
     if (!lifecycle.renderer || !lifecycle.is_alive(token)) return;
-    const targets = find_targets(query_root);
-    const target_set = new Set(targets);
-    for (const target of [...items.keys()]) {
+    const targets = scoped ? [...dirty_targets].filter((target) =>
+      element_is_in_root(target, root)).sort((a, b) =>
+      a === b ? 0 : a.compareDocumentPosition(b) & 4 ? -1 : 1)
+      : find_targets(query_root);
+    const target_set = scoped ? null : new Set(targets);
+    for (const target of target_set ? items.keys() : []) {
       if (!target_set.has(target) || !element_is_in_root(target, root))
         dispose_item(target);
     }
@@ -363,8 +374,9 @@ export function install_gpu_effects({
     frame.schedule();
   }
 
-  function schedule_refresh() {
+  function schedule_refresh(scoped = false) {
     if (lifecycle.dead) return;
+    full_refresh ||= !scoped;
     if (refresh_promise) {
       queued_again = true;
       return;
@@ -373,7 +385,9 @@ export function install_gpu_effects({
     const refresh_epoch = lifecycle.epoch;
     refresh_promise = Promise.resolve().then(async () => {
       try {
-        await refresh_targets();
+        const scoped_only = !full_refresh;
+        full_refresh = false;
+        await refresh_targets(scoped_only);
       } catch (error) {
         if (lifecycle.dead || refresh_epoch !== lifecycle.epoch) return;
         if (error?.folly_backend_failure && lifecycle.can_fall_back)
@@ -383,7 +397,7 @@ export function install_gpu_effects({
         refresh_promise = null;
         if (queued_again && !lifecycle.dead) {
           queued_again = false;
-          schedule_refresh();
+          schedule_refresh(true);
         } else if (!lifecycle.dead) {
           // Every dirty target is prepared (or restored after a failure). A
           // host page can show its text effects now.
@@ -485,6 +499,39 @@ export function install_gpu_effects({
     });
     cleanup.push(() => observer.disconnect());
 
+    // Presentation follows the drag. Compare capture inputs once it stops.
+    const settle = () => {
+      settle_timer = null;
+      const candidates = viewport_changed ? new Set([...items.keys(), ...resized]) : resized;
+      viewport_changed = false;
+      let changed = false;
+      for (const target of candidates) {
+        if (!element_is_in_root(target, root)) continue;
+        const item = items.get(target);
+        if (item && resize_key(target, effect_dpr(view), item.names) === item.layout_key)
+          continue;
+        dirty_targets.add(target);
+        changed = true;
+      }
+      resized.clear();
+      if (changed) schedule_refresh(true);
+    };
+    const queue_resize = () => {
+      view.clearTimeout(settle_timer);
+      settle_timer = view.setTimeout(settle, 120);
+      if (resize_frame !== null) return;
+      resize_frame = view.requestAnimationFrame(() => {
+        resize_frame = null;
+        frame.invalidate();
+        frame.schedule();
+      });
+    };
+    cleanup.push(() => {
+      view.clearTimeout(settle_timer);
+      if (resize_frame !== null) view.cancelAnimationFrame(resize_frame);
+      resized.clear();
+    });
+
     resize_observer =
       typeof ResizeObserver === "function"
         ? new ResizeObserver((entries) => {
@@ -499,10 +546,10 @@ export function install_gpu_effects({
                 (previous.width === width && previous.height === height)
               )
                 continue;
-              mark_dirty(entry.target);
+              resized.add(entry.target);
               changed = true;
             }
-            if (changed) schedule_refresh();
+            if (changed) queue_resize();
           })
         : null;
     if (resize_observer) cleanup.push(() => resize_observer.disconnect());
@@ -513,8 +560,8 @@ export function install_gpu_effects({
       view,
       "resize",
       () => {
-        mark_all_dirty();
-        schedule_refresh();
+        viewport_changed = true;
+        queue_resize();
       },
       { passive: true },
     );
