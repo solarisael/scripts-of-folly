@@ -25,6 +25,7 @@ function make_item() {
     handle: {},
     width: 100,
     height: 20,
+    dpr: 1,
     presentation: {
       canvas: { width: 0, height: 0, style: {} },
       context: { clearRect() {}, drawImage() {} },

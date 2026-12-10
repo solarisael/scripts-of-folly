@@ -68,11 +68,13 @@ export function hide_presentation(item) {
 
 // Copies the tile of `item` from the GPU surface to its presenter. The tile
 // is in device pixels of the surface. The copy keeps the full size, so a
-// lower render scale is drawn larger.
-export function present_tile(item, source_canvas, tile, dpr) {
+// lower render scale is drawn larger. The size follows the capture, not the
+// live devicePixelRatio: a zoom reallocates the presenter once, at the
+// capture after the settle, and the browser scales it until then.
+export function present_tile(item, source_canvas, tile) {
   const { canvas, context } = item.presentation;
-  const full_width = Math.max(1, Math.ceil(item.width * dpr));
-  const full_height = Math.max(1, Math.ceil(item.height * dpr));
+  const full_width = Math.max(1, Math.ceil(item.width * item.dpr));
+  const full_height = Math.max(1, Math.ceil(item.height * item.dpr));
   if (canvas.width !== full_width || canvas.height !== full_height) {
     canvas.width = full_width;
     canvas.height = full_height;

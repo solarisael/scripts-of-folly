@@ -247,14 +247,15 @@ export function install_gpu_effects({
     const previous = items.get(target);
     if (!previous) restore_target(target);
 
-    const layout_key = resize_key(target, effect_dpr(view), names);
+    const dpr = effect_dpr(view);
+    const layout_key = resize_key(target, dpr, names);
     let captured = panel ? make_panel_capture(target) : null;
     const soft = !panel && names.some((name) => SOFT_EFFECTS.has(name));
     if (!panel) {
       target.setAttribute(CAPTURE_ATTRIBUTE, "");
       try {
         captured = capture_text(target, {
-          dpr: effect_dpr(view),
+          dpr,
           padding: soft || names.includes("rift") ? WIDE_CAPTURE_PADDING : 8,
           soft,
           owns: (node) => owns_text(target, node),
@@ -312,6 +313,7 @@ export function install_gpu_effects({
       handle,
       width: captured?.width ?? rect.width,
       height: captured?.height ?? rect.height,
+      dpr,
       presentation: null,
     };
     // A DOM morph can keep a target and remove its presenter. That presenter

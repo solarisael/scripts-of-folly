@@ -104,6 +104,7 @@ async function make_page(count) {
   });
   return {
     leg,
+    view,
     effects,
     // Puts the effects at `indices` in the viewport and the others far below.
     show(indices) {
@@ -171,4 +172,18 @@ test("a small batch on the larger canvas draws and copies the tiles of a canvas 
   grown.effects.slice(15).forEach((effect, index) => {
     expect(effect.copy.slice(1)).toEqual(exact.effects[index].copy.slice(1));
   });
+});
+
+test("a new devicePixelRatio keeps each presenter's backing until a new capture", async () => {
+  const page = await make_page(1);
+  page.show([0]);
+  await page.frame();
+  const { canvas } = page.effects[0].item.presentation;
+  expect([canvas.width, canvas.height]).toEqual([400, 50]);
+
+  page.view.devicePixelRatio = 1.5;
+  await page.frame();
+  // The tile has the new density; the copy fits it into the same backing.
+  expect(page.effects[0].copy.slice(1)).toEqual([0, 0, 600, 75, 0, 0, 400, 50]);
+  expect([canvas.width, canvas.height]).toEqual([400, 50]);
 });

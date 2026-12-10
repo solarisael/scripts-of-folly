@@ -239,7 +239,7 @@ export function create_frame_loop({
         for (const tile of batch.tiles) {
           // A refresh can dispose an item while the GPU draws.
           if (!tile.entry.item.presentation) continue;
-          present_tile(tile.entry.item, source_canvas, tile, dpr);
+          present_tile(tile.entry.item, source_canvas, tile);
         }
       }
     }
