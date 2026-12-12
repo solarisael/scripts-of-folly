@@ -69,6 +69,7 @@ export async function create_renderer(
     }
   }
 
+  if (errors.length === 1) throw errors[0];
   throw new AggregateError(errors, "GPU backend initialization failed");
 }
 
