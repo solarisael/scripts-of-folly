@@ -171,7 +171,31 @@ export function create_frame_budget({
   };
   const share_of = (item) => item.share ?? effect_share(item.names, tuning.shares);
 
+  // A one-shot draw never has a next frame. Its GPU fence still gives an
+  // upper bound on the sum of the timestamp spans, without an idle gap.
+  function finish_timestamps(gap) {
+    if (measurement.source === "timestamps" && gap > 0) {
+      let sum = 0;
+      for (const ms of spans.values()) sum += ms;
+      if (sum > gap) {
+        transition("timestamps_exceed_gap");
+      } else {
+        for (const item of last.items) {
+          const ms = spans.get(item.handle?.span_name);
+          if (!Number.isFinite(ms) || ms < 0) continue;
+          const state = state_of(item);
+          const unit = ms / Math.max(1, state.pixels * state.drawn_scale ** 2);
+          state.unit_ms = state.measured
+            ? state.unit_ms + (unit - state.unit_ms) * SMOOTHING : unit;
+          state.measured = true;
+        }
+      }
+    }
+    spans.clear();
+  }
+
   return {
+    finish_timestamps,
     get source() { return measurement.source; },
 
     backend_opened(capabilities) {
@@ -272,24 +296,7 @@ export function create_frame_budget({
     // settle sees the gap *after* the preceding draws. All atlas batches
     // from that frame have settled, including their vgpu query readbacks.
     settle(visible_items, frame_ms, gap = null) {
-      if (measurement.source === "timestamps" && gap > 0) {
-        let sum = 0;
-        for (const ms of spans.values()) sum += ms;
-        if (sum > gap) {
-          transition("timestamps_exceed_gap");
-        } else {
-          for (const item of last.items) {
-            const ms = spans.get(item.handle?.span_name);
-            if (!Number.isFinite(ms) || ms < 0) continue;
-            const state = state_of(item);
-            const unit = ms / Math.max(1, state.pixels * state.drawn_scale ** 2);
-            state.unit_ms = state.measured
-              ? state.unit_ms + (unit - state.unit_ms) * SMOOTHING : unit;
-            state.measured = true;
-          }
-        }
-      }
-      spans.clear();
+      finish_timestamps(gap);
       const page_ms = frame_ms * tuning.frame_share;
       const time = now();
       last = { items: visible_items, frame_ms };

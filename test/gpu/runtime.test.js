@@ -306,6 +306,34 @@ function make_page({ reduced_motion = false } = {}) {
   return page;
 }
 
+test("closed details retain summary ink and wait to capture the body until open", async () => {
+  const page = make_page({ reduced_motion: true });
+  const details = page.document.createElement("details");
+  const summary = page.document.createElement("summary");
+  summary.setAttribute("data-text-fx", "skill_popup");
+  details.append(summary, page.panel);
+  page.document.body.append(details);
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(summary.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBeNull();
+  expect(page.leg.record.textures).toHaveLength(1);
+
+  details.setAttribute("open", "");
+  for (const notify of page.mutation_callbacks)
+    notify([{ type: "attributes", target: details, attributeName: "open", oldValue: null }]);
+  page.clock = 1000;
+  page.run_frame();
+  await page.idle();
+  page.clock = 1100;
+  page.run_frame();
+  await page.idle();
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  runtime.dispose();
+});
+
 test("a burst of 10 mutations in one frame gives 1 capture pass", async () => {
   const page = make_page();
   const runtime = page.install();

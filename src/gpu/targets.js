@@ -78,10 +78,28 @@ function capture_representable(element) {
   );
 }
 
+// A closed disclosure can report a layout box for content that cannot
+// paint. Only the first summary remains visible through each closed level.
+function folded(element) {
+  for (let child = element; child.parentElement; child = child.parentElement) {
+    const parent = child.parentElement;
+
+    if (parent.localName !== "details" || parent.hasAttribute("open")) continue;
+    if (child.localName !== "summary") return true;
+
+    for (const sibling of parent.children) {
+      if (sibling === child) break;
+      if (sibling.localName === "summary") return true;
+    }
+  }
+  return false;
+}
+
 function is_target(element, names) {
   return (
     names.length > 0 &&
     !target_is_transitioning(element) &&
+    !folded(element) &&
     (is_panel_target(names) || capture_representable(element))
   );
 }

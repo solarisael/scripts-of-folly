@@ -40,6 +40,20 @@ test("the sum of all timestamp batches loses trust at the observed gap, for the 
   expect(budget.source).toBe("fences");
 });
 
+test("an isolated draw reports its settled GPU time without another frame", () => {
+  const { budget, frame } = page();
+  budget.backend_opened({ timestamps: true, fences: false });
+  frame(null);
+  budget.timestamp_batch({ "glow/0": 1.2, "aura/0": 2, "aura/1": 0.25 });
+  budget.finish_timestamps(4);
+
+  expect(budget.report().effects.map(({ cost_ms }) => cost_ms)).toEqual([1.2, 2.25]);
+  frame(null);
+  budget.timestamp_batch({ glow: 19 });
+  budget.finish_timestamps(3);
+  expect(budget.source).toBe("frame_gaps");
+});
+
 test("submission fences can lower a share even when the frames arrive on time", () => {
   const { budget, frame, levels } = page();
   budget.backend_opened({ timestamps: false, fences: true });

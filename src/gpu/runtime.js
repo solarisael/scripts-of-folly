@@ -438,6 +438,12 @@ export function install_gpu_effects({
     for (const record of records) {
       const attribute = record.attributeName;
 
+      if (attribute === "open" && record.target.localName === "details") {
+        mark_dirty(record.target);
+        discover = changed = true;
+        continue;
+      }
+
       if (record.type === "attributes" && (
         attribute === "data-text-fx-hydrated" ||
         !(attribute === "class" || attribute === "style" || attribute === "data-text-fx" ||

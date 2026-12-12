@@ -215,6 +215,8 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
       );
 
       if (submitted && !settled && live()) await renderer.gpu.settled();
+      if (!again && live() && budget.source === "timestamps")
+        budget.finish_timestamps(view.performance.now() - now);
     })();
 
     try {
