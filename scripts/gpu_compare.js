@@ -156,7 +156,7 @@ const STEPS = [
   "nested_text",
   "scroll",
   "unclip",
-  "swap_event",
+  "replace_page",
   "hide",
   "show",
   "lose_gpu",

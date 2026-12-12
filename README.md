@@ -101,9 +101,10 @@ Import page transitions from `scripts-of-folly/transitions`.
 A transition grows one ring of ink from the clicked link, and the new page shows inside the ring.
 
 ```js
+import { create_page_transition } from "scripts-of-folly/transitions";
+
 const transition = create_page_transition({ mode: () => "ink" });
 await transition.run(() => apply_new_state(), { origin: [0.5, 0.35] });
-bind_htmx_navigation(htmx, transition, { target: "#page" });
 ```
 
 The mode can be `ink`, `fade`, or `off`.
@@ -126,21 +127,26 @@ The 2D band uses the text colour of `document.body` by default.
 Pass `colors: () => colors_of(element)` to use the element that holds the reading text.
 `folly:transition-started` tells which surface drew the ring: `detail.painter` is `host` or `soft`.
 
-`bind_htmx_navigation()` sends each request for the target at once.
-When the response arrives, it removes the swap and settle delays and asks htmx to swap inside a view transition.
-The ring starts at the centre of the clicked link.
-Preload requests do not start a transition.
-A failed request, or a response without a swap, does not start a transition.
+`run(change, { origin })` starts a view transition and calls `change` once.
+If the host already started one, call `join(viewTransition, { origin })` during its update instead.
+The host still owns the page change. In `off` mode, `run` calls `change` directly and `join` skips the animation.
+Both promises settle when the update and transition finish, and reject if the update fails.
+Do not await `join` inside the update callback: the browser needs the callback to return before it can paint.
+
+`origin` is a pair of viewport fractions measured from the top left.
+For a slow request, call `lead(origin)` before the browser captures the old page.
+The drop grows at that point and the next ink `run` or `join` continues from it, overriding the supplied origin.
+Call `end_lead()` if the request ends without an update.
+After joining, the host can call `viewTransition.skipTransition()` to stop the animation without cancelling the update.
+A new `lead`, `run`, or `join` interrupts the previous transition.
+`dispose()` stops painting and releases the canvases and host painter.
 The page stays clickable during the ring.
-A new navigation skips the running transition.
-Back and forward also play the ring when htmx restores the target from its history.
-The ring starts at the left edge for back and at the right edge for forward.
-Without the Navigation API, it starts at the centre.
-The binding sends `htmx:historyRestore` again after the swap, so its listeners see the restored page.
 The transition sends `folly:transition-started` and `folly:transition-finished` on the document.
 A host can give a fixed element its own `view-transition-name` to keep it above the ring.
 
 The Pretext sentence transitions are at `scripts-of-folly/pretext/transitions`.
+Pass an `AbortSignal` as `signal` to `transition_pretext_content()` to stop playback when leaving a page.
+A stopped transition resolves to `false` and keeps whichever sentence is on screen.
 The `effect` option is `dust`, `fog`, or `crumble`.
 `crumble` breaks the text into small squares of its ink.
 Set `travel: [x, y]` in CSS pixels to make the crumbs flow that distance in that direction.

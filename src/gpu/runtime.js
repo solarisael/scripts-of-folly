@@ -106,11 +106,7 @@ export function install_gpu_effects({
   let disposed = false;
   const { budget, frame, lifecycle, leave } = join_gpu_page(document_value, { backend, open_gpu }, {
     root, items, restore_target, restore_all_targets,
-    release() {
-      cancel_warm();
-      dispose_items();
-      full_refresh = true;
-    },
+    release: release_targets,
     restart: refresh_targets,
   }, "text");
   const alive = (token) => !disposed && lifecycle.is_alive(token);
@@ -165,9 +161,23 @@ export function install_gpu_effects({
     }
   }
 
-  function dispose_items() {
+  function release_targets() {
+    // After device loss there may be no discovery pass to release a departing page.
+    view.clearTimeout(settle_timer);
+    settle_timer = null;
+    frame.cancel_capture(schedule_refresh);
+    capture_requested = false;
+    cancel_warm();
+
+    resize_observer?.disconnect();
+    resized.clear();
+    viewport_changed = false;
+    targets.clear();
+
     for (const target of items.keys()) dispose_item(target);
+
     dirty_targets.clear();
+    full_refresh = true;
   }
 
   function mark_dirty(owner) {
@@ -549,12 +559,6 @@ export function install_gpu_effects({
       settle_timer = view.setTimeout(settle, 120);
       check_visibility();
     };
-    cleanup.push(() => {
-      view.clearTimeout(settle_timer);
-      frame.cancel_capture(schedule_refresh);
-      cancel_warm();
-      resized.clear();
-    });
 
     resize_observer =
       typeof ResizeObserver === "function"
@@ -576,7 +580,6 @@ export function install_gpu_effects({
             if (changed) queue_resize();
           })
         : null;
-    if (resize_observer) cleanup.push(() => resize_observer.disconnect());
 
     add_listener(
       view,
@@ -589,13 +592,6 @@ export function install_gpu_effects({
     );
 
     add_listener(view, "scroll", check_visibility, { passive: true, capture: true });
-
-    const swapped = () => {
-      mark_all_dirty();
-      request_capture();
-    };
-    add_listener(document_value, "htmx:afterSwap", swapped);
-    add_listener(document_value, "htmx:historyRestore", swapped);
 
     add_listener(document_value, "folly:pretext-before-layout", (event) => {
       const fragment = event.detail?.element || event.target;
@@ -638,8 +634,7 @@ export function install_gpu_effects({
 
     queued_again = false;
     for (const remove_listener of cleanup.splice(0)) remove_listener();
-    dispose_items();
-    targets.clear();
+    release_targets();
     leave();
   }
 

@@ -56,7 +56,6 @@ const populate_action_content = (content_target_el, descriptor, anchor_el) => {
   }
 
   if (descriptor.action === "fetch") {
-    // HTMX owns click navigation on this anchor; popup fetch uses a separate slot.
     load_ix_fetch_content(
       content_target_el,
       descriptor.payload,

@@ -1,5 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { install_gpu_effects } from "../../src/gpu/runtime.js";
+import {
+  create_shader_transition,
+  warm_shader_transitions,
+} from "../../src/pretext/shader_transition.js";
 import { fake_leg } from "./fake_leg.js";
 
 // Bun has no DOM. The runtime finds effect names on HTMLElement instances and
@@ -59,6 +63,7 @@ function make_page({ reduced_motion = false } = {}) {
     clearRect() {},
     drawImage() {},
     fillRect() {},
+    scale() {},
     getImageData: () => ({ data: [255, 255, 255, 255] }),
   };
   const page = {
@@ -417,6 +422,118 @@ test("local edits coalesce without discovery; a structural edit upgrades the sam
   expect(page.leg.record.textures).toHaveLength(4);
   expect(added.getAttribute("data-folly-gpu-panel")).toBe("ready");
   expect(page.frames.size).toBe(0);
+  runtime.dispose();
+});
+
+test("a page replacement releases the old panel without recapturing the surviving one", async () => {
+  const page = make_page({ reduced_motion: true });
+  const body = page.document.body;
+  const shell = page.document.createElement("main");
+  const old_panel = page.document.createElement("div");
+  old_panel.setAttribute("data-text-fx", "skill_popup");
+  shell.append(old_panel);
+  body.append(shell);
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(old_panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+
+  const next = page.document.createElement("main");
+  const new_panel = page.document.createElement("div");
+  new_panel.setAttribute("data-text-fx", "skill_popup");
+  next.append(new_panel);
+  shell.remove();
+  body.append(next);
+  for (const notify of page.mutation_callbacks) notify([{
+    type: "childList", target: body, addedNodes: [next], removedNodes: [shell],
+  }]);
+  page.document.dispatchEvent(new Event("astro:after-swap"));
+  page.run_frame();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+
+  expect(old_panel.children).toHaveLength(0);
+  expect(old_panel.getAttribute("data-folly-gpu-panel")).toBeNull();
+  expect(new_panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.leg.record.textures).toHaveLength(3);
+  expect(page.opened).toBe(1);
+  runtime.dispose();
+});
+
+test("leaving a sentence during upload releases the late shader texture", async () => {
+  const { document, panel, leg } = make_page();
+  const warmed = await warm_shader_transitions(document, {
+    open_gpu: async () => leg.opened,
+  });
+  expect(warmed).toBe(true);
+
+  const gpu = leg.opened.gpu;
+  const entered = Promise.withResolvers();
+  const upload = Promise.withResolvers();
+  gpu.settled = () => {
+    entered.resolve();
+
+    return upload.promise;
+  };
+
+  let releases = 0;
+  const create_texture = gpu.device.createTexture;
+  gpu.device.createTexture = (descriptor) => {
+    const texture = create_texture(descriptor);
+    texture.dispose = () => releases++;
+
+    return texture;
+  };
+
+  const route = new AbortController();
+  const fragment = document.createElement("span");
+  fragment.style = {
+    getPropertyValue: () => "",
+    getPropertyPriority: () => "",
+    removeProperty() {},
+  };
+  panel.append(fragment);
+  panel.isConnected = true;
+  const shader = create_shader_transition(panel, { signal: route.signal });
+  const playing = shader.play([fragment], {
+    phase: "out", effect: "dust", duration: 520, stagger: 0, multiplier: 1,
+  });
+  await entered.promise;
+  route.abort();
+  upload.resolve();
+
+  expect(await playing).toBe(false);
+  expect(releases).toBe(1);
+});
+
+test("device loss releases page work until an explicit refresh", async () => {
+  const page = make_page();
+  const loss = Promise.withResolvers();
+  page.leg.opened.gpu.gpu.lost = loss.promise;
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+
+  page.resize();
+  page.change_text();
+  loss.resolve(new Error("lost device"));
+  await page.idle();
+  page.resize();
+  expect(page.frames.size).toBe(0);
+  expect(page.timers.size).toBe(0);
+  expect(page.panel.children).toHaveLength(0);
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBeNull();
+
+  page.leg = fake_leg();
+  await runtime.refresh();
+  page.run_frame();
+  await page.idle();
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.leg.record.textures).toHaveLength(1);
   runtime.dispose();
 });
 

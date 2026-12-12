@@ -1,8 +1,6 @@
 import { layout_pretext_root, reset_pretext_source } from "./index.js";
 
-const active_generation = new WeakMap();
-const active_animations = new WeakMap();
-const active_shaders = new WeakMap();
+const active_transitions = new WeakMap();
 
 const random_between = (minimum, maximum) =>
   minimum + Math.random() * (maximum - minimum);
@@ -158,47 +156,27 @@ const emit = (root, name) => {
   );
 };
 
-const cancel_animations = (root) => {
-  active_shaders.get(root)?.abort();
-  active_shaders.delete(root);
-
-  for (const animation of active_animations.get(root) ?? []) animation.cancel();
-  active_animations.delete(root);
-
-  if (typeof root.getAnimations === "function") {
-    for (const animation of root.getAnimations({ subtree: true }))
-      animation.cancel();
-  }
-};
-
-const begin_transition = (root) => {
-  cancel_animations(root);
-
-  const generation = (active_generation.get(root) ?? 0) + 1;
-  active_generation.set(root, generation);
-
-  root.classList.add("sol__pretext_transitioning");
-  emit(root, "folly:pretext-before-layout");
-
-  return generation;
-};
-
 const animate_fragments = async (
-  root,
   fragments,
   effect,
   phase,
   duration,
   stagger,
   multiplier,
-  generation,
+  signal,
   travel_of,
 ) => {
   const animations = [];
-  active_animations.set(root, animations);
+  signal.addEventListener(
+    "abort",
+    () => {
+      for (const animation of animations) animation.cancel();
+    },
+    { once: true },
+  );
 
   for (let index = 0; index < fragments.length; index += 1) {
-    if (active_generation.get(root) !== generation) return false;
+    if (signal.aborted) return false;
 
     const result = effect[phase](
       fragments[index],
@@ -214,19 +192,9 @@ const animate_fragments = async (
     animations.push(animation);
   }
 
-  await Promise.all(
-    animations.map((animation) => animation.finished.catch(() => undefined)),
-  );
+  await Promise.allSettled(animations.map((animation) => animation.finished));
 
-  return active_generation.get(root) === generation;
-};
-
-const replace_pretext_content = (root, next_html, on_swap) => {
-  root.innerHTML = String(next_html ?? "");
-  reset_pretext_source(root, { restore: false });
-
-  if (typeof on_swap === "function") on_swap(root);
-  layout_pretext_root(root);
+  return !signal.aborted;
 };
 
 // Opens the shader of the transitions before the first one plays. A
@@ -246,17 +214,43 @@ export const transition_pretext_content = async (
   next_html,
   options = {},
 ) => {
-  if (!root || root.nodeType !== 1) return false;
+  const { signal: external_signal, on_swap } = options;
 
-  const generation = begin_transition(root);
+  if (!root || root.nodeType !== 1 || external_signal?.aborted) return false;
+
   const controller = new AbortController();
-  active_shaders.set(root, controller);
+  const { signal } = controller;
+  const started_connected = root.isConnected;
+  const present = () => !started_connected || root.isConnected;
+  const current = () => !signal.aborted && present();
+  const finish = () => {
+    if (signal.aborted) return;
+
+    external_signal?.removeEventListener("abort", finish);
+    controller.abort();
+
+    if (active_transitions.get(root) !== finish) return;
+
+    active_transitions.delete(root);
+    root.classList.remove("sol__pretext_transitioning");
+
+    if (present()) emit(root, "folly:pretext-layout");
+  };
+
+  // Transfer ownership before stopping the previous animation: the root
+  // must stay excluded from GPU captures until its new transition ends.
+  const previous = active_transitions.get(root);
+  active_transitions.set(root, finish);
+  previous?.();
+  external_signal?.addEventListener("abort", finish, { once: true });
+
   let shader = null;
-
-  const current = () =>
-    active_generation.get(root) === generation && !controller.signal.aborted;
-
   try {
+    root.classList.add("sol__pretext_transitioning");
+    emit(root, "folly:pretext-before-layout");
+
+    if (!current()) return false;
+
     const name = Object.hasOwn(PRETEXT_TRANSITION_EFFECTS, options.effect)
       ? options.effect
       : "dust";
@@ -289,7 +283,7 @@ export const transition_pretext_content = async (
       shader = create_shader_transition(root, {
         backend: options.backend ?? "auto",
         open_gpu: options.open_gpu,
-        signal: controller.signal,
+        signal,
       });
     }
 
@@ -325,14 +319,13 @@ export const transition_pretext_content = async (
       const origin = well && root.getBoundingClientRect();
 
       return animate_fragments(
-        root,
         fragments,
         effect,
         phase,
         duration,
         stagger_ms,
         multiplier,
-        generation,
+        signal,
         (fragment) => travel_of(fragment, origin),
       );
     };
@@ -341,9 +334,16 @@ export const transition_pretext_content = async (
       return false;
     if (!current()) return false;
 
-    replace_pretext_content(root, next_html, options.on_swap);
+    root.innerHTML = String(next_html ?? "");
+    reset_pretext_source(root, { restore: false });
+
+    if (typeof on_swap === "function") on_swap(root);
+    if (!current()) return false;
+
+    layout_pretext_root(root);
     // Pretext's queued mutation refresh must finish before the incoming capture.
     await new Promise(queueMicrotask);
+
     if (!current()) return false;
 
     const next_fragments = Array.from(
@@ -354,12 +354,6 @@ export const transition_pretext_content = async (
 
     return current();
   } finally {
-    shader?.dispose();
-
-    if (active_generation.get(root) === generation) {
-      cancel_animations(root);
-      root.classList.remove("sol__pretext_transitioning");
-      emit(root, "folly:pretext-layout");
-    }
+    finish();
   }
 };

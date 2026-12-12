@@ -287,6 +287,13 @@ export const install_pretext = ({ root = document } = {}) => {
     const name = record.attributeName;
 
     if (generated_attribute(name) || is_internal_node(target)) return;
+    // Astro clears its animation markers after the new paragraphs have laid out.
+    if (
+      target === doc.documentElement &&
+      (name === "data-astro-transition" ||
+        name === "data-astro-transition-fallback")
+    )
+      return;
     if (
       name === "class" &&
       strip_generated_classes(record.oldValue) ===
@@ -356,16 +363,6 @@ export const install_pretext = ({ root = document } = {}) => {
     subtree: true,
   });
 
-  const on_swap = (event) => {
-    if (disposed) return;
-
-    const target = event?.detail?.target;
-
-    refresh(target && in_scope(target) ? target : event.target ?? root);
-  };
-  doc.addEventListener("htmx:afterSwap", on_swap);
-  doc.addEventListener("htmx:historyRestore", on_swap);
-
   const fonts = doc.fonts;
   const on_fonts = () => {
     for (const pretext_root of observed) {
@@ -394,8 +391,6 @@ export const install_pretext = ({ root = document } = {}) => {
       mutation_observer?.disconnect();
       resize_observer?.disconnect();
 
-      doc.removeEventListener("htmx:afterSwap", on_swap);
-      doc.removeEventListener("htmx:historyRestore", on_swap);
       fonts?.removeEventListener?.("loadingdone", on_fonts);
       fonts?.removeEventListener?.("loadingerror", on_fonts);
 

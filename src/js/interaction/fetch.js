@@ -27,13 +27,6 @@ const resolve_ix_url = (raw_url) => {
   return `${ix_site_base_path}${raw_url}`;
 };
 
-// fetch action: dependency-free (plain fetch + DOMParser, no htmx.ajax) so
-// this engine stays copy-paste portable per the vendor README — a host
-// page without HTMX still gets working fetch-preview popups. Page-lifetime
-// cache keyed by URL means a URL is only ever fetched once, hover it as
-// many times as you like; `ix_fetch_prefetch(...)` (called from
-// bind_ix_node below) warms that same cache during browser idle time so
-// the first real hover is often already a cache hit.
 const ix_fetch_cache = new Map();
 
 const extract_selected_fragment = (html_text, select_value) => {

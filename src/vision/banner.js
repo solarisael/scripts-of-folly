@@ -240,10 +240,18 @@ export const install_vision_banners = ({
     refresh: () => {
       if (!controller.disposed) hydrate_vision_banners(root, backend);
     },
-    dispose: () => {},
+    dispose: () => {
+      if (controller.disposed) return;
+
+      controller.disposed = true;
+      observer.disconnect();
+      root.removeEventListener("DOMContentLoaded", controller.refresh);
+
+      for (const banner of matching_banners(root))
+        banner_disposals.get(banner)?.();
+    },
   };
 
-  const cleanups = [];
   const observer = new MutationObserver((records) => {
     if (controller.disposed) return;
     for (const record of records) {
@@ -253,32 +261,15 @@ export const install_vision_banners = ({
       }
       for (const node of record.addedNodes) {
         for (const banner of matching_banners(node))
-          hydrate_banner(banner, backend);
+          if (root.contains(banner)) hydrate_banner(banner, backend);
       }
     }
   });
   observer.observe(root, { childList: true, subtree: true });
-  cleanups.push(() => observer.disconnect());
-
-  const handle_hydration = () => controller.refresh();
-  const handle_swap = (event) =>
-    hydrate_vision_banners(event?.detail?.target ?? root, backend);
 
   if (root.readyState === "loading")
-    root.addEventListener("DOMContentLoaded", handle_hydration, { once: true });
-  else handle_hydration();
-  root.addEventListener("htmx:afterSwap", handle_swap);
-  cleanups.push(() => {
-    root.removeEventListener("DOMContentLoaded", handle_hydration);
-    root.removeEventListener("htmx:afterSwap", handle_swap);
-  });
+    root.addEventListener("DOMContentLoaded", controller.refresh, { once: true });
+  else controller.refresh();
 
-  controller.dispose = () => {
-    if (controller.disposed) return;
-    controller.disposed = true;
-    for (const cleanup of cleanups.splice(0)) cleanup();
-    for (const banner of matching_banners(root))
-      banner_disposals.get(banner)?.();
-  };
   return controller;
 };

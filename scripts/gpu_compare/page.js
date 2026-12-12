@@ -29,6 +29,9 @@ if (globalThis.GPUAdapter) {
 }
 document.addEventListener("folly:gpu-settled", () => (counts.settled += 1));
 
+// Take the replacement from author markup, before hydration adds presenters.
+const replacement = document.getElementById("page").cloneNode(true);
+
 await import("__REPO__/src/css/index.css");
 await import("__REPO__/src/js/index.js");
 
@@ -116,8 +119,8 @@ const steps = {
   unclip() {
     document.getElementById("clip").style.height = "200px";
   },
-  swap_event() {
-    document.dispatchEvent(new CustomEvent("htmx:afterSwap"));
+  replace_page() {
+    document.getElementById("page").replaceWith(replacement);
   },
   hide() {
     document.getElementById("c").style.display = "none";
@@ -186,13 +189,9 @@ window.__bench = async (rounds) => {
     requestAnimationFrame(tick);
     await sleep(50);
     max_gap = 0;
-    const settled = new Promise((resolve) =>
-      document.addEventListener("folly:gpu-settled", resolve, { once: true }),
-    );
     const canvases = counts.canvases;
     const start = performance.now();
-    document.dispatchEvent(new CustomEvent("htmx:afterSwap"));
-    await settled;
+    await folly().refresh();
     const settle_ms = performance.now() - start;
     await sleep(50);
     running = false;
@@ -213,7 +212,7 @@ window.__stale = async (rounds, wait_ms) => {
       .setAttribute("data-text-fx-intensity", String(1.5 + (round % 5) * 0.5));
     await sleep(wait_ms);
     const seen = [await pixels("c"), await pixels("d")];
-    document.dispatchEvent(new CustomEvent("htmx:afterSwap"));
+    await folly().refresh();
     await sleep(wait_ms);
     const truth = [await pixels("c"), await pixels("d")];
     if (seen[0] !== truth[0] || seen[1] !== truth[1]) stale += 1;

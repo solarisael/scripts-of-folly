@@ -106,26 +106,6 @@ if (
 if (
   typeof window !== "undefined" &&
   typeof document !== "undefined" &&
-  !window_any.__text_fx_after_swap_bound
-) {
-  document.addEventListener("htmx:afterSwap", (event) => {
-    const swap_target = event?.detail?.target;
-
-    if (swap_target instanceof HTMLElement && swap_target.isConnected) {
-      hydrate_all(swap_target);
-    } else if (event.target instanceof HTMLElement && event.target.isConnected) {
-      hydrate_all(event.target);
-    } else {
-      hydrate_all();
-    }
-  });
-
-  window_any.__text_fx_after_swap_bound = true;
-}
-
-if (
-  typeof window !== "undefined" &&
-  typeof document !== "undefined" &&
   typeof MutationObserver !== "undefined" &&
   !window_any.__text_fx_mutation_observer_bound
 ) {

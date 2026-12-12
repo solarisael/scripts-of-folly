@@ -269,8 +269,16 @@ export function create_shader_transition(
     if (!items.length) return true;
 
     for (const item of items) {
-      item.handle = await renderer.prepare(item.captured, [], [], "transition");
-      if (!alive()) return false;
+      const handle = await renderer.prepare(item.captured, [], [], "transition");
+
+      // An abort can release the whole batch while this upload is in flight.
+      if (!alive()) {
+        handle?.dispose();
+
+        return false;
+      }
+
+      item.handle = handle;
     }
     if (motion.matches || doc.hidden) return true;
 
@@ -358,7 +366,13 @@ export function create_shader_transition(
         try {
           in_flight = render_frame(progress_for, effect, travel, well);
           await in_flight;
+
           if (settled) return;
+          if (!alive()) {
+            finish(false);
+
+            return;
+          }
 
           // The canvas shows only after this play drew on it, so the last
           // frame of an earlier transition never shows.
