@@ -182,16 +182,26 @@ export const create_terminal_gpu = async (
 
     if (failure) throw failure;
 
+    let last_width = 0;
+    let last_height = 0;
+
     return {
       rune_count: atlas.entries.size,
       render(values) {
         if (disposed) throw new Error("The Terminal renderer is disposed.");
 
-        resize_surface(
-          surface,
-          values.resolution,
-          terminal_pixel_budget(values.resolution),
-        );
+        const [width, height] = values.resolution;
+
+        if (width !== last_width || height !== last_height) {
+          resize_surface(
+            surface,
+            values.resolution,
+            terminal_pixel_budget(values.resolution),
+          );
+          last_width = width;
+          last_height = height;
+        }
+
         shader.set({ window: values });
         api.frame(gpu, (frame) => frame.pass(surface, shader));
       },

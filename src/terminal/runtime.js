@@ -38,14 +38,17 @@ const create_frame_gate = (
   read_limit = () => document.documentElement.dataset.siteFps,
 ) => {
   let deadline = null;
-  let previous_interval = null;
+  let previous_limit;
+  let interval = frame_interval(undefined);
 
   return {
     due(now) {
-      const interval = frame_interval(read_limit());
-      if (interval !== previous_interval) {
+      const limit = read_limit();
+
+      if (limit !== previous_limit) {
+        previous_limit = limit;
+        interval = frame_interval(limit);
         deadline = null;
-        previous_interval = interval;
       }
 
       if (interval === 0) return true;
@@ -61,8 +64,32 @@ const create_frame_gate = (
     },
     reset() {
       deadline = null;
-      previous_interval = null;
     },
+  };
+};
+
+const display_watches = new WeakMap();
+
+const watch_display = (doc, invalidate) => {
+  let watch = display_watches.get(doc);
+
+  if (!watch) {
+    const listeners = new Set();
+    const observer = new MutationObserver(() => {
+      for (const listener of listeners) listener();
+    });
+    observer.observe(doc.documentElement, { attributes: true });
+    watch = { listeners, observer };
+    display_watches.set(doc, watch);
+  }
+
+  watch.listeners.add(invalidate);
+
+  return () => {
+    if (!watch.listeners.delete(invalidate) || watch.listeners.size) return;
+
+    watch.observer.disconnect();
+    display_watches.delete(doc);
   };
 };
 
@@ -112,7 +139,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   let pending = false;
   let disposed = false;
   let failed = false;
-  let visible = true;
+  let visible = typeof IntersectionObserver !== "function";
   let dirty = true;
   let needs_frame = true;
 
@@ -139,6 +166,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
 
     failed = true;
     cancel();
+    stop_observing();
     host.dataset.follyTerminalRenderer = "static";
     host.dataset.follyTerminalError =
       error instanceof Error ? error.message : String(error);
@@ -203,7 +231,10 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
       return;
     }
 
-    host.dataset.follyTerminalRenderer = "vgpu";
+    if (host.dataset.follyTerminalRenderer !== "vgpu") {
+      host.dataset.follyTerminalRenderer = "vgpu";
+    }
+
     needs_frame = false;
     if (!motion_query.matches) request();
   };
@@ -237,7 +268,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
         glyphs,
         on_error: fail,
         on_state: (state) => {
-          host.dataset.follyTerminalGpuState = state;
+          if (!disposed && !failed) host.dataset.follyTerminalGpuState = state;
         },
       });
       if (disposed || failed) {
@@ -298,11 +329,18 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
       : null;
   intersection_observer?.observe(host);
 
-  const display_observer = new MutationObserver(invalidate);
-  display_observer.observe(document.documentElement, { attributes: true });
+  const leave_display = watch_display(host.ownerDocument, invalidate);
 
   motion_query.addEventListener("change", motion_change);
   document.addEventListener("visibilitychange", sync);
+
+  const stop_observing = () => {
+    resize_observer.disconnect();
+    intersection_observer?.disconnect();
+    leave_display();
+    motion_query.removeEventListener("change", motion_change);
+    document.removeEventListener("visibilitychange", sync);
+  };
 
   const controller = {
     dispose() {
@@ -310,11 +348,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
 
       disposed = true;
       cancel();
-      resize_observer.disconnect();
-      intersection_observer?.disconnect();
-      display_observer.disconnect();
-      motion_query.removeEventListener("change", motion_change);
-      document.removeEventListener("visibilitychange", sync);
+      stop_observing();
       release();
       host.dataset.follyTerminalRenderer = "static";
       host[TERMINAL_RUNTIME] = null;

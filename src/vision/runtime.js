@@ -12,15 +12,15 @@ import {
 
 const reduced_motion_query = "(prefers-reduced-motion: reduce)";
 
-const current_size = (canvas, dpr_cap) => {
+const canvas_pixel_ratio = (dpr_cap) =>
+  Math.min(Math.max(globalThis.window?.devicePixelRatio || 1, 1), dpr_cap);
+
+const current_size = (canvas, dpr) => {
   const rect = canvas.getBoundingClientRect?.() ?? {
     width: canvas.clientWidth || 1,
     height: canvas.clientHeight || 1,
   };
-  const dpr = Math.min(
-    Math.max(globalThis.window?.devicePixelRatio || 1, 1),
-    dpr_cap,
-  );
+
   return {
     width: Math.max(1, Math.round(rect.width || 1)),
     height: Math.max(1, Math.round(rect.height || 1)),
@@ -57,8 +57,13 @@ export const create_gpu_effect_runtime = async ({
   let current_image = image;
   let current_image_width = image_width;
   let current_image_height = image_height;
+  let size_dirty = false;
+  let previous_limit;
+  let minimum_frame_ms = minimum_frame_interval(60);
+  let deadline = null;
 
-  const state = create_frame_state(owner);
+  const motion = globalThis.window?.matchMedia?.(reduced_motion_query);
+  const state = create_frame_state(owner, motion?.matches === true);
   const listener_cleanups = [];
   const alive = () =>
     !state.disposed && is_owner_alive() && owner?.isConnected !== false;
@@ -82,6 +87,7 @@ export const create_gpu_effect_runtime = async ({
   const request_frame = () => {
     if (
       !active() ||
+      !renderer ||
       state.frame !== null ||
       state.rendering ||
       typeof globalThis.requestAnimationFrame !== "function"
@@ -99,6 +105,7 @@ export const create_gpu_effect_runtime = async ({
     if (!active()) {
       cancel_frame();
       state.last_frame_time = null;
+      deadline = null;
       return;
     }
     request_frame();
@@ -111,6 +118,11 @@ export const create_gpu_effect_runtime = async ({
     }
     state.needs_render = true;
     request_frame();
+  };
+
+  const handle_resize = () => {
+    size_dirty = true;
+    invalidate();
   };
 
   function cancel_frame() {
@@ -131,7 +143,11 @@ export const create_gpu_effect_runtime = async ({
     }
 
     try {
-      const next_size = current_size(next_renderer.canvas, dpr_cap);
+      const next_size = current_size(
+        next_renderer.canvas,
+        canvas_pixel_ratio(dpr_cap),
+      );
+
       next_renderer.resize(next_size.width, next_size.height, next_size.dpr);
       const next_handle = await next_renderer.prepare({
         image: current_image,
@@ -146,16 +162,14 @@ export const create_gpu_effect_runtime = async ({
         next_renderer.dispose?.();
         return null;
       }
-      next_handle.resize(next_size.width, next_size.height);
 
-      return { renderer: next_renderer, handle: next_handle };
+      return { renderer: next_renderer, handle: next_handle, size: next_size };
     } catch (error_value) {
       const failed_backend = next_renderer.backend;
       next_renderer.dispose?.();
       if (mode === "auto" && failed_backend === "webgpu" && alive()) {
         const replacement = canvas_to_use.cloneNode(false);
         canvas_to_use.replaceWith(replacement);
-        render_canvas = replacement;
         return initialize_renderer(replacement, "webgl2");
       }
       throw error_value;
@@ -170,6 +184,7 @@ export const create_gpu_effect_runtime = async ({
     state.first_frame_rendered = false;
     state.last_frame_time = null;
     state.elapsed_ms = 0;
+    deadline = null;
     state.needs_render = true;
 
     const old_renderer = renderer;
@@ -184,7 +199,6 @@ export const create_gpu_effect_runtime = async ({
     }
     const replacement = old_canvas.cloneNode(false);
     old_canvas.replaceWith(replacement);
-    render_canvas = replacement;
     try {
       const initialized = await initialize_renderer(replacement, "webgl2");
       if (!initialized || !alive()) {
@@ -194,8 +208,12 @@ export const create_gpu_effect_runtime = async ({
         on_error(reason);
         return;
       }
+      state.resize_observer?.unobserve(render_canvas);
       renderer = initialized.renderer;
       handle = initialized.handle;
+      render_canvas = renderer.canvas;
+      state.size = initialized.size;
+      state.resize_observer?.observe(render_canvas);
       fallback_attempted = true;
       state.needs_render = true;
       update_activity();
@@ -220,20 +238,30 @@ export const create_gpu_effect_runtime = async ({
   async function draw_frame(frame_time) {
     state.frame = null;
 
-    if (!active()) {
+    if (!active() || !renderer) {
       state.last_frame_time = null;
+      deadline = null;
       return;
     }
-    const minimum_frame_ms = minimum_frame_interval(
-      read_frame_rate(maximum_frame_rate),
-    );
-    if (
-      !state.motion_reduced &&
-      state.last_frame_time !== null &&
-      frame_time - state.last_frame_time < minimum_frame_ms - 0.5
-    ) {
-      request_frame();
-      return;
+    if (!state.motion_reduced) {
+      const limit = typeof maximum_frame_rate === "function"
+        ? maximum_frame_rate()
+        : maximum_frame_rate;
+      if (limit !== previous_limit) {
+        previous_limit = limit;
+        minimum_frame_ms = minimum_frame_interval(read_frame_rate(limit));
+        deadline = null;
+      }
+      if (minimum_frame_ms > 0) {
+        if (deadline === null) deadline = frame_time;
+        if (frame_time + 0.25 < deadline) {
+          request_frame();
+          return;
+        }
+        deadline +=
+          Math.max(1, Math.floor((frame_time - deadline) / minimum_frame_ms) + 1) *
+          minimum_frame_ms;
+      }
     }
 
     advance_frame_clock(state, frame_time);
@@ -241,25 +269,28 @@ export const create_gpu_effect_runtime = async ({
     state.rendering = true;
 
     try {
-      const size = current_size(render_canvas, dpr_cap);
-      if (
-        size.width !== state.size.width ||
-        size.height !== state.size.height ||
-        size.dpr !== state.size.dpr
-      ) {
-        state.size = size;
-        renderer.resize(size.width, size.height, size.dpr);
-        handle.resize(size.width, size.height);
+      const dpr = canvas_pixel_ratio(dpr_cap);
+
+      if (size_dirty || dpr !== state.size.dpr) {
+        const size = size_dirty
+          ? current_size(render_canvas, dpr)
+          : { ...state.size, dpr };
+        size_dirty = false;
+
+        if (
+          size.width !== state.size.width ||
+          size.height !== state.size.height ||
+          size.dpr !== state.size.dpr
+        ) {
+          state.size = size;
+          renderer.resize(size.width, size.height, size.dpr);
+          handle.resize(size.width, size.height);
+        }
       }
 
-      await renderer.render(
-        [
-          {
-            handle,
-            rect: { left: 0, top: 0, width: size.width, height: size.height },
-            clip: { left: 0, top: 0, right: size.width, bottom: size.height },
-          },
-        ],
+      const drawing_renderer = renderer;
+      await drawing_renderer.render(
+        handle,
         state.motion_reduced ? 0 : state.elapsed_ms / 1000,
       );
 
@@ -267,17 +298,16 @@ export const create_gpu_effect_runtime = async ({
         dispose();
         return;
       }
-      if (!state.first_frame_rendered) {
+      if (renderer === drawing_renderer && !state.first_frame_rendered) {
         state.first_frame_rendered = true;
-        on_first_frame(renderer.backend);
+        on_first_frame(drawing_renderer.backend);
       }
     } catch (error_value) {
       await handle_renderer_loss(error_value);
-      return;
     } finally {
       state.rendering = false;
+      request_frame();
     }
-    request_frame();
   }
 
   const initialized = await initialize_renderer(canvas, backend);
@@ -289,52 +319,36 @@ export const create_gpu_effect_runtime = async ({
   renderer = initialized.renderer;
   handle = initialized.handle;
   render_canvas = renderer.canvas;
+  state.size = initialized.size;
 
-  const handle_resize = () => {
-    if (!alive()) {
-      dispose();
-      return;
-    }
-    invalidate();
-  };
   try {
-    observe_effect_size(
-      owner,
-      render_canvas,
-      state,
-      listener_cleanups,
-      handle_resize,
-    );
+    observe_effect_size(render_canvas, state, listener_cleanups, handle_resize);
     observe_effect_visibility(owner, state, listener_cleanups, update_activity);
 
-    const motion = globalThis.window?.matchMedia?.(reduced_motion_query);
+    const listener = () => {
+      state.motion_reduced = motion.matches === true;
+      state.last_frame_time = null;
+      deadline = null;
+      invalidate();
+    };
     if (motion?.addEventListener) {
-      const listener = () => {
-        state.motion_reduced = motion.matches === true;
-        state.last_frame_time = null;
-        invalidate();
-      };
       motion.addEventListener("change", listener);
       listener_cleanups.push(() =>
         motion.removeEventListener("change", listener),
       );
     } else if (motion?.addListener) {
-      const listener = () => {
-        state.motion_reduced = motion.matches === true;
-        state.last_frame_time = null;
-        invalidate();
-      };
       motion.addListener(listener);
       listener_cleanups.push(() => motion.removeListener(listener));
     }
 
-    state.size = current_size(render_canvas, dpr_cap);
-    renderer.resize(state.size.width, state.size.height, state.size.dpr);
-    handle.resize(state.size.width, state.size.height);
+    if (motion) state.motion_reduced = motion.matches;
     request_frame();
 
     return {
       backend: renderer.backend,
+      get canvas() {
+        return render_canvas;
+      },
       dispose,
       invalidate,
       set_image(next_image, next_width, next_height) {
@@ -343,8 +357,9 @@ export const create_gpu_effect_runtime = async ({
         current_image_height = next_height;
 
         const upload = handle?.set_image?.(next_image, next_width, next_height);
-        upload?.catch?.((error_value) => handle_renderer_loss(error_value));
-        invalidate();
+        upload?.then(invalidate, (error_value) =>
+          handle_renderer_loss(error_value),
+        );
       },
     };
   } catch (error_value) {

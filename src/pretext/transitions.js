@@ -264,11 +264,11 @@ export const transition_pretext_content = async (
     const travel = transition_travel(options);
     const well = name === "crumble" ? transition_well(options) : null;
     // The native animation moves each fragment toward the well.
-    const travel_of = (fragment) => {
+    const travel_of = (fragment, origin) => {
       if (!well) return travel;
 
-      const origin = root.getBoundingClientRect();
       const bounds = fragment.getBoundingClientRect();
+
       return [
         origin.left + well[0] - bounds.left - bounds.width / 2,
         origin.top + well[1] - bounds.top - bounds.height / 2,
@@ -322,6 +322,8 @@ export const transition_pretext_content = async (
 
       if (!can_animate(fragments)) return true;
 
+      const origin = well && root.getBoundingClientRect();
+
       return animate_fragments(
         root,
         fragments,
@@ -331,7 +333,7 @@ export const transition_pretext_content = async (
         stagger_ms,
         multiplier,
         generation,
-        travel_of,
+        (fragment) => travel_of(fragment, origin),
       );
     };
 

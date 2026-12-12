@@ -90,7 +90,6 @@ export const update_banner_image = (state, loaded_image, next_source) => {
   state.image_source = next_source;
   state.image_width = next_width;
   state.image_height = next_height;
-  state.effect?.set_image(loaded_image, next_width, next_height);
-  state.runtime?.invalidate();
+  state.runtime?.set_image(loaded_image, next_width, next_height);
   return true;
 };

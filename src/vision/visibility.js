@@ -52,7 +52,6 @@ export const observe_effect_visibility = (
 };
 
 export const observe_effect_size = (
-  owner,
   canvas,
   state,
   listener_cleanups,
@@ -60,7 +59,7 @@ export const observe_effect_size = (
 ) => {
   if (typeof globalThis.ResizeObserver === "function") {
     state.resize_observer = new globalThis.ResizeObserver(handle_resize);
-    state.resize_observer.observe(owner ?? canvas);
+    state.resize_observer.observe(canvas);
   }
 
   if (typeof globalThis.window?.addEventListener === "function") {

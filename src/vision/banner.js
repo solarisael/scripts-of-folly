@@ -27,21 +27,21 @@ const matching_banners = (node) => {
 };
 
 const hydrate_banner = (banner, backend = "auto") => {
-  if (
-    active_banners.has(banner) ||
-    hydrating_banners.has(banner) ||
-    banner.isConnected !== true
-  )
-    return;
+  if (hydrating_banners.has(banner) || banner.isConnected !== true) return;
 
   const canvas = banner.querySelector(CANVAS_SELECTOR);
+  const active = active_banners.get(banner);
+
+  if (active) {
+    if (canvas === active.runtime.canvas) return;
+    banner_disposals.get(banner)?.();
+  }
   if (!canvas || canvas.nodeName !== "CANVAS") return;
 
   const state = {
     banner,
     breakout_observer: null,
     disposed: false,
-    effect: null,
     image: null,
     image_height: 0,
     image_source: "",
@@ -49,7 +49,6 @@ const hydrate_banner = (banner, backend = "auto") => {
     initialized: false,
     initializing: false,
     runtime: null,
-    visual_ready: false,
   };
 
   const listener_cleanups = [];
@@ -78,7 +77,6 @@ const hydrate_banner = (banner, backend = "auto") => {
     state.breakout_observer = null;
     state.runtime?.dispose?.();
     state.runtime = null;
-    state.effect = null;
     active_banners.delete(banner);
     hydrating_banners.delete(banner);
     banner_disposals.delete(banner);
@@ -121,6 +119,8 @@ const hydrate_banner = (banner, backend = "auto") => {
       }
 
       state.initializing = true;
+      const image = state.image;
+      const image_source = state.image_source;
       try {
         const runtime = await create_gpu_effect_runtime({
           owner: banner,
@@ -135,14 +135,13 @@ const hydrate_banner = (banner, backend = "auto") => {
           on_renderer_reset: restore_native_surface,
           on_first_frame: (renderer_backend) => {
             if (!is_alive()) return;
-            state.visual_ready = true;
             banner.setAttribute(RENDERER_ATTRIBUTE, renderer_backend);
             banner.classList.add(GPU_READY_CLASS, VISUAL_READY_CLASS);
             banner.classList.remove(HYDRATING_CLASS);
           },
           on_error: dispose,
-          maximum_frame_rate:
-            globalThis.document?.documentElement?.dataset?.siteFps ?? 60,
+          maximum_frame_rate: () =>
+            banner.ownerDocument.documentElement.dataset.siteFps,
         });
         if (!runtime || !is_alive()) {
           runtime?.dispose?.();
@@ -150,8 +149,10 @@ const hydrate_banner = (banner, backend = "auto") => {
         }
 
         state.runtime = runtime;
-        state.effect = runtime;
         state.initialized = true;
+        if (image !== state.image || image_source !== state.image_source) {
+          runtime.set_image(state.image, state.image_width, state.image_height);
+        }
         active_banners.set(banner, state);
         hydrating_banners.delete(banner);
       } catch (error_value) {
@@ -248,7 +249,7 @@ export const install_vision_banners = ({
     for (const record of records) {
       for (const node of record.removedNodes) {
         for (const banner of matching_banners(node))
-          banner_disposals.get(banner)?.();
+          if (!root.contains(banner)) banner_disposals.get(banner)?.();
       }
       for (const node of record.addedNodes) {
         for (const banner of matching_banners(node))

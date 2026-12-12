@@ -3,6 +3,7 @@ import {
   materializeRichInlineLineRange,
   prepareRichInline,
 } from "@chenglou/pretext/rich-inline";
+import { is_internal_node } from "../gpu/targets.js";
 import { extract_pretext_source } from "./source.js";
 import { layout_shaped_pretext_lines } from "./shaped_layout.js";
 import { render_pretext_lines } from "./render.js";
@@ -14,12 +15,17 @@ const SHAPE_HYDRATED_ATTRIBUTE = "data-sol-pretext-shape-hydrated";
 
 const generated_attribute = (name) =>
   Boolean(name) &&
-  (name.startsWith("data-folly-") || name.startsWith("data-sol-pretext-"));
+  (name.startsWith("data-folly-") ||
+    (name.startsWith("data-sol-pretext-") && name !== SHAPE_ATTRIBUTE) ||
+    name === "data-text-fx-hydrated" ||
+    name === "data-combat-tokens-hydrated");
 
 const GENERATED_LAYOUT_CLASSES = new Set([
   "sol__pretext_justified",
   "sol__pretext_shaped",
   "sol__pretext_transitioning",
+  "folly-transition-ink",
+  "folly-transition-fade",
 ]);
 
 const strip_generated_classes = (value) =>
@@ -44,11 +50,16 @@ const emit = (root, name) => {
 };
 
 const source_cache = new WeakMap();
-const last_width = new WeakMap();
+const last_layout = new WeakMap();
+
+const has_rendered_lines = (root) =>
+  root.firstElementChild?.classList.contains("sol__pretext_line");
 
 const rendered_surface = (root) =>
-  root.hasAttribute(HYDRATED_ATTRIBUTE) &&
-  root.querySelector(".sol__pretext_line") !== null;
+  root.hasAttribute(HYDRATED_ATTRIBUTE) && has_rendered_lines(root);
+
+const generated_surface = (node) =>
+  node.matches?.(".sol__pretext_line") || is_internal_node(node);
 
 export const reset_pretext_source = (root, options = {}) => {
   const source = source_cache.get(root);
@@ -67,7 +78,7 @@ export const reset_pretext_source = (root, options = {}) => {
   }
 
   source_cache.delete(root);
-  last_width.delete(root);
+  last_layout.delete(root);
 };
 
 const read_source = (root) => {
@@ -81,19 +92,6 @@ const read_source = (root) => {
   }
 
   return source;
-};
-
-const prepared_for = (source) => {
-  const signature = source.items
-    .map((item) => `${item.text}\u0000${item.font}\u0000${item.letterSpacing}`)
-    .join("\u0001");
-
-  if (!source.prepared || source.signature !== signature) {
-    source.prepared = prepareRichInline(source.items);
-    source.signature = signature;
-  }
-
-  return source.prepared;
 };
 
 const cursor_is_forward = (before, after) =>
@@ -119,19 +117,31 @@ const layout_plain_lines = (prepared, width) => {
   return lines;
 };
 
-export const layout_pretext_root = (root) => {
+const layout_root = (root, only_if_changed) => {
   if (!is_root(root)) return false;
 
   const width = root.clientWidth;
+  const shape = root.dataset.solPretextShape || null;
+  const previous = last_layout.get(root);
+
   if (!Number.isFinite(width) || width <= 0) return false;
+  if (
+    only_if_changed &&
+    previous?.width === width &&
+    previous.shape === shape &&
+    rendered_surface(root)
+  )
+    return true;
+
+  if (previous && !has_rendered_lines(root))
+    reset_pretext_source(root, { restore: false });
 
   emit(root, "folly:pretext-before-layout");
 
   const source = read_source(root);
   if (!source || !source.items.length) return false;
 
-  const prepared = prepared_for(source);
-  const shape = root.dataset.solPretextShape || null;
+  const prepared = (source.prepared ??= prepareRichInline(source.items));
   const lines = shape
     ? layout_shaped_pretext_lines({ prepared, width, shape })
     : layout_plain_lines(prepared, width);
@@ -143,10 +153,12 @@ export const layout_pretext_root = (root) => {
     width,
     shape,
   });
-  last_width.set(root, width);
+  last_layout.set(root, { width, shape });
 
   return lines.length > 0;
 };
+
+export const layout_pretext_root = (root) => layout_root(root, false);
 
 const roots_in = (scope) => {
   if (!scope || typeof scope.querySelectorAll !== "function") return [];
@@ -154,9 +166,7 @@ const roots_in = (scope) => {
   const roots = [];
   if (is_root(scope)) roots.push(scope);
 
-  for (const root of scope.querySelectorAll(PRETEXT_SELECTOR)) {
-    if (!roots.includes(root)) roots.push(root);
-  }
+  for (const root of scope.querySelectorAll(PRETEXT_SELECTOR)) roots.push(root);
 
   return roots;
 };
@@ -180,21 +190,15 @@ export const install_pretext = ({ root = document } = {}) => {
   let disposed = false;
   let refresh_pending = false;
   const observed = new Set();
-  const pending = new Set();
+  let pending = new Map();
+  const in_scope = (target) => root.contains(target);
 
   const resize_observer =
     typeof ResizeObserver === "function"
       ? new ResizeObserver((entries) => {
           if (disposed) return;
 
-          for (const entry of entries) {
-            const target = entry.target;
-            if (!is_root(target)) continue;
-
-            const width = target.clientWidth;
-            if (width > 0 && width !== last_width.get(target))
-              layout_pretext_root(target);
-          }
+          for (const { target } of entries) schedule(target);
         })
       : null;
 
@@ -205,10 +209,10 @@ export const install_pretext = ({ root = document } = {}) => {
     resize_observer?.observe(pretext_root);
   };
 
-  const schedule = (pretext_root) => {
-    if (disposed || !is_root(pretext_root)) return;
+  const schedule = (pretext_root, stale_source = false) => {
+    if (disposed || !is_root(pretext_root) || !in_scope(pretext_root)) return;
 
-    pending.add(pretext_root);
+    pending.set(pretext_root, stale_source || pending.get(pretext_root));
     if (refresh_pending) return;
 
     refresh_pending = true;
@@ -216,26 +220,97 @@ export const install_pretext = ({ root = document } = {}) => {
       refresh_pending = false;
       if (disposed) return;
 
-      for (const target of pending) {
-        pending.delete(target);
-        if (target.isConnected !== false) layout_pretext_root(target);
+      const batch = pending;
+      pending = new Map();
+
+      for (const [target, reset_source] of batch) {
+        if (!target.isConnected || !observed.has(target) || !in_scope(target))
+          continue;
+
+        if (reset_source) reset_pretext_source(target);
+        layout_root(target, true);
       }
     });
   };
 
-  const refresh = (scope = root) => {
+  const release_root = (target) => {
+    resize_observer?.unobserve(target);
+    observed.delete(target);
+    pending.delete(target);
+    reset_pretext_source(target);
+  };
+
+  const refresh = (scope = root, moved = false) => {
     if (disposed) return;
 
     for (const pretext_root of roots_in(scope)) {
+      if (!in_scope(pretext_root)) continue;
+
+      const reparented = moved && observed.has(pretext_root);
       observe_root(pretext_root);
-      schedule(pretext_root);
+      schedule(pretext_root, reparented);
+    }
+  };
+
+  const handle_children = (record, target) => {
+    const pretext_root = target?.closest?.(PRETEXT_SELECTOR);
+
+    if (pretext_root) {
+      if (rendered_surface(pretext_root)) {
+        // The lines and whitespace are ours. An author replacement consumed
+        // by a synchronous layout is also stale by the time it is delivered.
+        if (target === pretext_root && record.addedNodes.length > 0) {
+          for (const node of record.addedNodes) {
+            if (
+              node.parentNode === target &&
+              node.nodeType !== 3 &&
+              !generated_surface(node)
+            ) {
+              schedule(pretext_root, true);
+              break;
+            }
+          }
+        }
+
+        return;
+      }
+
+      schedule(pretext_root, true);
     }
 
-    for (const pretext_root of observed) {
-      if (!pretext_root.isConnected) {
-        resize_observer?.unobserve(pretext_root);
-        observed.delete(pretext_root);
-        source_cache.delete(pretext_root);
+    for (const node of record.addedNodes) {
+      if (is_element(node) && !generated_surface(node)) refresh(node, true);
+    }
+  };
+
+  const handle_attribute = (record, target) => {
+    const name = record.attributeName;
+
+    if (generated_attribute(name) || is_internal_node(target)) return;
+    if (
+      name === "class" &&
+      strip_generated_classes(record.oldValue) ===
+        strip_generated_classes(target.getAttribute("class"))
+    )
+      return;
+
+    const pretext_root = target?.closest?.(PRETEXT_SELECTOR);
+
+    if (pretext_root) {
+      if (target !== pretext_root && rendered_surface(pretext_root)) return;
+      if (!in_scope(pretext_root)) return;
+
+      observe_root(pretext_root);
+      schedule(pretext_root, name !== SHAPE_ATTRIBUTE);
+      return;
+    }
+
+    if (observed.has(target) && !is_root(target)) release_root(target);
+
+    // Inherited authored styling may affect every Pretext root below it.
+    if (observed.size && target?.firstElementChild) {
+      for (const candidate of target.querySelectorAll(PRETEXT_SELECTOR)) {
+        if (observed.has(candidate)) schedule(candidate, true);
       }
     }
   };
@@ -246,77 +321,29 @@ export const install_pretext = ({ root = document } = {}) => {
           if (disposed) return;
 
           for (const record of records) {
-            if (record.type === "childList") {
-              const changed_nodes = [
-                ...record.addedNodes,
-                ...record.removedNodes,
-              ];
-              if (
-                changed_nodes.length &&
-                changed_nodes.every((node) =>
-                  node.matches?.(".folly-gpu-canvas, [data-folly-transition]"),
-                )
-              )
-                continue;
-            }
-
             const target = is_element(record.target)
               ? record.target
-              : record.target.parentElement || record.target.documentElement;
-            let pretext_root =
-              target?.closest?.(PRETEXT_SELECTOR) ||
-              (is_root(target) ? target : null);
-            if (!pretext_root) {
-              for (const candidate of observed) {
-                if (target?.contains?.(candidate)) {
-                  pretext_root = candidate;
-                  break;
+              : record.target.parentElement;
+
+            if (record.type === "attributes") {
+              handle_attribute(record, target);
+            } else if (record.type === "childList") {
+              for (const node of record.removedNodes) {
+                if (
+                  !is_element(node) || generated_surface(node) || in_scope(node)
+                )
+                  continue;
+
+                for (const removed_root of roots_in(node)) {
+                  if (observed.has(removed_root)) release_root(removed_root);
                 }
               }
-            }
+              handle_children(record, target);
+            } else {
+              const pretext_root = target?.closest?.(PRETEXT_SELECTOR);
 
-            if (pretext_root && rendered_surface(pretext_root)) {
-              const own_children =
-                record.type === "childList" &&
-                target === pretext_root &&
-                Array.from(record.addedNodes).every(
-                  (node) =>
-                    node.nodeType === 3 || node.matches?.(".sol__pretext_line"),
-                );
-              const own_root_class =
-                record.type === "attributes" &&
-                target === pretext_root &&
-                record.attributeName === "class" &&
-                strip_generated_classes(record.oldValue) ===
-                  strip_generated_classes(pretext_root.className);
-              if (
-                own_children ||
-                own_root_class ||
-                (target !== pretext_root && pretext_root.contains(target))
-              )
-                continue;
-            }
-            if (
-              record.type === "attributes" &&
-              generated_attribute(record.attributeName)
-            )
-              continue;
-
-            if (pretext_root) {
-              reset_pretext_source(pretext_root);
-              observe_root(pretext_root);
-              schedule(pretext_root);
-            }
-
-            if (record.type === "childList") {
-              for (const node of record.addedNodes) {
-                if (!is_element(node)) continue;
-
-                for (const added_root of roots_in(node)) {
-                  observe_root(added_root);
-                  schedule(added_root);
-                }
-              }
+              if (pretext_root && !rendered_surface(pretext_root))
+                schedule(pretext_root, true);
             }
           }
         })
@@ -330,7 +357,11 @@ export const install_pretext = ({ root = document } = {}) => {
   });
 
   const on_swap = (event) => {
-    if (!disposed) refresh(event?.detail?.target || root);
+    if (disposed) return;
+
+    const target = event?.detail?.target;
+
+    refresh(target && in_scope(target) ? target : event.target ?? root);
   };
   doc.addEventListener("htmx:afterSwap", on_swap);
   doc.addEventListener("htmx:historyRestore", on_swap);
@@ -338,15 +369,16 @@ export const install_pretext = ({ root = document } = {}) => {
   const fonts = doc.fonts;
   const on_fonts = () => {
     for (const pretext_root of observed) {
-      reset_pretext_source(pretext_root);
-      schedule(pretext_root);
+      schedule(pretext_root, true);
     }
   };
   fonts?.addEventListener?.("loadingdone", on_fonts);
   fonts?.addEventListener?.("loadingerror", on_fonts);
-  Promise.resolve(fonts?.ready).then(() => {
-    if (!disposed) refresh(root);
-  });
+  if (fonts?.status === "loading") {
+    fonts.ready.then(() => {
+      if (!disposed) on_fonts();
+    });
+  }
 
   refresh(root);
 

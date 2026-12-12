@@ -208,10 +208,10 @@ export const create_vision_backend = async (
       return handle;
     },
 
-    async render(entries, time_seconds) {
+    async render(handle, time_seconds) {
       if (disposed || !surface || !draw) return;
 
-      for (const entry of entries ?? []) entry.handle?._set_time(time_seconds);
+      handle._set_time(time_seconds);
 
       api.frame(gpu, (current) => {
         current.pass(surface, (pass) => pass.draw(draw));

@@ -1,6 +1,7 @@
 // Auto entry: hydrate text and interaction effects, then install the optional
 // GPU controller once for this page.
 
+import { TEXT_FX_EFFECT_CLASS_MAP } from "./contract.js";
 import { hydrate_text_effects } from "./text_effects.js";
 import { hydrate_interactions } from "./interactions.js";
 import { install_pretext } from "../pretext/index.js";
@@ -17,34 +18,30 @@ const hydrate_all = (root_node) => {
 const window_any = /** @type {any} */ (globalThis);
 
 const fx_hydration_selector =
-  "[data-text-fx], [class*='fx-'], [class*='sol__text_fx'], [class*='sol__block_fx'], [data-ix], [class*='sol__ix']";
+  "[data-text-fx], [class*='fx-'], [class*='sol__text_fx'], [class*='sol__block_fx'], [data-ix]";
+
+const marker_attributes = ["class", "data-ix", "data-text-fx"];
+const marker_effects = Object.keys(TEXT_FX_EFFECT_CLASS_MAP);
+
+for (const channel of ["intensity", "motion", "speed"]) {
+  marker_attributes.push(`data-text-fx-${channel}`);
+
+  for (const effect of marker_effects) {
+    marker_attributes.push(
+      `data-text-fx-${effect.replaceAll("_", "-")}-${channel}`,
+    );
+  }
+}
 
 const should_hydrate_attribute_mutation = (mutation_record) => {
   const target_node = mutation_record.target;
 
-  if (!(target_node instanceof HTMLElement)) {
-    return false;
-  }
-
-  const attribute_name = mutation_record.attributeName ?? "";
-
-  if (
-    attribute_name === "style" ||
-    attribute_name === "data-text-fx-hydrated" ||
-    attribute_name === "data-combat-tokens-hydrated"
-  ) {
-    return false;
-  }
-
-  if (
-    attribute_name !== "class" &&
-    attribute_name !== "data-ix" &&
-    !attribute_name.startsWith("data-text-fx")
-  ) {
-    return false;
-  }
-
-  return target_node.matches(fx_hydration_selector);
+  return (
+    target_node instanceof HTMLElement &&
+    mutation_record.oldValue !==
+      target_node.getAttribute(mutation_record.attributeName) &&
+    target_node.matches(fx_hydration_selector)
+  );
 };
 
 const node_contains_hydration_target = (node_value) => {
@@ -73,13 +70,20 @@ const schedule_hydrate_all = (root_node) => {
   }
 
   queued_hydration_frame = window.requestAnimationFrame(() => {
-    const roots = Array.from(queued_hydration_roots);
-    queued_hydration_roots.clear();
     queued_hydration_frame = 0;
 
-    for (const root of roots) {
-      hydrate_all(root);
+    for (const root of queued_hydration_roots) {
+      if (!root.isConnected) continue;
+
+      let ancestor = root.parentElement;
+      while (ancestor && !queued_hydration_roots.has(ancestor)) {
+        ancestor = ancestor.parentElement;
+      }
+
+      if (!ancestor) hydrate_all(root);
     }
+
+    queued_hydration_roots.clear();
   });
 };
 
@@ -89,7 +93,9 @@ if (
   !window_any.__text_fx_dom_ready_bound
 ) {
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => hydrate_all());
+    document.addEventListener("DOMContentLoaded", () => hydrate_all(), {
+      once: true,
+    });
   } else {
     hydrate_all();
   }
@@ -102,15 +108,16 @@ if (
   typeof document !== "undefined" &&
   !window_any.__text_fx_after_swap_bound
 ) {
-  document.body?.addEventListener("htmx:afterSwap", (event) => {
+  document.addEventListener("htmx:afterSwap", (event) => {
     const swap_target = event?.detail?.target;
 
-    if (swap_target instanceof HTMLElement) {
+    if (swap_target instanceof HTMLElement && swap_target.isConnected) {
       hydrate_all(swap_target);
-      return;
+    } else if (event.target instanceof HTMLElement && event.target.isConnected) {
+      hydrate_all(event.target);
+    } else {
+      hydrate_all();
     }
-
-    hydrate_all();
   });
 
   window_any.__text_fx_after_swap_bound = true;
@@ -146,6 +153,8 @@ if (
 
   text_fx_mutation_observer.observe(document.documentElement, {
     attributes: true,
+    attributeFilter: marker_attributes,
+    attributeOldValue: true,
     childList: true,
     subtree: true,
   });

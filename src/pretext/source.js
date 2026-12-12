@@ -114,10 +114,13 @@ const safe_attributes = (element) => {
 
 const safe_inline_style = (element) => {
   const style = {};
+  const inline = element.style;
 
-  for (const property of element.style) {
+  for (let index = 0; index < inline.length; index += 1) {
+    const property = inline.item(index);
+
     if (STYLE_PROPERTY_RE.test(property))
-      style[property] = element.style.getPropertyValue(property);
+      style[property] = inline.getPropertyValue(property);
   }
 
   return style;
@@ -278,7 +281,6 @@ export const extract_pretext_source = (root) => {
     items,
     metadata,
     prepared: null,
-    signature: null,
     author_html: snapshot_source_html(root),
   };
 };

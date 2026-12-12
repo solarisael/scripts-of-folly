@@ -180,7 +180,13 @@ const find_ix_nodes = (root_node = document) => {
     return [];
   }
 
-  return Array.from(root_node.querySelectorAll("[data-ix]"));
+  const nodes = Array.from(root_node.querySelectorAll("[data-ix]"));
+
+  if (root_node instanceof HTMLElement && root_node.matches("[data-ix]")) {
+    nodes.unshift(root_node);
+  }
+
+  return nodes;
 };
 
 const hydrate_interactions = (root_node = document) => {

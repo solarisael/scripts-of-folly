@@ -118,11 +118,13 @@ export const render_pretext_lines = ({
     rendered_nodes.push(line_element, doc.createTextNode("\n"));
   }
 
-  root.classList.add("sol__pretext_justified");
+  root.classList.toggle("sol__pretext_justified", true);
   root.classList.toggle("sol__pretext_shaped", Boolean(shape));
-  root.dataset.solPretextHydrated = "true";
-  if (shape) root.dataset.solPretextShapeHydrated = shape;
-  else delete root.dataset.solPretextShapeHydrated;
+  if (root.dataset.solPretextHydrated !== "true")
+    root.dataset.solPretextHydrated = "true";
+  if (shape && root.dataset.solPretextShapeHydrated !== shape)
+    root.dataset.solPretextShapeHydrated = shape;
+  if (!shape) delete root.dataset.solPretextShapeHydrated;
 
   root.replaceChildren(...rendered_nodes);
   emit_layout_event(root, "folly:pretext-layout");
