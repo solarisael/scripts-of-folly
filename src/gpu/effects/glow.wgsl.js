@@ -18,8 +18,6 @@ fn glow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   // Two phrases on one page share the clock, so each takes its own phase from its size.
   let seed = hash21(vec2f(surface.x, surface.y));
   let breath = 1.0 + 0.15 * motion * sin(tempo * 6.2831853 / 4.2 + seed * 6.2831853);
-  let flame_field = ink_fbm(vec3f(uv.x * 2.6 - tempo * 0.05, uv.y * 0.5, tempo * 0.07 + seed * 17.0));
-  let flame = clamp(1.0 + 0.45 * motion * flame_field, 0.4, 1.6);
 
   // Heat rises: the widest halo is read from below the pixel, so it sits higher than the glyph.
   let shimmer = ink_simplex(vec3f(uv.x * 3.0, uv.y * 2.0 + tempo * 0.6, tempo * 0.3 + seed * 5.0));
@@ -35,6 +33,11 @@ fn glow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let outer = soft_mask(uv + heat_offset, em * (outer_reach * intensity));
   let middle = soft_mask(uv, em * (0.45 * intensity));
   let core = soft_mask(uv, em * (0.2 * intensity));
+
+  if (outer + middle + core == 0.0) { return ink; }
+
+  let flame_field = ink_fbm(vec3f(uv.x * 2.6 - tempo * 0.05, uv.y * 0.5, tempo * 0.07 + seed * 17.0));
+  let flame = clamp(1.0 + 0.45 * motion * flame_field, 0.4, 1.6);
 
   out.behind = over(out.behind, outer_color, outer * 0.3 * intensity * breath * flame);
   out.behind = over(out.behind, outer_color, middle * mix(0.4, 0.36, dark_page) * intensity * mix(1.0, flame, 0.7));

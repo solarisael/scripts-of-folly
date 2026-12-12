@@ -109,45 +109,116 @@ const reflect_program = (gl, handle, bindings, label) => {
   };
 };
 
-const compile_shader = (gl, stage, source, label) => {
-  const shader = gl.createShader(stage);
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error(
-      `${label}: GLSL compile failed. ${gl.getShaderInfoLog(shader)}`,
-    );
-  }
-  return shader;
-};
-
-const link_program = (gpu, source, glsl, label) => {
+// A status query waits until the driver has compiled and linked, so a link
+// reads no status until its program is needed: both stages compile and the
+// program links in one go, and the shader logs are read only on failure.
+// gpu.programs holds one link for each GLSL pair, shared by every effect and
+// draw of that shader, from its start.
+const start_link = (gpu, source, glsl) => {
   const { gl } = gpu;
   const vertex = glsl.vert ?? FULLSCREEN_VERTEX;
   const key = `${vertex}\n${glsl.frag}`;
-  const cached = gpu.programs.get(key);
-  if (cached) return cached;
+  const started = gpu.programs.get(key);
+
+  if (started) return started;
 
   const handle = gl.createProgram();
-  gl.attachShader(handle, compile_shader(gl, gl.VERTEX_SHADER, vertex, label));
-  gl.attachShader(
-    handle,
-    compile_shader(gl, gl.FRAGMENT_SHADER, glsl.frag, label),
-  );
+  const shaders = [
+    [gl.VERTEX_SHADER, vertex],
+    [gl.FRAGMENT_SHADER, glsl.frag],
+  ].map(([stage, text]) => {
+    const shader = gl.createShader(stage);
+    gl.shaderSource(shader, text);
+    gl.compileShader(shader);
+    gl.attachShader(handle, shader);
+    return shader;
+  });
   gl.linkProgram(handle);
-  if (!gl.getProgramParameter(handle, gl.LINK_STATUS)) {
-    throw new Error(
-      `${label}: GLSL link failed. ${gl.getProgramInfoLog(handle)}`,
-    );
-  }
-  const program = reflect_program(
-    gl,
+  const link = {
+    key,
     handle,
-    wgsl_bindings(source.wgsl, label),
+    shaders,
+    wgsl: source.wgsl,
+    state: "linking", // linking | linked | failed
+    failure: null,
+    program: null,
+    done: null,
+  };
+  gpu.programs.set(key, link);
+  return link;
+};
+
+// The one status query of a link; it waits while the driver still links. A
+// failed link keeps its reason for the effects that share it and leaves the
+// cache, so a later compile of the source starts again.
+const settle_link = (gpu, link) => {
+  const { gl } = gpu;
+  const { handle, shaders } = link;
+
+  if (gl.getProgramParameter(handle, gl.LINK_STATUS)) {
+    link.state = "linked";
+    for (const shader of shaders) gl.detachShader(handle, shader);
+  } else {
+    const failed = shaders.find(
+      (shader) => !gl.getShaderParameter(shader, gl.COMPILE_STATUS),
+    );
+
+    link.failure = failed
+      ? `GLSL compile failed. ${gl.getShaderInfoLog(failed)}`
+      : `GLSL link failed. ${gl.getProgramInfoLog(handle)}`;
+    link.state = "failed";
+    gpu.programs.delete(link.key);
+    gl.deleteProgram(handle);
+  }
+  for (const shader of shaders) gl.deleteShader(shader);
+  link.shaders = [];
+};
+
+const finish_link = (gpu, link, label) => {
+  if (link.state === "linking") settle_link(gpu, link);
+
+  if (link.state === "failed") throw new Error(`${label}: ${link.failure}`);
+
+  link.program ??= reflect_program(
+    gpu.gl,
+    link.handle,
+    wgsl_bindings(link.wgsl, label),
     label,
   );
-  gpu.programs.set(key, program);
-  return program;
+
+  return link.program;
+};
+
+const link_program = (gpu, source, glsl, label) =>
+  finish_link(gpu, start_link(gpu, source, glsl), label);
+
+// Resolves once the driver has finished `link`, without waiting on the main
+// thread: KHR_parallel_shader_compile answers COMPLETION_STATUS_KHR at once.
+// Without the extension the first status query waits for the driver; it
+// comes one task later, so the other links of the caller start first.
+const link_done = (gpu, link) => {
+  link.done ??= new Promise((resolve) => {
+    const { gl, parallel_compile } = gpu;
+    const poll = () => {
+      if (
+        !parallel_compile ||
+        link.state !== "linking" ||
+        gl.isContextLost() ||
+        gl.getProgramParameter(
+          link.handle,
+          parallel_compile.COMPLETION_STATUS_KHR,
+        )
+      ) {
+        resolve();
+      } else {
+        setTimeout(poll, 0);
+      }
+    };
+
+    setTimeout(poll, 0);
+  });
+
+  return link.done;
 };
 
 const apply_output = (gl, state) => {
@@ -163,6 +234,8 @@ const apply_output = (gl, state) => {
 };
 
 const use_program = (state) => {
+  if (state.disposed) throw new Error(`${state.label}: the draw is disposed.`);
+
   const { gl } = state.gpu;
   state.program ??= link_program(
     state.gpu,
@@ -232,6 +305,7 @@ const create_drawable = (gpu, source, options, counts) => {
     label,
     bag: { ...options.set },
     dirty: true,
+    disposed: false,
     program: null,
     buffers: new Map(),
     ...output_state(gpu.gl, options, label),
@@ -248,7 +322,26 @@ const create_drawable = (gpu, source, options, counts) => {
       return drawable;
     },
     async compile() {
-      return drawable.compileSync();
+      if (!state.program) {
+        const link = start_link(gpu, source, glsl);
+        await link_done(gpu, link);
+        state.program ??= finish_link(gpu, link, label);
+      }
+
+      return drawable;
+    },
+    // The program stays with the gpu for other draws of the shader. The
+    // uniform buffers and the bound resources belong to this drawable.
+    dispose() {
+      if (state.disposed) return;
+
+      state.disposed = true;
+      for (const buffer of state.buffers.values()) {
+        gpu.gl.deleteBuffer(buffer.handle);
+      }
+
+      state.buffers.clear();
+      state.bag = {};
     },
   };
   drawables.set(drawable, state);

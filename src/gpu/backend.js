@@ -10,10 +10,12 @@ import { shader_module } from "../webgl2/shader_module.js";
 
 const SHADER = shader_module(text_shader, { frag: FRAG, vert: VERT });
 
-const EFFECT_COUNT = EFFECT_SLOT_COUNT;
+const ZERO = Object.freeze([0, 0, 0, 0]);
 
 function finite(value, fallback = 0) {
-  return Number.isFinite(Number(value)) ? Number(value) : fallback;
+  const number = Number(value);
+
+  return Number.isFinite(number) ? number : fallback;
 }
 
 function color(value, fallback = [0, 0, 0]) {
@@ -35,122 +37,76 @@ function physical_size(canvas, captured) {
   return [width, height];
 }
 
+// Unnamed slots have zero intensity. Replacing all rows on capture also
+// clears effects left on a draw by its previous owner.
 function pack_effects(effect_names, parameter_sets) {
-  const settings = Array.from(
-    { length: EFFECT_COUNT },
-    () => new Float32Array(4),
-  );
-  const colors = Array.from(
-    { length: EFFECT_COUNT },
-    () => new Float32Array(4),
-  );
-  const order = Array.from({ length: EFFECT_COUNT }, () => new Float32Array(4));
-  const order_count = new Float32Array(4);
+  const settings = Array(EFFECT_SLOT_COUNT).fill(ZERO);
+  const colors = Array(EFFECT_SLOT_COUNT).fill(ZERO);
+
   for (let i = 0; i < effect_names.length; i += 1) {
     const slot = EFFECT_SLOTS[effect_names[i]];
+
     if (slot === undefined)
       throw new Error(`Unknown vgpu effect: ${effect_names[i]}`);
-    order[i][0] = slot;
-    const params = parameter_sets?.[i] ?? {};
-    const settings_row = settings[slot];
-    settings_row[0] = finite(params.intensity);
-    settings_row[1] = finite(params.motion, 1);
-    settings_row[2] = finite(params.speed, 1);
-    settings_row[3] = finite(params.font_size);
-    colors[slot].set(color(params.accent));
-    if (slot === EFFECT_SLOTS.rift && params.color_override)
-      colors[slot][3] = 1;
+
+    const params = parameter_sets[i] ?? {};
+    settings[slot] = [
+      finite(params.intensity),
+      finite(params.motion, 1),
+      finite(params.speed, 1),
+      finite(params.font_size),
+    ];
+    colors[slot] = [
+      ...color(params.accent),
+      slot === EFFECT_SLOTS.rift && params.color_override ? 1 : 0,
+    ];
   }
-  order_count[0] = Math.min(EFFECT_COUNT, effect_names.length);
-  return { settings, colors, order, order_count };
+
+  return { settings, colors };
 }
 
-function set_initial_values(drawable, captured, packed, kind) {
-  const base_color = color(captured.base_color, [1, 1, 1]);
-  const width = Math.max(1, finite(captured.width, 1));
-  const height = Math.max(1, finite(captured.height, 1));
+function update_values(handle, entry, clock) {
+  const { values, drawable } = handle;
+  const { rect, clip } = values;
 
-  drawable.set({
-    frame: [width, height, 0, 1],
-    rect: [0, 0, width, height],
-    clip: [0, 0, width, height],
-    surface: [
-      width,
-      height,
-      Math.max(1, finite(captured.font_size, 16)),
-      kind === "panel" ? 1 : 0,
-    ],
-    base: [...base_color, 1],
-    settings: packed.settings,
-    colors: packed.colors,
-    order: packed.order,
-    order_count: packed.order_count,
-  });
+  // VGPU packs every supplied binding before it compares the bytes. In a
+  // stable atlas the only new value is the clock shared by all its draws.
+  if (
+    !values.transition &&
+    rect[0] === entry.rect.left && rect[1] === entry.rect.top &&
+    rect[2] === entry.rect.width && rect[3] === entry.rect.height &&
+    clip[0] === entry.clip.left && clip[1] === entry.clip.top &&
+    clip[2] === entry.clip.right && clip[3] === entry.clip.bottom
+  ) {
+    drawable.set(clock);
+    return;
+  }
+
+  rect[0] = finite(entry.rect.left);
+  rect[1] = finite(entry.rect.top);
+  rect[2] = Math.max(1, finite(entry.rect.width, handle.width));
+  rect[3] = Math.max(1, finite(entry.rect.height, handle.height));
+  clip[0] = finite(entry.clip.left);
+  clip[1] = finite(entry.clip.top);
+  clip[2] = finite(entry.clip.right, rect[0] + rect[2]);
+  clip[3] = finite(entry.clip.bottom, rect[1] + rect[3]);
+
+  if (values.transition) {
+    values.transition.set(entry.transition ?? ZERO);
+    values.travel.set(entry.travel ?? ZERO);
+  }
+
+  drawable.set(values);
 }
 
-function update_values(handle, entry, time_seconds, viewport) {
-  const { drawable, captured, settings, colors, order, order_count, kind } =
-    handle;
-  const rect = entry.rect;
-  const clip = entry.clip;
-  const width = Math.max(1, finite(captured.width, rect.width));
-  const height = Math.max(1, finite(captured.height, rect.height));
-  const base_color = color(captured.base_color, [1, 1, 1]);
-
-  handle.frame_values[0] = Math.max(1, finite(viewport.width, width));
-  handle.frame_values[1] = Math.max(1, finite(viewport.height, height));
-  handle.frame_values[2] = finite(time_seconds);
-  handle.frame_values[3] = Math.max(1, finite(viewport.dpr, 1));
-
-  handle.rect_values[0] = finite(rect.left);
-  handle.rect_values[1] = finite(rect.top);
-  handle.rect_values[2] = Math.max(1, finite(rect.width, width));
-  handle.rect_values[3] = Math.max(1, finite(rect.height, height));
-
-  handle.clip_values[0] = finite(clip.left);
-  handle.clip_values[1] = finite(clip.top);
-  handle.clip_values[2] = finite(
-    clip.right,
-    handle.rect_values[0] + handle.rect_values[2],
-  );
-  handle.clip_values[3] = finite(
-    clip.bottom,
-    handle.rect_values[1] + handle.rect_values[3],
-  );
-
-  handle.surface_values[0] = width;
-  handle.surface_values[1] = height;
-  handle.surface_values[2] = Math.max(1, finite(captured.font_size, 16));
-  handle.surface_values[3] = kind === "panel" ? 1 : 0;
-  handle.base_values[0] = base_color[0];
-  handle.base_values[1] = base_color[1];
-  handle.base_values[2] = base_color[2];
-  handle.base_values[3] = 1;
-
-  handle.transition_values.set(entry.transition ?? [0, 0, 0, 0]);
-  handle.travel_values.set(entry.travel ?? [0, 0, 0, 0]);
-  drawable.set({
-    frame: handle.frame_values,
-    rect: handle.rect_values,
-    clip: handle.clip_values,
-    surface: handle.surface_values,
-    base: handle.base_values,
-    settings,
-    colors,
-    order,
-    order_count,
-    transition: handle.transition_values,
-    travel: handle.travel_values,
-  });
-}
-
-async function copy_capture(gpu, texture, captured, width, height) {
-  if (!captured?.canvas) throw new Error("vgpu capture has no canvas");
-
+async function copy_capture(gpu, texture, soft_texture, captured, width, height) {
   const queue = gpu.gpu?.queue;
-  if (!queue || typeof queue.copyExternalImageToTexture !== "function") {
+
+  if (!queue || typeof queue.copyExternalImageToTexture !== "function")
     throw new Error("vgpu native queue cannot upload a capture");
-  }
+
+  // Both uploads belong to one validation scope. The mask needs only alpha;
+  // keep its native premultiplied channels rather than converting the RGB.
   gpu.gpu.pushErrorScope?.("validation");
   try {
     queue.copyExternalImageToTexture(
@@ -158,11 +114,21 @@ async function copy_capture(gpu, texture, captured, width, height) {
       { texture: texture.gpu, premultipliedAlpha: false, colorSpace: "srgb" },
       { width, height, depthOrArrayLayers: 1 },
     );
+
+    if (captured.soft_canvas) {
+      const source = captured.soft_canvas;
+      queue.copyExternalImageToTexture(
+        { source, flipY: false },
+        { texture: soft_texture.gpu, premultipliedAlpha: true, colorSpace: "srgb" },
+        { width: source.width, height: source.height, depthOrArrayLayers: 1 },
+      );
+    }
   } catch (error) {
     await gpu.gpu.popErrorScope?.();
     throw error;
   }
   const error = await gpu.gpu.popErrorScope?.();
+
   if (error) throw error;
 }
 
@@ -175,6 +141,7 @@ export async function create_gpu_backend(
     is_alive = () => true,
     on_lost = () => {},
     budget,
+    present,
   } = {},
 ) {
   const { kind: backend_kind, api, gpu } = opened;
@@ -203,7 +170,21 @@ export async function create_gpu_backend(
   // The shader keeps the real dpr, so a lower scale changes only the pixel
   // count, not the look.
   let current_density = 1;
+  // The part of the surface that the next render draws into, from its top
+  // left, in device pixels. `fit` leaves the surface larger than this part.
+  let area = { x: 0, y: 0, width: current_size[0], height: current_size[1] };
+  const frame = new Float32Array(4);
+  const clock = { frame };
+  let glyph_sampler;
   let canvas_surface;
+  // A WebGL frame owns its bitmap only until frame() returns. The text
+  // surface has one pass target per submission, starting at the origin.
+  let tiles;
+  const direct = backend_kind === "webgl2" && present;
+  const show = (image) => {
+    present(tiles, image);
+    tiles = null;
+  };
   let unsubscribe_error;
   let unsubscribe_uncaptured = () => {};
 
@@ -221,6 +202,7 @@ export async function create_gpu_backend(
       format: canvas_format,
       colorSpace: "srgb",
       label: "folly-vgpu.surface",
+      ...(direct && { present: show }),
     });
 
     unsubscribe_error = gpu.onError((error) => notify_lost(error));
@@ -305,26 +287,50 @@ export async function create_gpu_backend(
     if (!idle_draws.get("text")?.length) give_draw("text", make_draw("text"));
   };
 
-  // `scale` (0 to 1) renders the surface with fewer pixels than the dpr asks.
-  const resize = (width, height, dpr = 1, scale = 1) => {
+  // Sets the density and the extent of the next render: `width` x `height`
+  // CSS pixels. `scale` (0 to 1) renders with fewer pixels than the dpr asks.
+  const set_extent = (width, height, dpr, scale, grow) => {
     if (disposed) return;
 
     current_dpr = Math.max(1, finite(dpr, 1));
     current_density =
       current_dpr * Math.min(1, Math.max(0.1, finite(scale, 1)));
-    const next_size = [
-      Math.max(1, Math.round(finite(width, current_size[0]) * current_density)),
-      Math.max(
-        1,
-        Math.round(finite(height, current_size[1]) * current_density),
-      ),
-    ];
+    const w = Math.max(
+      1, Math.round(finite(width, current_size[0]) * current_density),
+    );
+    const h = Math.max(
+      1, Math.round(finite(height, current_size[1]) * current_density),
+    );
 
-    if (next_size[0] === current_size[0] && next_size[1] === current_size[1])
+    if (w !== area.width || h !== area.height)
+      area = { x: 0, y: 0, width: w, height: h };
+
+    const next_width = grow ? Math.max(w, current_size[0]) : w;
+    const next_height = grow ? Math.max(h, current_size[1]) : h;
+
+    if (next_width === current_size[0] && next_height === current_size[1])
       return;
+
+    const next_size = [next_width, next_height];
     canvas_surface.resize(next_size);
     current_size = next_size;
   };
+
+  // A transition fills its surface. Atlas batches draw into its top left
+  // and keep the backing when a smaller group is due.
+  const resize = (width, height, dpr = 1, scale = 1) =>
+    set_extent(width, height, dpr, scale, false);
+  const fit = (width, height, dpr = 1, scale = 1) =>
+    set_extent(width, height, dpr, scale, true);
+
+  const create_texture = (label, width, height) =>
+    gpu.device.createTexture({
+      kind: "2d",
+      label,
+      size: [width, height],
+      format: "rgba8unorm",
+      usage: ["copy_dst", "texture_binding", "render_attachment"],
+    });
 
   const prepare = async (
     captured,
@@ -341,36 +347,26 @@ export async function create_gpu_backend(
       captured,
     );
 
-    const capture = {
-      ...captured,
-      width: Math.max(1, finite(captured.width, texture_width)),
-      height: Math.max(1, finite(captured.height, texture_height)),
-    };
-
-    const [width, height] = [capture.width, capture.height];
-    const [upload_width, upload_height] = [texture_width, texture_height];
-    const texture = gpu.device.createTexture({
-      kind: "2d",
-      label: "folly-vgpu.capture",
-      size: [upload_width, upload_height],
-      format: "rgba8unorm",
-      usage: ["copy_dst", "texture_binding", "render_attachment"],
-    });
-    const soft_texture = captured.soft_canvas
-      ? gpu.device.createTexture({
-          kind: "2d",
-          label: "folly-vgpu.soft-capture",
-          size: [upload_width, captured.soft_canvas.height],
-          format: "rgba8unorm",
-          usage: ["copy_dst", "texture_binding", "render_attachment"],
-        })
-      : texture;
-
-    let glyph_sampler;
-    let packed;
+    const width = Math.max(1, finite(captured.width, texture_width));
+    const height = Math.max(1, finite(captured.height, texture_height));
+    const { soft_canvas } = captured;
+    const texture = create_texture(
+      "folly-vgpu.capture",
+      texture_width,
+      texture_height,
+    );
+    let soft_texture = texture;
     let drawable;
     try {
-      glyph_sampler = api.sampler(gpu, {
+      if (soft_canvas) {
+        soft_texture = create_texture(
+          "folly-vgpu.soft-capture",
+          soft_canvas.width,
+          soft_canvas.height,
+        );
+      }
+
+      glyph_sampler ??= api.sampler(gpu, {
         minFilter: "linear",
         magFilter: "linear",
         mipmapFilter: "nearest",
@@ -378,124 +374,127 @@ export async function create_gpu_backend(
         addressModeV: "clamp-to-edge",
         addressModeW: "clamp-to-edge",
       });
-      const resolved_base = parameter_sets.find(
-        (values) => values?.base_color,
-      )?.base_color;
-      if (resolved_base) capture.base_color = resolved_base;
-      packed = pack_effects(
-        kind === "transition" ? [] : effect_names,
-        parameter_sets,
-      );
-
+      const base_color = parameter_sets.find((values) => values?.base_color)
+        ?.base_color ?? captured.base_color;
       drawable = take_draw(kind);
       drawable.set({
         glyph: texture,
         soft_glyph: soft_texture,
         glyph_sampler,
+        surface: [
+          width,
+          height,
+          Math.max(1, finite(captured.font_size, 16)),
+          kind === "panel" ? 1 : 0,
+        ],
+        base: [...color(base_color, [1, 1, 1]), 1],
+        ...pack_effects(
+          kind === "transition" ? [] : effect_names,
+          parameter_sets,
+        ),
+        transition: ZERO,
+        travel: ZERO,
       });
-
-      await copy_capture(gpu, texture, captured, upload_width, upload_height);
-      if (soft_texture !== texture)
-        await copy_capture(
-          gpu,
-          soft_texture,
-          { canvas: captured.soft_canvas },
-          upload_width,
-          captured.soft_canvas.height,
-        );
+      await copy_capture(
+        gpu,
+        texture,
+        soft_texture,
+        captured,
+        texture_width,
+        texture_height,
+      );
       await drawable.compile({ colors: [canvas_format] });
       await gpu.settled();
+
+      if (disposed || !is_alive()) throw new Error("vgpu prepare became stale");
     } catch (error) {
       texture.dispose();
       if (soft_texture !== texture) soft_texture.dispose();
       drawable?.dispose?.();
       throw error;
     }
-    if (disposed || !is_alive()) {
-      texture.dispose();
-      if (soft_texture !== texture) soft_texture.dispose();
-      drawable.dispose?.();
-      throw new Error("vgpu prepare became stale");
+
+    // Do not retain the source canvases after upload. The draw owns its
+    // constant bindings; only geometry and time change on a text frame.
+    const values = {
+      frame,
+      rect: [0, 0, 0, 0],
+      clip: [0, 0, 0, 0],
+    };
+
+    if (kind === "transition") {
+      values.transition = new Float32Array(4);
+      values.travel = new Float32Array(4);
     }
 
     const handle = {
       drawable,
-      texture,
-      soft_texture,
-      glyph_sampler,
-      captured: capture,
-      settings: packed.settings,
-      colors: packed.colors,
-      order: packed.order,
-      order_count: packed.order_count,
-      kind,
-      frame_values: new Float32Array([1, 1, 0, 1]),
-      rect_values: new Float32Array([0, 0, width, height]),
-      clip_values: new Float32Array([0, 0, width, height]),
-      surface_values: new Float32Array([
-        width,
-        height,
-        Math.max(1, finite(captured.font_size, 16)),
-        kind === "panel" ? 1 : 0,
-      ]),
-      base_values: new Float32Array([
-        ...color(capture.base_color, [1, 1, 1]),
-        1,
-      ]),
-      transition_values: new Float32Array(4),
-      travel_values: new Float32Array(4),
-      disposed: false,
+      width,
+      height,
+      values,
       dispose() {
-        if (this.disposed) return;
-        this.disposed = true;
-        handles.delete(this);
-        this.texture.dispose();
-        if (this.soft_texture !== this.texture) this.soft_texture.dispose();
-        give_draw(this.kind, this.drawable);
+        if (!handles.delete(this)) return;
+
+        texture.dispose();
+        if (soft_texture !== texture) soft_texture.dispose();
+
+        give_draw(kind, drawable);
       },
     };
     handles.add(handle);
+
     return handle;
   };
 
   const render = async (entries = [], time_seconds = 0, frame_time) => {
     if (disposed || !is_alive()) return;
-    const viewport = {
-      width: current_size[0] / current_density,
-      height: current_size[1] / current_density,
-      dpr: current_dpr,
-    };
-    const live = entries.filter(
-      (entry) =>
-        entry?.handle && !entry.handle.disposed && handles.has(entry.handle),
-    );
+
+    // The draws map their CSS rects onto the extent, not onto the surface.
+    frame[0] = area.width / current_density;
+    frame[1] = area.height / current_density;
+    frame[2] = finite(time_seconds);
+    frame[3] = current_dpr;
+    if (direct) tiles = entries;
     submit(frame_time, (current_frame) => {
-      if (budget?.source !== "timestamps" || !live.length) {
-        current_frame.pass(
-          { target: canvas_surface, clear: [0, 0, 0, 0] },
-          (pass) => {
-            for (const entry of live) {
-              update_values(entry.handle, entry, time_seconds, viewport);
-              pass.draw(entry.handle.drawable);
-            }
-          },
-        );
+      const options = { target: canvas_surface, clear: ZERO, viewport: area };
+
+      if (budget?.source !== "timestamps") {
+        current_frame.pass(options, (pass) => {
+          for (const entry of entries) {
+            if (!handles.has(entry?.handle)) continue;
+
+            update_values(entry.handle, entry, clock);
+            pass.draw(entry.handle.drawable);
+          }
+        });
         return;
       }
-      live.forEach((entry, index) => {
-        update_values(entry.handle, entry, time_seconds, viewport);
+
+      let first = true;
+      for (const entry of entries) {
+        if (!handles.has(entry?.handle)) continue;
+
+        update_values(entry.handle, entry, clock);
         current_frame.pass(
           {
-            target: canvas_surface,
-            // The first pass clears the atlas; the others keep it.
-            clear: index === 0 ? [0, 0, 0, 0] : false,
+            ...options,
+            clear: first ? ZERO : false,
             timer: span_of(entry.handle),
           },
           (pass) => pass.draw(entry.handle.drawable),
         );
-      });
+        first = false;
+      }
+
+      // All draws may have been disposed since scheduling. Still clear.
+      if (first) current_frame.pass(options, () => {});
     });
+    // A host-supplied WebGL leg can still paint the canvas itself.
+    const presented = tiles === null;
+    tiles = undefined;
     await gpu.settled();
+
+    return presented;
   };
 
   const dispose = () => {
@@ -521,6 +520,7 @@ export async function create_gpu_backend(
     gpu,
     opened, span_of, submit,
     resize,
+    fit,
     prepare,
     render,
     warm,

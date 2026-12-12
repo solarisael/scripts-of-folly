@@ -179,7 +179,10 @@ async function open(name, reduced) {
     },
   ]);
   await page.goto(`http://127.0.0.1:${server.port}/${name}/`, { waitUntil: "load" });
-  await page.waitForFunction("window.__ready === true", { timeout: 20000 });
+  await page.waitForFunction(() =>
+    window.__ready === true && document.querySelectorAll(".folly-gpu-presenter").length === 6,
+    { timeout: 20000 },
+  );
   return { page, logs };
 }
 
@@ -260,7 +263,6 @@ async function count_stale(name) {
 
 async function bench(name) {
   const { page, logs } = await open(name, false);
-  await pause(1500);
   const first = await page.evaluate(() => window.__snapshot());
   const idle_gap = await page.evaluate(() => window.__idle_gap());
   const rounds = await page.evaluate(

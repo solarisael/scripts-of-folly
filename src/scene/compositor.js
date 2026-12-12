@@ -242,10 +242,13 @@ export async function create_compositor(
       require_live();
       current.resize(plan, size, max_pixels, limit);
       budget.drawn(client, frame_time, frame_ms, width * height * full_density ** 2, quality.scale);
-      counts.passes += draw_composition(current, plan, size, density, {
-        now, level: LEVELS.indexOf(quality), renderer, item: client, frame_time,
-      });
-      current.present(Math.max(1, Math.floor(width * full_density)), Math.max(1, Math.floor(height * full_density)));
+      counts.passes += current.present(
+        Math.max(1, Math.floor(width * full_density)),
+        Math.max(1, Math.floor(height * full_density)),
+        () => draw_composition(current, plan, size, density, {
+          now, level: LEVELS.indexOf(quality), renderer, item: client, frame_time,
+        }),
+      );
       counts.frames++;
       signature = next_signature;
       last_time = now;

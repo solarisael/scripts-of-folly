@@ -42,7 +42,7 @@ export async function compare_scenes(browser, origin, directory) {
         assert.equal(initial.backend, backend);
         const png = await capture("");
         if (kind === "image") {
-          assert.deepEqual(initial.stats, { frames: 1, uploads: 3, passes: 9 });
+          assert.deepEqual(initial.stats, { frames: 1, uploads: 3, passes: tree === "before" ? 9 : 7 });
           assert.deepEqual((await render()).stats, initial.stats);
           assert.notDeepEqual(await pixel(page, png), [34, 34, 34, 255], "background visible instead of image");
         } else {

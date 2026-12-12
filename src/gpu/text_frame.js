@@ -22,7 +22,14 @@ function pack_atlas(items, density) {
       batches.push(batch);
       x = y = row_height = 0;
     }
-    batch.tiles.push({ item, x, y, width, height });
+    // Cover the whole rounded tile, including the last fractional CSS pixel.
+    const left = x / density, top = y / density;
+    batch.tiles.push({
+      item, x, y, width, height,
+      handle: item.handle,
+      rect: { left, top, width: width / density, height: height / density },
+      clip: { left, top, right: (x + width) / density, bottom: (y + height) / density },
+    });
     batch.width = Math.max(batch.width, x + width);
     batch.height = Math.max(batch.height, y + height);
     x += width + ATLAS_GAP;
@@ -31,11 +38,31 @@ function pack_atlas(items, density) {
   return batches;
 }
 
+const ready_attribute = (item) =>
+  item.kind === "panel" ? PANEL_READY_ATTRIBUTE : TEXT_READY_ATTRIBUTE;
+
+export function present_batch(tiles, image) {
+  for (const tile of tiles) {
+    const { item } = tile;
+
+    if (!item.presentation) continue;
+
+    present_tile(item, image, tile);
+    item.presented = true;
+    const marker = ready_attribute(item);
+
+    if (item.target.getAttribute(marker) !== "ready")
+      item.target.setAttribute(marker, "ready");
+  }
+}
+
 export async function draw_text(items, renderer, budget, view, now, frame_ms, seconds, live) {
   const dpr = effect_dpr(view);
   const by_scale = new Map();
   for (const item of items) {
-    if (!item.presentation || !budget.due(item, now)) continue;
+    if (!item.presentation) continue;
+    // Returning from a hidden state needs a picture even at the still level.
+    if (!budget.due(item, now) && item.target.getAttribute(ready_attribute(item)) === "ready") continue;
     const level = budget.level_of(item);
     const marker = String(LEVELS.indexOf(level));
     if (item.target.getAttribute("data-folly-gpu-level") !== marker)
@@ -46,28 +73,19 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
   for (const [scale, group] of by_scale) {
     const density = dpr * scale;
     for (const batch of pack_atlas(group, density)) {
-      renderer.resize(batch.width / density, batch.height / density, dpr, scale);
-      await renderer.render(batch.tiles.map(({ item, x, y }) => {
-        // A timestamp can come back before render resolves.
+      renderer.fit(batch.width / density, batch.height / density, dpr, scale);
+
+      // A timestamp can come back before render resolves.
+      for (const { item } of batch.tiles)
         budget.drawn(item, now, frame_ms, item.width * item.height * dpr * dpr, scale);
-        const left = x / density, top = y / density;
-        const { width, height } = item;
-        return {
-          handle: item.handle,
-          rect: { left, top, width, height },
-          clip: { left, top, right: left + width, bottom: top + height },
-        };
-      }), seconds, now);
+
+      const presented = await renderer.render(batch.tiles, seconds, now);
+
       if (!live()) return false;
-      for (const tile of batch.tiles) {
-        if (tile.item.presentation) present_tile(tile.item, renderer.canvas, tile, dpr);
-      }
+
+      if (!presented) present_batch(batch.tiles, renderer.canvas);
     }
   }
-  for (const item of items) {
-    if (item.presentation) item.target.setAttribute(
-      item.kind === "panel" ? PANEL_READY_ATTRIBUTE : TEXT_READY_ATTRIBUTE, "ready",
-    );
-  }
+
   return by_scale.size > 0;
 }

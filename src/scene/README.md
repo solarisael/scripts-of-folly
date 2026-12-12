@@ -62,6 +62,9 @@ It never reads text, captures private content, or changes authorization.
 
 Use `await scene.compose(outputCanvas, options)` to create a GPU compositor.
 You can also import `create_compositor` from `scripts-of-folly/scene/compositor`.
+The compositor takes the context of the output canvas.
+On WebGL2 the WebGL2 leg draws each frame into a 2d context of the output.
+On WebGPU the output shows each frame through a bitmap renderer.
 The first GPU client sets the page backend and the `open_gpu` function.
 An explicit composition backend must match the active backend.
 The default backend is `auto`. It tries WebGPU and then WebGL2.
@@ -166,7 +169,8 @@ Create effects and draws with the `api` from `build(gpu, api)` so the compositor
 A plane draws into the shared open pass with `frame.draw(drawable, options)` and cannot open another pass.
 Use a field for an intermediate pass, then read its texture from a plane.
 Adjacent GPU planes need no extra render pass, including after an image or backdrop draw.
-A composition with only GPU inputs draws its visible planes directly into the output.
+The highest image or backdrop and the planes above it draw directly into the output.
+A composition with only GPU inputs draws all its visible planes directly into the output.
 
 ```js
 const dust = sky.field(dustLayer, {

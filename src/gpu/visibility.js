@@ -1,21 +1,13 @@
-// Whether a GPU effect is on screen. These functions read layout and style,
-// and keep no state.
+// Whether a GPU effect is on screen. A reader serves one frame: it reads the
+// style and the layout box of each element at most once, so an ancestor that
+// many effects share costs one read.
 
-function finite_rect(rect) {
-  return (
-    rect &&
-    [rect.left, rect.top, rect.width, rect.height].every(Number.isFinite)
-  );
+function clips(value) {
+  return value === "hidden" || value === "clip" || value === "scroll" || value === "auto";
 }
 
 function clipping_overflow(style) {
-  return [style.overflow, style.overflowX, style.overflowY].some(
-    (value) =>
-      value === "hidden" ||
-      value === "clip" ||
-      value === "scroll" ||
-      value === "auto",
-  );
+  return clips(style.overflow) || clips(style.overflowX) || clips(style.overflowY);
 }
 
 function is_hidden(style) {
@@ -26,60 +18,102 @@ function is_hidden(style) {
   );
 }
 
-function viewport_size(document_value, view) {
+function viewport_clip(document_value, view) {
   return {
-    width: Math.max(
+    left: 0,
+    top: 0,
+    right: Math.max(
       1,
       view.innerWidth || document_value.documentElement.clientWidth || 1,
     ),
-    height: Math.max(
+    bottom: Math.max(
       1,
       view.innerHeight || document_value.documentElement.clientHeight || 1,
     ),
   };
 }
 
-// The part of `item` that the viewport and its clipping ancestors show, in
-// viewport pixels. Null when nothing shows.
-export function visible_clip(item, document_value, view) {
-  if (document_value.visibilityState === "hidden") return null;
+function intersect(clip, rect) {
+  const left = Math.max(clip.left, rect.left);
+  const top = Math.max(clip.top, rect.top);
+  const right = Math.min(clip.right, rect.right);
+  const bottom = Math.min(clip.bottom, rect.bottom);
 
-  const target = item.target;
-  if (is_hidden(view.getComputedStyle(target))) return null;
+  return right > left && bottom > top ? { left, top, right, bottom } : null;
+}
 
-  const target_rect = target.getBoundingClientRect();
-  const rect = {
-    left: target_rect.left + (target_rect.width - item.width) / 2,
-    top: target_rect.top + (target_rect.height - item.height) / 2,
-    right: target_rect.left + (target_rect.width - item.width) / 2 + item.width,
-    bottom:
-      target_rect.top + (target_rect.height - item.height) / 2 + item.height,
-    width: item.width,
-    height: item.height,
-  };
-  if (!finite_rect(rect) || rect.width <= 0 || rect.height <= 0) return null;
+function cached(read) {
+  const cache = new Map();
+  return (element) => {
+    let value = cache.get(element);
 
-  const viewport = viewport_size(document_value, view);
-  const clip = {
-    left: Math.max(0, rect.left),
-    top: Math.max(0, rect.top),
-    right: Math.min(viewport.width, rect.right),
-    bottom: Math.min(viewport.height, rect.bottom),
-  };
-  let ancestor = target.parentElement;
-  while (ancestor && ancestor !== document_value.documentElement) {
-    const ancestor_style = view.getComputedStyle(ancestor);
-    if (is_hidden(ancestor_style)) return null;
-    if (clipping_overflow(ancestor_style)) {
-      const ancestor_rect = ancestor.getBoundingClientRect();
-      clip.left = Math.max(clip.left, ancestor_rect.left);
-      clip.top = Math.max(clip.top, ancestor_rect.top);
-      clip.right = Math.min(clip.right, ancestor_rect.right);
-      clip.bottom = Math.min(clip.bottom, ancestor_rect.bottom);
+    if (!value) {
+      value = read(element);
+      cache.set(element, value);
     }
-    ancestor = ancestor.parentElement;
-  }
-  if (clip.right <= clip.left || clip.bottom <= clip.top) return null;
 
-  return clip;
+    return value;
+  };
+}
+
+// Returns `visible_clip(item)` for one frame: the part of `item` that the
+// viewport and its clipping ancestors show, in viewport pixels. Null when
+// nothing shows.
+export function create_visible_clip(document_value, view) {
+  const style_of = cached((element) => view.getComputedStyle(element));
+  const rect_of = cached((element) => element.getBoundingClientRect());
+  // Null is a cached result: the ancestor hides all its content.
+  const content_clips = new Map();
+  const chain = [];
+  const viewport = viewport_clip(document_value, view);
+
+  const own_clip = (element, outer) => {
+    const style = style_of(element);
+
+    if (is_hidden(style)) return null;
+
+    return clipping_overflow(style)
+      ? intersect(outer, rect_of(element))
+      : outer;
+  };
+
+  const content_clip = (element) => {
+    let current = element;
+    while (
+      current &&
+      current !== document_value.documentElement &&
+      !content_clips.has(current)
+    ) {
+      chain.push(current);
+      current = current.parentElement;
+    }
+    let clip = content_clips.has(current) ? content_clips.get(current) : viewport;
+    while (chain.length) {
+      const ancestor = chain.pop();
+      clip = clip && own_clip(ancestor, clip);
+      content_clips.set(ancestor, clip);
+    }
+
+    return clip;
+  };
+
+  return (item) => {
+    if (document_value.visibilityState === "hidden") return null;
+
+    const { target, width, height } = item;
+    const box = rect_of(target);
+    const left = box.left + (box.width - width) / 2;
+    const top = box.top + (box.height - height) / 2;
+    const right = left + width, bottom = top + height;
+
+    // Offscreen tiles don't need computed style or an ancestor walk.
+    if (!(width > 0 && height > 0 && left < viewport.right && top < viewport.bottom &&
+          right > 0 && bottom > 0) || !Number.isFinite(right) || !Number.isFinite(bottom))
+      return null;
+    if (is_hidden(style_of(target))) return null;
+
+    const outer = content_clip(target.parentElement);
+
+    return outer && intersect(outer, { left, top, right, bottom });
+  };
 }

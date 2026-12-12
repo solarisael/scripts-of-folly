@@ -38,15 +38,21 @@ fn cadence_oracular_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let rise_limit = min(surface.z * 1.2, cadence_oracular_padding - 8.0);
   let rising = smoothstep(-0.35 * surface.z, 0.1 * surface.z, height_above);
   let thinning = 1.0 - smoothstep(0.0, rise_limit, height_above);
-  let source_depth = (clamp(height_above, 0.0, rise_limit) + 0.45 * surface.z) / max(surface.y, 1.0);
-  let source = clamp(soft_mask(uv + vec2f(0.0, source_depth), em * 0.5) * 2.2, 0.0, 1.0);
-  let drift = time * speed * 0.12 * clamp(motion, 0.0, 1.5);
-  let smoke_point = css / max(surface.z, 1.0);
-  let sway = 0.35 * ink_simplex(vec3f(smoke_point.x * 0.6, smoke_point.y * 0.5 + drift, drift * 0.3));
-  let smoke = ink_fbm(vec3f(smoke_point.x * 1.1 + sway, (smoke_point.y + drift) * 0.45, drift * 0.4));
-  let wisps = smoothstep(-0.15, 0.55, smoke);
-  let haze_color = mix(base.rgb, accent, 0.55);
-  out.behind = over(out.behind, haze_color, 0.10 * intensity * wisps * source * rising * thinning);
+
+  if (rising * thinning > 0.0) {
+    let source_depth = (clamp(height_above, 0.0, rise_limit) + 0.45 * surface.z) / max(surface.y, 1.0);
+    let source = clamp(soft_mask(uv + vec2f(0.0, source_depth), em * 0.5) * 2.2, 0.0, 1.0);
+
+    if (source > 0.0) {
+      let drift = time * speed * 0.12 * clamp(motion, 0.0, 1.5);
+      let smoke_point = css / max(surface.z, 1.0);
+      let sway = 0.35 * ink_simplex(vec3f(smoke_point.x * 0.6, smoke_point.y * 0.5 + drift, drift * 0.3));
+      let smoke = ink_fbm(vec3f(smoke_point.x * 1.1 + sway, (smoke_point.y + drift) * 0.45, drift * 0.4));
+      let wisps = smoothstep(-0.15, 0.55, smoke);
+      let haze_color = mix(base.rgb, accent, 0.55);
+      out.behind = over(out.behind, haze_color, 0.10 * intensity * wisps * source * rising * thinning);
+    }
+  }
 
   // The lamp pools a little wider than the halo where it passes.
   out.behind = over(out.behind, accent, soft_mask(uv, em * 0.75) * 0.16 * beam * intensity);

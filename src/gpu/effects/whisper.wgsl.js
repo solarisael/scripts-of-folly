@@ -40,13 +40,6 @@ fn whisper_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let drift = ink_simplex(vec3f(uv.x * letters * 0.35, uv.y * letters * 0.35, time * 0.06 * speed))
     * 0.1 * (0.5 + 0.5 * min(motion, 1.0));
   let fog_uv = uv + vec2f(drift * em.x, 0.0);
-  let condensation = clamp(
-    0.72 + 0.4 * ink_fbm(vec3f(uv.x * letters * 0.4 + 7.3, uv.y * letters * 0.4, time * 0.07 * speed + 3.1)),
-    0.25,
-    1.2,
-  );
-  let exhale = 1.0 + min(breath_reach, 1.0) * clamp(breath_band + 0.6 * breath_wake, 0.0, 1.0);
-  let fog_amount = clamp(intensity, 0.0, 2.5) * condensation * exhale;
 
   let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
   let fog_color = mix(mix(base.rgb, whisper_page(dark_page), 0.5), effect_color(whisper_slot), 0.25);
@@ -54,6 +47,16 @@ fn whisper_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   // Thin strokes blur to a weak mask; the lift gives the fog a body instead of a trace.
   let far_fog = pow(soft_mask(fog_uv, em * (0.6 * reach)), 0.6);
   let near_fog = pow(soft_mask(fog_uv, em * (0.3 * reach)), 0.6);
+
+  if (near_fog + far_fog == 0.0) { return out; }
+
+  let condensation = clamp(
+    0.72 + 0.4 * ink_fbm(vec3f(uv.x * letters * 0.4 + 7.3, uv.y * letters * 0.4, time * 0.07 * speed + 3.1)),
+    0.25,
+    1.2,
+  );
+  let exhale = 1.0 + min(breath_reach, 1.0) * clamp(breath_band + 0.6 * breath_wake, 0.0, 1.0);
+  let fog_amount = clamp(intensity, 0.0, 2.5) * condensation * exhale;
   out.behind = over(out.behind, fog_color, far_fog * 0.12 * fog_amount);
   out.behind = over(out.behind, fog_color, near_fog * 0.22 * fog_amount);
   return out;

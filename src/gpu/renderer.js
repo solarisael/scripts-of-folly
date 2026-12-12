@@ -29,6 +29,7 @@ export async function create_renderer(
     on_lost = () => {},
     budget,
     open = open_gpu,
+    present,
   } = {},
 ) {
   const errors = [];
@@ -50,6 +51,7 @@ export async function create_renderer(
         is_alive,
         on_lost,
         budget,
+        present,
       });
       if (backend_state && backend_state.backend !== opened.kind) {
         throw new Error(`Invalid ${opened.kind} backend state`);

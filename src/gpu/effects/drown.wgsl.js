@@ -56,6 +56,9 @@ fn drown_motion(uv: vec2f, time: f32) -> vec2f {
   let motion = max(settings[drown_slot].y, 0.0);
   let speed = max(settings[drown_slot].z, 0.001);
   let live = drown_live(motion);
+
+  if (live == 0.0) { return uv; }
+
   let em = drown_em(uv);
 
   let rings = drown_rings(em, time * speed / 3.6).xy * 0.045 * live * clamp(intensity, 0.5, 1.5);
@@ -101,22 +104,30 @@ fn drown_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.behind = over(out.behind, deep, haze * 0.6 * depth);
 
   // Ring crests catch the light, but only within reach of the words.
-  let crest = drown_rings(em, time * speed / 3.6).z;
   let near = smoothstep(0.02, 0.25, soft_mask(uv, css_to_uv(vec2f(0.4 * surface.z))));
-  let glint = mix(water, mix(water, vec3f(1.0), 0.55), dark_page);
-  out.behind = over(out.behind, glint, crest * near * 0.15 * live);
+
+  if (near * live > 0.0) {
+    let crest = drown_rings(em, time * speed / 3.6).z;
+    let glint = mix(water, mix(water, vec3f(1.0), 0.55), dark_page);
+    out.behind = over(out.behind, glint, crest * near * 0.15 * live);
+  }
 
   // Caustics wander over the strokes; at motion 0.2 they hold still.
-  let flow = time * 0.3 * speed * live;
-  let cell = em / 0.35;
-  let light = max(
-    ink_simplex(vec3f(cell.x + flow * 0.7, cell.y - flow * 0.4, flow)),
-    ink_simplex(vec3f(cell * 1.3 + vec2f(7.1 - flow * 0.5, 2.9 + flow * 0.3), flow * 1.2 + 4.0)),
-  );
-  let fleck = smoothstep(0.55, 0.85, light);
   let caustic_color = mix(river, vec3f(0.86, 0.97, 1.0), authored);
-  let shimmer = fleck * sample_mask(uv) * mix(0.12, 0.3, dark_page) * min(intensity, 2.0) * (0.5 + 0.5 * min(motion, 1.5));
-  out.behind = over(out.behind, caustic_color, shimmer);
+  var shimmer = 0.0;
+
+  if (ink.glyph_alpha > 0.0) {
+    let flow = time * 0.3 * speed * live;
+    let cell = em / 0.35;
+    let light = max(
+      ink_simplex(vec3f(cell.x + flow * 0.7, cell.y - flow * 0.4, flow)),
+      ink_simplex(vec3f(cell * 1.3 + vec2f(7.1 - flow * 0.5, 2.9 + flow * 0.3), flow * 1.2 + 4.0)),
+    );
+    let fleck = smoothstep(0.55, 0.85, light);
+    shimmer = fleck * ink.glyph_alpha * mix(0.12, 0.3, dark_page) * min(intensity, 2.0) * (0.5 + 0.5 * min(motion, 1.5));
+    out.behind = over(out.behind, caustic_color, shimmer);
+  }
+
   // Light ink barely moves toward pale light, so dark pages lift it harder; paper keeps ink as ink.
   out.core_color = mix(tinted, caustic_color, clamp(shimmer * mix(0.8, 2.0, dark_page), 0.0, 0.7));
 

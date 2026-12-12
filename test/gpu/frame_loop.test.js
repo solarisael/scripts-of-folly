@@ -11,21 +11,22 @@ const VISIBLE_STYLE = {
   overflowY: "visible",
 };
 
-function make_item() {
+function make_item(parent = null) {
   const attributes = new Map();
   return {
     target: {
       getAttribute: (name) => attributes.get(name) ?? null,
       setAttribute: (name, value) => attributes.set(name, value),
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20 }),
-      parentElement: null,
+      parentElement: parent,
     },
     names: ["glow"],
     kind: "text",
-    wants_frame: () => true,
+    animated: true,
     handle: {},
     width: 100,
     height: 20,
+    dpr: 1,
     presentation: {
       canvas: { width: 0, height: 0, style: {} },
       context: { clearRect() {}, drawImage() {} },
@@ -39,15 +40,20 @@ function make_page({ reduced_motion, fps = null }) {
   const timers = [];
   const first_render = Promise.withResolvers();
   const renders = [];
+  const styles_read = [];
   let release = () => {};
+  let now = 0;
   const element = { getAttribute: () => fps, clientWidth: 800, clientHeight: 600 };
   const view = {
     devicePixelRatio: 1,
     innerWidth: 800,
     innerHeight: 600,
-    performance: { now: () => 0 },
+    performance: { now: () => now },
     matchMedia: () => ({ matches: reduced_motion }),
-    getComputedStyle: () => VISIBLE_STYLE,
+    getComputedStyle: (node) => {
+      styles_read.push(node);
+      return VISIBLE_STYLE;
+    },
     requestAnimationFrame: (callback) => frames.push(callback),
     cancelAnimationFrame() {},
     setTimeout: (callback) => timers.push(callback),
@@ -63,7 +69,7 @@ function make_page({ reduced_motion, fps = null }) {
     dead: false,
     renderer: {
       canvas: {},
-      resize() {},
+      fit() {},
       render(entries) {
         first_render.resolve();
         renders.push(entries.length);
@@ -74,11 +80,13 @@ function make_page({ reduced_motion, fps = null }) {
   };
   const items = new Map();
   const compositions = new Set();
-  const budget = create_frame_budget({ now: () => 0 });
+  const budget = create_frame_budget({ now: () => now });
+  const restored = [];
+  const texts = new Set([{ root: document_value, items, restore_target: (target) => restored.push(target) }]);
   const frame = create_frame_loop({
     view,
     document_value,
-    texts: new Set([{ root: document_value, items }]),
+    texts,
     compositions,
     budget,
     lifecycle,
@@ -91,9 +99,11 @@ function make_page({ reduced_motion, fps = null }) {
     items,
     compositions,
     renders,
+    styles_read, restored, texts, view, document_value, lifecycle,
     // Runs the frame that the loop asked for, after the timer that paces it.
     // False when the loop asked for none.
-    run_frame(time = 16) {
+    run_frame(time = now + 1000 / 60) {
+      now = time;
       for (const timer of timers.splice(0)) timer();
       const callback = frames.shift();
       if (!callback) return false;
@@ -131,6 +141,33 @@ test("reduced motion: an effect added during a frame gets the next frame", async
   expect(second.target.getAttribute("data-folly-gpu-text")).toBe("ready");
 
   // The picture is now valid, so reduced motion asks for no more frames.
+  expect(page.run_frame()).toBe(false);
+});
+
+test("scrolling a settled reduced-motion effect only draws newly visible ink", async () => {
+  const page = make_page({ reduced_motion: true });
+  const first = make_item();
+  const second = make_item();
+  let top = 700;
+  second.target.getBoundingClientRect = () => ({ left: 0, top, width: 100, height: 20 });
+  page.items.set(first.target, first);
+  page.items.set(second.target, second);
+  page.frame.schedule();
+  page.run_frame();
+  await page.finish_render();
+  expect(page.restored).toEqual([second.target]);
+
+  page.frame.check_visibility();
+  page.run_frame();
+  await page.finish_render();
+  expect(page.renders).toEqual([1]);
+
+  top = 80;
+  page.frame.check_visibility();
+  page.run_frame();
+  await page.finish_render();
+  expect(page.renders).toEqual([1, 1]);
+  expect(second.target.getAttribute("data-folly-gpu-text")).toBe("ready");
   expect(page.run_frame()).toBe(false);
 });
 
@@ -202,4 +239,114 @@ test("an invalidated still keeps the text fps limit between requests", async () 
   page.frame.invalidate();
   page.frame.schedule();
   expect(page.timers.length).toBe(1);
+});
+
+test("one frame reads the style of an ancestor that 20 effects share once", async () => {
+  const page = make_page({ reduced_motion: true });
+  const section = { parentElement: null };
+  for (let index = 0; index < 20; index += 1) {
+    const item = make_item(section);
+    page.items.set(item.target, item);
+  }
+
+  page.frame.schedule();
+  expect(page.run_frame()).toBe(true);
+  await page.finish_render();
+  expect(page.renders).toEqual([20]);
+  expect(
+    page.styles_read.filter((element) => element === section),
+  ).toHaveLength(1);
+  // And each target once.
+  expect(page.styles_read).toHaveLength(21);
+});
+
+test("a shared tick clips across installs and doesn't inspect offscreen styles", async () => {
+  const page = make_page({ reduced_motion: true });
+  const section = { parentElement: null };
+  let boxes = 0;
+  section.getBoundingClientRect = () => {
+    boxes++;
+    return { left: 0, top: 0, right: 100, bottom: 20 };
+  };
+  const style = page.view.getComputedStyle;
+  page.view.getComputedStyle = (node) => {
+    const visible = style(node);
+    return node === section ? { ...visible, overflow: "hidden" } : visible;
+  };
+  const one = make_item(section);
+  const two = make_item(section);
+  const clipped = make_item(section);
+  clipped.target.getBoundingClientRect = () => ({ left: 100, top: 0, width: 100, height: 20 });
+  const outside = make_item(section);
+  outside.target.getBoundingClientRect = () => ({ left: 0, top: 600, width: 100, height: 20 });
+  for (const item of [one, clipped, outside]) page.items.set(item.target, item);
+  page.texts.add({ items: new Map([[two.target, two]]) });
+
+  page.frame.schedule();
+  page.run_frame();
+  await page.finish_render();
+  expect(page.renders).toEqual([2]);
+  expect(page.restored).toEqual([clipped.target, outside.target]);
+  expect(page.styles_read).not.toContain(outside.target);
+  expect(page.styles_read.filter((element) => element === section)).toHaveLength(1);
+  expect(boxes).toBe(1);
+});
+
+test("numeric FPS uses the first eligible display tick, without an extra timer frame", async () => {
+  const page = make_page({ reduced_motion: false, fps: "60" });
+  const item = make_item();
+  page.items.set(item.target, item);
+  page.frame.schedule();
+  page.run_frame(100);
+  await page.finish_render();
+  expect(page.timers).toEqual([]);
+  page.run_frame(108);
+  expect(page.renders).toEqual([1]);
+  page.run_frame(116.67);
+  expect(page.renders).toEqual([1, 1]);
+  await page.finish_render();
+  page.frame.stop();
+});
+
+test("display mode rests after one shot, and an explicit scene draw wakes it once", async () => {
+  const page = make_page({ reduced_motion: false, fps: "display" });
+  const item = make_item();
+  item.animated = false;
+  page.items.set(item.target, item);
+  page.frame.schedule();
+  page.run_frame();
+  await page.finish_render();
+  expect(page.run_frame()).toBe(false);
+
+  let submissions = 0, settlements = 0;
+  page.lifecycle.renderer.gpu = { settled() { settlements++; } };
+  page.compositions.add({
+    requested: true,
+    wants_frame() { return this.requested; },
+    draw() { submissions++; this.requested = false; return true; },
+  });
+  page.frame.schedule();
+  page.run_frame();
+  await page.finish_render();
+  expect(submissions).toBe(1);
+  expect(settlements).toBe(1);
+  expect(page.renders).toEqual([1]);
+  expect(page.run_frame()).toBe(false);
+});
+
+test("hiding during a draw discards its presentation, even after a quick wake", async () => {
+  const page = make_page({ reduced_motion: true });
+  const item = make_item();
+  page.items.set(item.target, item);
+  page.frame.schedule();
+  page.run_frame();
+  page.frame.stop();
+  page.frame.invalidate();
+  page.frame.schedule();
+  await page.finish_render();
+  expect(item.target.getAttribute("data-folly-gpu-text")).toBeNull();
+  page.run_frame();
+  await page.finish_render();
+  expect(item.target.getAttribute("data-folly-gpu-text")).toBe("ready");
+  expect(page.run_frame()).toBe(false);
 });

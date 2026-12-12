@@ -5,6 +5,7 @@ import {
 } from "./markers.js";
 
 const PRETEXT_FRAGMENT_SELECTOR = ".sol__pretext_fragment";
+let graphemes;
 
 function text_nodes(root, view) {
   const walker = root.ownerDocument.createTreeWalker(
@@ -26,17 +27,22 @@ function text_nodes(root, view) {
 
 function line_runs(node, doc) {
   const text = node.nodeValue;
-  const view = doc.defaultView;
-  const segmenter =
-    typeof Intl?.Segmenter === "function"
-      ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-      : null;
-  const boundaries = segmenter
-    ? Array.from(segmenter.segment(text), (part) => part.index).concat(
-        text.length,
-      )
-    : Array.from({ length: text.length + 1 }, (_, index) => index);
+  // Most effects cover one unbroken phrase. Its range already gives the
+  // exact line, without a Segmenter or a layout read for each grapheme.
   const probe = doc.createRange();
+  probe.selectNodeContents(node);
+  const rects = probe.getClientRects();
+
+  if (!rects.length) return [];
+  if (rects.length === 1)
+    return [{ start: 0, end: text.length, rect: rects[0] }];
+  if (typeof Intl?.Segmenter === "function")
+    graphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+  const boundaries = graphemes
+    ? Array.from(graphemes.segment(text), (part) => part.index)
+    : Array.from({ length: text.length }, (_, index) => index);
+  boundaries.push(text.length);
   const runs = [];
   let start = 0;
   let previous = null;
@@ -78,18 +84,22 @@ function font_string(style) {
 function visible_color(style) {
   const fill = style.webkitTextFillColor || style.color;
   if (!fill || fill === "transparent") return null;
-  if (/rgba?\([^)]*,\s*0\s*\)$/u.test(fill)) return null;
+  if (/^rgba\([^)]*,\s*0\s*\)$/u.test(fill)) return null;
   return fill;
 }
 
 // Pretext copies the source colour into each fragment when it lays out. A host
 // that hides the source until the GPU is ready makes that copy transparent.
 // The nearest visible colour up the tree is the passage ink.
-function ink_color(node, view) {
+function ink_color(node, view, style) {
   for (let element = node; element; element = element.parentElement) {
-    const fill = visible_color(view.getComputedStyle(element));
+    const fill = visible_color(
+      element === node && style ? style : view.getComputedStyle(element),
+    );
+
     if (fill) return fill;
   }
+
   return "rgba(255, 255, 255, 1)";
 }
 
@@ -132,7 +142,7 @@ function draw_pretext_fragments({
     const style = view.getComputedStyle(fragment);
     const text = display_text(raw_text, style);
     context.font = font_string(style);
-    context.fillStyle = ink_color(fragment, view);
+    context.fillStyle = ink_color(fragment, view, style);
     if ("letterSpacing" in context) {
       const letter_spacing = Number.parseFloat(style.letterSpacing);
       context.letterSpacing = Number.isFinite(letter_spacing)
@@ -168,7 +178,7 @@ function draw_native_text({
     const style = view.getComputedStyle(owner);
     if (!first_owner) first_owner = owner;
     context.font = font_string(style);
-    context.fillStyle = ink_color(owner, view);
+    context.fillStyle = ink_color(owner, view, style);
     if ("letterSpacing" in context) {
       const letter_spacing = Number.parseFloat(style.letterSpacing);
       context.letterSpacing = Number.isFinite(letter_spacing)
@@ -196,6 +206,47 @@ function draw_native_text({
   return first_owner;
 }
 
+// A viewport change can reflow text inside an unchanged border box.
+// Read one range per text node, never the per-grapheme capture path.
+export function resize_key(element, dpr, names) {
+  return with_native_ink(element, () => {
+    const doc = element.ownerDocument;
+    const view = doc.defaultView;
+    const bounds = element.getBoundingClientRect();
+    const key = [bounds.width, bounds.height, dpr];
+    const style = view.getComputedStyle(element);
+    for (const name of names) {
+      for (const channel of ["intensity", "motion", "speed", "color"]) {
+        key.push(style.getPropertyValue(`--text_fx_${name}_${channel}`));
+      }
+      key.push(style.getPropertyValue(`--site_fx_${name}_max_intensity`));
+    }
+      for (const channel of ["intensity", "motion", "speed", "color"]) {
+        key.push(style.getPropertyValue(`--text_fx_marker_${channel}`),
+          style.getPropertyValue(`--block_fx_marker_${channel}`));
+      }
+    for (const property of ["--site_fx_color", "--site_style_accent", "--site_fx_glow_mult",
+      "--site_fx_motion_mult", "--site_fx_max_intensity"]) key.push(style.getPropertyValue(property));
+    key.push(style.color, style.fontSize);
+    const range = doc.createRange();
+    for (const node of text_nodes(element, view)) {
+      const owner = node.parentElement;
+      const ink = view.getComputedStyle(owner);
+      key.push(
+        font_string(ink),
+        ink.letterSpacing,
+        ink.textTransform,
+        ink.whiteSpace,
+        ink_color(owner, view, ink),
+      );
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects())
+        key.push(rect.x - bounds.x, rect.y - bounds.y, rect.width, rect.height);
+    }
+    return JSON.stringify(key);
+  });
+}
+
 /**
  * Capture settled native text ink into a reusable transparent canvas.
  * `owns(node)` limits the capture to the text nodes and Pretext fragments it
@@ -211,20 +262,7 @@ export function capture_text(
   const inset = Number.isFinite(padding) && padding >= 0 ? padding : 0;
   const doc = element.ownerDocument;
   const view = doc.defaultView;
-  // A ready ancestor makes all of its descendants transparent. Its marker is
-  // lifted for the capture so the ink keeps the authored colour.
-  const ready_values = new Map();
-  for (let current = element; current; current = current.parentElement) {
-    if (current.hasAttribute(READY_ATTRIBUTE))
-      ready_values.set(current, current.getAttribute(READY_ATTRIBUTE));
-  }
-  const hadCapture = element.hasAttribute(CAPTURE_ATTRIBUTE);
-  const captureValue = element.getAttribute(CAPTURE_ATTRIBUTE);
-  for (const ready of ready_values.keys())
-    ready.removeAttribute(READY_ATTRIBUTE);
-  element.setAttribute(CAPTURE_ATTRIBUTE, "");
-
-  try {
+  return with_native_ink(element, () => {
     const bounds = element.getBoundingClientRect();
     const width = Math.max(1, bounds.width + inset * 2);
     const height = Math.max(1, bounds.height + inset * 2);
@@ -258,21 +296,24 @@ export function capture_text(
     let soft_canvas = null;
     if (soft) {
       soft_canvas = doc.createElement("canvas");
-      soft_canvas.width = canvas.width;
-      soft_canvas.height = canvas.height * BLUR_RADII.length;
+      // The sharp layer already lives in glyph. The other masks have at
+      // least a 2 CSS px blur, so sample them at half the ink density.
+      const layer_width = Math.ceil(canvas.width / 2);
+      const layer_height = Math.ceil(canvas.height / 2);
+      soft_canvas.width = layer_width;
+      soft_canvas.height = layer_height * (BLUR_RADII.length - 1);
       const soft_context = soft_canvas.getContext("2d");
+
       if (!soft_context || !("filter" in soft_context)) return null;
 
-      for (const [index, radius] of BLUR_RADII.entries()) {
-        const top = index * canvas.height;
+      for (let index = 1; index < BLUR_RADII.length; index += 1) {
+        const top = (index - 1) * layer_height;
         soft_context.save();
         soft_context.beginPath();
-        soft_context.rect(0, top, canvas.width, canvas.height);
+        soft_context.rect(0, top, layer_width, layer_height);
         soft_context.clip();
-        soft_context.filter = radius
-          ? `blur(${radius * requestedDpr}px)`
-          : "none";
-        soft_context.drawImage(canvas, 0, top);
+        soft_context.filter = `blur(${BLUR_RADII[index] * requestedDpr / 2}px)`;
+        soft_context.drawImage(canvas, 0, top, layer_width, layer_height);
         soft_context.restore();
       }
     }
@@ -295,13 +336,27 @@ export function capture_text(
       },
       font_size,
       base_color: first_owner
-        ? ink_color(first_owner, view)
+        ? ink_color(first_owner, view, first_style)
         : "rgba(255, 255, 255, 1)",
     };
+  });
+}
+
+function with_native_ink(element, read) {
+  const ready_values = new Map();
+  for (let current = element; current; current = current.parentElement) {
+    if (current.hasAttribute(READY_ATTRIBUTE))
+      ready_values.set(current, current.getAttribute(READY_ATTRIBUTE));
+  }
+  const captureValue = element.getAttribute(CAPTURE_ATTRIBUTE);
+  for (const ready of ready_values.keys()) ready.removeAttribute(READY_ATTRIBUTE);
+  element.setAttribute(CAPTURE_ATTRIBUTE, "");
+  try {
+    return read();
   } finally {
     for (const [ready, value] of ready_values)
       ready.setAttribute(READY_ATTRIBUTE, value);
-    if (hadCapture) element.setAttribute(CAPTURE_ATTRIBUTE, captureValue ?? "");
+    if (captureValue !== null) element.setAttribute(CAPTURE_ATTRIBUTE, captureValue);
     else element.removeAttribute(CAPTURE_ATTRIBUTE);
   }
 }

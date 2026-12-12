@@ -1,7 +1,7 @@
 import scene_shader from "./wgsl.generated.js";
 import { FRAG, VERT } from "./glsl.generated.js";
 import { shader_module } from "../webgl2/shader_module.js";
-import { scaled_size } from "./passes.js";
+import { first_group, scaled_size } from "./passes.js";
 
 const shader = shader_module(scene_shader, { frag: FRAG, vert: VERT });
 
@@ -31,10 +31,30 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
   let disposed = false;
   // The caller owns the output node. A WebGPU context on that node would
   // lock out the WebGL2 presenter after loss. Transfer the bitmap instead.
-  const bitmap = typeof OffscreenCanvas === "function" && canvas.getContext("bitmaprenderer");
-  const copy = !bitmap && canvas.getContext("2d");
+  // On WebGL2 the leg draws each frame straight into a 2d context of the
+  // output: one copy, and no canvas in between whose transferToImageBitmap()
+  // drops its backing on every frame. An output that a WebGPU device gave a
+  // bitmap renderer before a loss keeps the transfer.
+  const direct = kind === "webgl2" && canvas.getContext("2d");
+  const bitmap = !direct && typeof OffscreenCanvas === "function" && canvas.getContext("bitmaprenderer");
+  const copy = direct || (!bitmap && canvas.getContext("2d"));
   if (!bitmap && !copy) throw new Error("The composition output already holds another context.");
+  // On the direct path this canvas gets no context and only keeps the size.
   const drawing = bitmap ? new OffscreenCanvas(1, 1) : canvas.ownerDocument.createElement("canvas");
+  // The physical size of the output for the frame in flight. A budget step
+  // changes the GPU target, never the CSS layout of an output whose intrinsic
+  // size comes from its canvas attributes.
+  const output = [1, 1];
+  const fit_output = () => {
+    if (canvas.width !== output[0]) canvas.width = output[0];
+    if (canvas.height !== output[1]) canvas.height = output[1];
+  };
+  // The leg calls this inside the frame, only after every pass succeeded.
+  const show = (image, x, y, width, height) => {
+    fit_output();
+    copy.globalCompositeOperation = "copy";
+    copy.drawImage(image, x, y, width, height, 0, 0, output[0], output[1]);
+  };
   const keep = (value) => {
     owned.push(value);
     return value;
@@ -82,6 +102,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
         format,
         clearColor: [0, 0, 0, 0],
         alphaMode: "premultiplied",
+        ...(direct && { present: show }),
       }),
     );
     const target = (size, format, label) =>
@@ -114,21 +135,26 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
           backdrop: blank, image: blank, image_sampler: sampler,
         },
       });
-      const present = make_effect();
-      keep({ dispose: () => present.dispose?.() });
-      images = { pair, make_effect, present, ready: present.compile({ colors: [format] }) };
+      // A transparent stand-in for the composition below the lowest image.
+      images = { pair, make_effect, empty: { color: blank } };
       return images;
     }
     return {
       surface,
       prepared,
-      present(width, height) {
-        // A budget step changes the GPU target, never the CSS layout of
-        // an output whose intrinsic size comes from its canvas attributes.
-        if (canvas.width !== width) canvas.width = width;
-        if (canvas.height !== height) canvas.height = height;
+      // Draws one frame with `draw` and shows it at `width` x `height`.
+      present(width, height, draw) {
+        output[0] = width;
+        output[1] = height;
+        const passes = draw();
+
+        if (direct) return passes;
+
+        fit_output();
         if (bitmap) bitmap.transferFromImageBitmap(drawing.transferToImageBitmap());
         else { copy.globalCompositeOperation = "copy"; copy.drawImage(drawing, 0, 0, width, height); }
+
+        return passes;
       },
       get images() { return images; },
       dispose,
@@ -142,12 +168,14 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
           const build_api = input.kind === "field" ? api : blends.get(input.blend);
           return { built: await input.build(gpu, build_api), target: null };
         }
-        const { make_effect, pair, ready } = image_resources();
-        await ready;
+        const { make_effect, pair } = image_resources();
         const effects = [make_effect()];
         if (input.blur) effects.push(make_effect());
+        // The last effect also draws the top group into the output surface.
+        const compiles = effects.map((effect) => effect.compile(pair[0]));
+        compiles.push(effects.at(-1).compile(surface));
         try {
-          await Promise.all(effects.map((effect) => effect.compile(pair[0])));
+          await Promise.all(compiles);
         } catch (error) {
           effects.forEach((effect) => effect.dispose?.());
           throw error;
@@ -199,9 +227,16 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
           if (state.target) resize(state.target, extent);
           else state.target = target(extent, input.format, "scene-field");
         }
-        if (plan.groups.length === 1) return;
-        for (const buffer of images.pair) resize(buffer, size);
-        if (plan.groups.some(({ base }) => base?.input.blur && base.input.effect === "blur")) {
+        const { groups } = plan;
+
+        if (groups.length === 1) return;
+
+        // Only the groups below the top one draw into the pair.
+        for (let index = first_group(groups); index < groups.length - 1; index++) {
+          resize(images.pair[index % 2], size);
+        }
+
+        if (groups.some(({ base }) => base?.input.blur && base.input.effect === "blur")) {
           images.scratch ??= keep(target(size, "rgba8unorm", "scene-blur-horizontal"));
           resize(images.scratch, size);
         }

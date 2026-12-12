@@ -1,6 +1,6 @@
 // Which elements are GPU effect targets. These functions read the DOM and
 // keep no state.
-import { collect_effect_names, TEXT_EFFECTS, PANEL_EFFECTS } from "./registry.js";
+import { collect_effect_names, PANEL_EFFECTS } from "./registry.js";
 import { CAPTURE_ATTRIBUTE } from "./markers.js";
 
 export function is_element(value) {
@@ -27,9 +27,7 @@ export function element_is_in_root(element, root) {
 
 // The effects that `element` names itself.
 export function element_names(element) {
-  return collect_effect_names(element).filter(
-    (name) => TEXT_EFFECTS.includes(name) || PANEL_EFFECTS.includes(name),
-  );
+  return collect_effect_names(element);
 }
 
 export function is_panel_target(names) {
@@ -46,11 +44,12 @@ export function effective_effect_names(element) {
   const lineage = [];
   let current = element;
   while (current && current.nodeType === 1) {
-    lineage.unshift(current);
+    lineage.push(current);
     current = current.parentElement;
   }
   const names = [];
-  for (const owner of lineage) {
+  for (let i = lineage.length - 1; i >= 0; i -= 1) {
+    const owner = lineage[i];
     for (const name of element_names(owner)) {
       if (owner !== element && PANEL_EFFECTS.includes(name)) continue;
       if (!names.includes(name)) names.push(name);
@@ -79,9 +78,12 @@ function capture_representable(element) {
   );
 }
 
-function target_is_representable(element) {
-  const names = effective_effect_names(element);
-  return is_panel_target(names) || capture_representable(element);
+function is_target(element, names) {
+  return (
+    names.length > 0 &&
+    !target_is_transitioning(element) &&
+    (is_panel_target(names) || capture_representable(element))
+  );
 }
 
 // All targets in `query_root`, in document order.
@@ -90,19 +92,16 @@ export function find_targets(query_root) {
 
   if (
     is_element(query_root) &&
-    effective_effect_names(query_root).length &&
-    target_is_representable(query_root) &&
-    !target_is_transitioning(query_root)
+    is_target(query_root, effective_effect_names(query_root))
   )
     targets.push(query_root);
 
-  for (const element of query_root.querySelectorAll?.("*") || []) {
-    if (
-      !is_internal_node(element) &&
-      element_names(element).length &&
-      target_is_representable(element) &&
-      !target_is_transitioning(element)
-    )
+  // Only classes and data-text-fx name effects. A panel never inherits,
+  // so deciding whether a descendant is representable needs no ancestor walk.
+  const candidates = query_root.querySelectorAll?.("[class], [data-text-fx]");
+
+  for (const element of candidates || []) {
+    if (!is_internal_node(element) && is_target(element, element_names(element)))
       targets.push(element);
   }
 

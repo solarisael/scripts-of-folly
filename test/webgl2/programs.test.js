@@ -1,0 +1,128 @@
+import { expect, test } from "bun:test";
+import { effect } from "../../src/webgl2/index.js";
+import { encode } from "../../src/webgl2/programs.js";
+import { shader_module } from "../../src/webgl2/shader_module.js";
+import { calls_of, fake_gl } from "./fake_gl.js";
+
+const PARALLEL = { COMPLETION_STATUS_KHR: "COMPLETION_STATUS_KHR" };
+const FRAG = "#version 300 es\n// the fragment of the tests";
+
+// A gpu of the leg; `parallel_compile` stands for KHR_parallel_shader_compile.
+function make_gpu(options, parallel_compile = PARALLEL) {
+  const driver = fake_gl(options);
+  const gpu = {
+    gl: driver.gl,
+    parallel_compile,
+    programs: new Map(),
+    surfaces: new Map(),
+    disposed: false,
+  };
+  return { gpu, ...driver };
+}
+
+const shader = () =>
+  shader_module(
+    Object.freeze({
+      version: 2,
+      wgsl: "@group(0) @binding(0) var<uniform> plane: Plane;",
+    }),
+    { frag: FRAG },
+  );
+
+// A few tasks, so a link that the driver still runs is polled.
+const later = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+const program_queries = (calls) =>
+  calls_of(calls, "getProgramParameter").map(([, name]) => name);
+
+test("the effects of one shader share one link, which compiles without a status query that waits", async () => {
+  const { gpu, calls, programs, finish } = make_gpu();
+  const source = shader();
+  const effects = [
+    effect(gpu, source, { label: "a" }),
+    effect(gpu, source, { label: "b" }),
+  ];
+  let compiled = false;
+  const compiling = Promise.all(effects.map((drawable) => drawable.compile()));
+  compiling.then(() => (compiled = true));
+  await later();
+
+  expect(programs).toHaveLength(1);
+  expect(calls_of(calls, "compileShader")).toHaveLength(2);
+  expect(calls_of(calls, "linkProgram")).toHaveLength(1);
+  expect(calls_of(calls, "getShaderParameter")).toEqual([]);
+  expect(new Set(program_queries(calls))).toEqual(
+    new Set(["COMPLETION_STATUS_KHR"]),
+  );
+  expect(compiled).toBe(false);
+
+  finish();
+  expect(await compiling).toEqual(effects);
+  expect(
+    program_queries(calls).filter((name) => name === "LINK_STATUS"),
+  ).toHaveLength(1);
+  // The linked program keeps its binary; the shader objects go.
+  expect(calls_of(calls, "detachShader")).toHaveLength(2);
+  expect(calls_of(calls, "deleteShader")).toHaveLength(2);
+});
+
+test("a draw before the driver finishes links at once, and the pending compile resolves", async () => {
+  const { gpu, calls, programs } = make_gpu();
+  const drawable = effect(gpu, shader());
+  const pending = drawable.compile();
+
+  encode(drawable);
+  expect(calls_of(calls, "drawArraysInstanced")).toHaveLength(1);
+  expect(await pending).toBe(drawable);
+  expect(programs).toHaveLength(1);
+});
+
+test("a failed link names the stage that failed, frees its objects, and the next compile links again", async () => {
+  const { gpu, calls, programs, finish } = make_gpu({ failing: FRAG });
+  const source = shader();
+  const first = effect(gpu, source, { label: "first" });
+  const second = effect(gpu, source, { label: "second" });
+  const results = Promise.allSettled([first.compile(), second.compile()]);
+  finish();
+  const [a, b] = await results;
+
+  expect(a.reason.message).toBe(
+    "first: GLSL compile failed. FRAGMENT_SHADER log",
+  );
+  expect(b.reason.message).toBe(
+    "second: GLSL compile failed. FRAGMENT_SHADER log",
+  );
+  expect(calls_of(calls, "deleteProgram")).toHaveLength(1);
+  expect(calls_of(calls, "deleteShader")).toHaveLength(2);
+  expect(gpu.programs.size).toBe(0);
+  expect(() => first.compileSync()).toThrow("first: GLSL compile failed.");
+  expect(programs).toHaveLength(2);
+});
+
+test("without KHR_parallel_shader_compile a compile still resolves", async () => {
+  const { gpu, calls } = make_gpu({}, null);
+  const drawable = effect(gpu, shader());
+
+  expect(await drawable.compile()).toBe(drawable);
+  expect(program_queries(calls)).not.toContain("COMPLETION_STATUS_KHR");
+  expect(program_queries(calls)).toContain("LINK_STATUS");
+});
+
+test("dispose frees the uniform buffers of a draw, and other draws keep the shared program", () => {
+  const { gpu, calls, buffers } = make_gpu();
+  const source = shader();
+  const set = { plane: { frame: [1, 2, 3, 4] } };
+  const kept = effect(gpu, source, { set });
+  const dropped = effect(gpu, source, { set });
+  encode(kept);
+  encode(dropped);
+  expect(buffers.size).toBe(2);
+
+  dropped.dispose();
+  expect(buffers.size).toBe(1);
+  expect(() => encode(dropped)).toThrow("effect: the draw is disposed.");
+
+  encode(kept);
+  expect(calls_of(calls, "deleteProgram")).toEqual([]);
+  expect(calls_of(calls, "drawArraysInstanced")).toHaveLength(3);
+});

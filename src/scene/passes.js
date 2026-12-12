@@ -22,6 +22,13 @@ export function composition_plan(layers, prepared) {
   return { ordered, fields, build, groups, dynamic };
 }
 
+// The index of the lowest group that needs a pass. The lowest group starts
+// from transparency: without planes it has nothing to draw, and the image
+// above it samples a blank texture instead. A lone group still clears.
+export function first_group(groups) {
+  return groups.length > 1 && !groups[0].planes.length ? 1 : 0;
+}
+
 export function field_textures(reads, prepared) {
   return reads.map((field) => {
     const state = prepared.get(field);

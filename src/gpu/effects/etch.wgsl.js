@@ -24,7 +24,7 @@ fn etch_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let intensity = settings[etch_slot].x;
   let em = surface.z;
   let light_dir = etch_light_dir(time);
-  let center = sample_mask(uv);
+  let center = ink.glyph_alpha;
 
   // The upper-left wall faces away from the light and the lower-right wall faces into it.
   let near_step = css_to_uv(light_dir * (0.035 * em * intensity));

@@ -1,6 +1,7 @@
 import { create_renderer, dispose_renderer } from "./renderer.js";
 import { create_frame_budget } from "./budget.js";
 import { create_frame_loop } from "./frame_loop.js";
+import { present_batch } from "./text_frame.js";
 
 const pages = new WeakMap();
 
@@ -31,11 +32,10 @@ function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget
     canvas.width = canvas.height = 1;
     canvas.hidden = true;
     canvas.setAttribute("aria-hidden", "true");
-    (document_value.body || document_value.documentElement)?.append(canvas);
     let early_loss;
     try {
       const next = await create_renderer(canvas, {
-        backend: kind, budget, open: open_gpu,
+        backend: kind, budget, open: open_gpu, present: present_batch,
         is_alive: () => is_alive(token),
         on_lost(reason) {
           if (!is_alive(token)) return;
@@ -57,6 +57,7 @@ function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget
       }
       renderer = next;
       renderer.canvas.dataset.follyRenderer = next.backend;
+      (document_value.body || document_value.documentElement)?.append(renderer.canvas);
       used_fallback = next.backend === "webgl2";
       state = "ready";
       return next;
@@ -115,7 +116,7 @@ export function join_gpu_page(document_value, options, client, kind) {
     const texts = new Set(), compositions = new Set();
     const budget = create_frame_budget({ now: () => view.performance.now() });
     const release = (reason) => {
-      frame.stop();
+      frame.stop(true);
       for (const group of [texts, compositions]) {
         for (const item of group) {
           try { item.release(reason); }
@@ -132,11 +133,23 @@ export function join_gpu_page(document_value, options, client, kind) {
     const lifecycle = create_lifecycle(document_value, options, budget, release, restart);
     const frame = create_frame_loop({ view, document_value, texts, compositions, budget, lifecycle });
     const visibility = () => {
-      if (document_value.visibilityState === "hidden") frame.stop();
-      else { frame.reset_clock(); frame.schedule(); }
+      if (document_value.visibilityState === "hidden") {
+        frame.stop();
+        for (const text of texts) text.restore_all_targets();
+      } else {
+        frame.invalidate();
+        frame.schedule();
+      }
+    };
+    const motion_changed = () => {
+      frame.reset_clock();
+      frame.invalidate();
+      for (const text of texts) text.restore_all_targets();
+      frame.schedule();
     };
     document_value.addEventListener("visibilitychange", visibility);
-    page = { texts, compositions, frame, lifecycle, budget, visibility };
+    frame.motion?.addEventListener?.("change", motion_changed);
+    page = { texts, compositions, frame, lifecycle, budget, visibility, motion_changed };
     pages.set(document_value, page);
   }
   const clients = kind === "text" ? page.texts : page.compositions;
@@ -147,6 +160,7 @@ export function join_gpu_page(document_value, options, client, kind) {
       if (!clients.delete(client)) return;
       if (page.texts.size || page.compositions.size) return;
       document_value.removeEventListener("visibilitychange", page.visibility);
+      page.frame.motion?.removeEventListener?.("change", page.motion_changed);
       pages.delete(document_value);
       page.lifecycle.dispose();
     },

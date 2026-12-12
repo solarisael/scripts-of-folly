@@ -46,11 +46,14 @@ fn aura_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
 
   // On paper a wide accent wash turns to mud, so the field thins there and the ring carries the look.
-  let currents = aura_currents(place_em, time * 0.15 * speed);
   let reach = soft_mask(uv, em_uv * (1.2 * intensity));
-  let field = smoothstep(0.0, 0.12, reach) * (1.0 + 0.35 * motion * currents);
-  let field_color = mix(accent, white, 0.18 * dark_page * motion * max(currents, 0.0));
-  out.behind = over(out.behind, field_color, field * mix(0.035, 0.3, dark_page));
+
+  if (reach > 0.0) {
+    let currents = aura_currents(place_em, time * 0.15 * speed);
+    let field = smoothstep(0.0, 0.12, reach) * (1.0 + 0.35 * motion * currents);
+    let field_color = mix(accent, white, 0.18 * dark_page * motion * max(currents, 0.0));
+    out.behind = over(out.behind, field_color, field * mix(0.035, 0.3, dark_page));
+  }
 
   // Thin strokes blurred by half an em never reach 0.2, so the isoline that hugs a word sits near 0.08.
   // Body text has thinner strokes, so its contour needs a wider blur to stand clear of descenders.
@@ -67,7 +70,8 @@ fn aura_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let lively = smoothstep(0.2, 0.45, motion);
   // Motes keep to the shell outside the letters so they never read as stray punctuation.
   let shell = soft_mask(uv, em_uv * 0.6);
-  let band = smoothstep(0.015, 0.035, shell) * (1.0 - smoothstep(0.08, 0.12, shell)) * (1.0 - smoothstep(0.02, 0.05, sample_mask(uv)));
+  let band = smoothstep(0.015, 0.035, shell) * (1.0 - smoothstep(0.08, 0.12, shell)) * (1.0 - smoothstep(0.02, 0.05, ink.glyph_alpha));
+
   if (lively * band > 0.0) {
     let motes = aura_motes(place_em, time * speed / 3.0, em_px);
     // On paper the motes are ink specks, so they stay faint enough to read as light rather than dust.

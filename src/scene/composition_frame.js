@@ -1,4 +1,4 @@
-import { field_textures } from "./passes.js";
+import { field_textures, first_group } from "./passes.js";
 
 const NO_READS = Object.freeze([]);
 
@@ -52,8 +52,14 @@ function image_draw(pass, { input, opacity }, state, images, background, size, d
   });
 }
 
+// The top group draws straight into the output surface, so no pass copies the
+// composition there. The groups below it alternate between the image pair, so
+// no group samples the target that it draws into.
 export function draw_composition(resources, plan, size, density, { now, level, renderer, item, frame_time }) {
   const { prepared, surface, images } = resources;
+  const { groups } = plan;
+  const top = groups.length - 1;
+  const first = first_group(groups);
   let passes = 0;
   renderer.submit(frame_time, (frame) => {
     const pass = (target, body) => {
@@ -64,22 +70,20 @@ export function draw_composition(resources, plan, size, density, { now, level, r
     for (const field of plan.fields) {
       pass(prepared.get(field.input).target, (open) => gpu_draw(open, field, prepared, now, level));
     }
-    let current;
-    for (const [index, { base, planes }] of plan.groups.entries()) {
-      const effect = base && image_draw(pass, base, prepared.get(base.input), images, current, size, density);
-      current = plan.groups.length === 1 ? surface : images.pair[index % 2];
-      pass(current, (open) => {
+
+    // The composition below the next group.
+    let below = first ? images.empty : null;
+    for (let index = first; index <= top; index++) {
+      const { base, planes } = groups[index];
+      const effect = base && image_draw(pass, base, prepared.get(base.input), images, below, size, density);
+      const target = index === top ? surface : images.pair[index % 2];
+      pass(target, (open) => {
         if (effect) open.draw(effect);
         for (const plane of planes) gpu_draw(open, plane, prepared, now, level);
       });
-    }
-    if (current !== surface) {
-      images.present.set({
-        plane: plane_values(size, [0, 0, ...size], 3, 0, 1),
-        backdrop: current.color,
-      });
-      pass(surface, images.present);
+      below = target;
     }
   });
+
   return passes;
 }

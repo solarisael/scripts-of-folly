@@ -7,12 +7,10 @@
 //   ./frame_loop.js    when a frame draws, and the frame itself
 //   ./lifecycle.js     the renderer: boot, loss, fallback, failure
 import { WIDE_CAPTURE_PADDING } from "./blur_levels.js";
-import { capture_text } from "./text_capture.js";
+import { capture_text, resize_key } from "./text_capture.js";
 import { read_effect_parameters } from "./parameters.js";
 import { join_gpu_page } from "./lifecycle.js";
-import { visible_clip } from "./visibility.js";
 import {
-  CAPTURE_ATTRIBUTE,
   PANEL_READY_ATTRIBUTE,
   TEXT_READY_ATTRIBUTE,
 } from "./markers.js";
@@ -49,21 +47,8 @@ const SOFT_EFFECTS = new Set([
   "cadence_oracular",
   "drown",
 ]);
-const DYNAMIC_ATTRIBUTES = new Set([
-  "class",
-  "style",
-  "data-text-fx",
-  "data-text-fx-intensity",
-  "data-text-fx-motion",
-  "data-text-fx-speed",
-  "data-text-fx-color",
-  "data-block-fx-intensity",
-  "data-block-fx-motion",
-  "data-block-fx-speed",
-  "data-site-fps",
-  "data-site-motion",
-  "data-site-reduced-motion",
-]);
+// These shaders never read the clock. A stack moves if any layer moves.
+const STATIC_EFFECTS = new Set(["blur", "chroma", "gradient", "rainbow", "skill_popup"]);
 
 function make_panel_capture(element) {
   const document_value = element.ownerDocument;
@@ -106,42 +91,55 @@ export function install_gpu_effects({
   const dirty_targets = new Set();
   const observed_sizes = new WeakMap();
   let resize_observer = null;
+  const resized = new Set();
+  let viewport_changed = false;
+  let settle_timer = null;
+  let warm_task = null;
+  let capture_requested = false;
+  // Discovery preserves nested-first document order for subsequent local edits.
+  let targets = new Set();
+  let full_refresh = true;
   // The refresh is idle, running, or running with one more run queued.
   // `schedule_refresh()` owns both values.
   let refresh_promise = null;
   let queued_again = false;
   let disposed = false;
   const { budget, frame, lifecycle, leave } = join_gpu_page(document_value, { backend, open_gpu }, {
-    root, items,
+    root, items, restore_target, restore_all_targets,
     release() {
-      restore_all_targets();
+      cancel_warm();
       dispose_items();
+      full_refresh = true;
     },
-    async restart() {
-      mark_all_dirty();
-      await refresh_targets();
-    },
+    restart: refresh_targets,
   }, "text");
   const alive = (token) => !disposed && lifecycle.is_alive(token);
 
   function restore_target(target) {
+    const item = items.get(target);
+
+    if (item?.presented === false) return;
+
     target.removeAttribute(TEXT_READY_ATTRIBUTE);
     target.removeAttribute(PANEL_READY_ATTRIBUTE);
-    hide_presentation(items.get(target));
+    hide_presentation(item);
+
+    if (item) item.presented = false;
   }
+
   function restore_all_targets() {
     for (const target of items.keys()) restore_target(target);
   }
 
   function dispose_item(target) {
     const item = items.get(target);
+
     if (!item) return;
 
+    restore_target(target);
     items.delete(target);
     dirty_targets.delete(target);
     mark_owners_above(target);
-    resize_observer?.unobserve?.(target);
-    restore_target(target);
     dispose_presentation(item);
     try {
       item.handle?.dispose?.();
@@ -162,42 +160,33 @@ export function install_gpu_effects({
   }
 
   function mark_owners_above(target) {
-    for (const owner of items.keys()) {
-      if (owner !== target && owner.contains(target)) dirty_targets.add(owner);
+    for (let owner = target.parentElement; owner; owner = owner.parentElement) {
+      if (targets.has(owner)) dirty_targets.add(owner);
     }
   }
 
   function dispose_items() {
-    for (const target of [...items.keys()]) dispose_item(target);
+    for (const target of items.keys()) dispose_item(target);
+    dirty_targets.clear();
   }
 
-  function mark_dirty(target) {
-    const owner = find_effect_target(target, query_root) || target;
-    if (is_element(owner)) {
-      dirty_targets.add(owner);
-      // Nested owners share inherited effects and one inline flow.
-      for (const item_target of items.keys()) {
-        if (item_target.contains(owner) || owner.contains(item_target))
-          dirty_targets.add(item_target);
-      }
+  function mark_dirty(owner) {
+    if (dirty_targets.size === targets.size) return;
+
+    // Nested owners share inherited effects and one inline flow.
+    for (const target of targets) {
+      if (target.contains(owner) || owner.contains(target)) dirty_targets.add(target);
     }
-    frame.invalidate();
   }
 
   function mark_all_dirty() {
-    for (const target of items.keys()) dirty_targets.add(target);
-    frame.invalidate();
+    for (const target of targets) dirty_targets.add(target);
   }
 
   function mark_affected(node) {
     const scope = scene.owner(node)?.element;
-    if (!scope) {
-      mark_all_dirty();
-      return;
-    }
-    for (const target of items.keys()) {
-      if (scope.contains(target) || target.contains(scope)) mark_dirty(target);
-    }
+    if (scope) mark_dirty(scope);
+    else mark_all_dirty();
   }
 
   // Prepares `target` again. The capture reads the DOM when this call starts.
@@ -209,7 +198,7 @@ export function install_gpu_effects({
     try {
       prepared = await capture_target(target, names, token);
     } finally {
-      if (!prepared && was_dirty) dirty_targets.add(target);
+      if (!prepared && was_dirty && alive(token)) dirty_targets.add(target);
     }
   }
 
@@ -220,21 +209,17 @@ export function install_gpu_effects({
     const previous = items.get(target);
     if (!previous) restore_target(target);
 
-    let captured = panel ? make_panel_capture(target) : null;
+    const dpr = effect_dpr(view);
+    const layout_key = resize_key(target, dpr, names);
     const soft = !panel && names.some((name) => SOFT_EFFECTS.has(name));
-    if (!panel) {
-      target.setAttribute(CAPTURE_ATTRIBUTE, "");
-      try {
-        captured = capture_text(target, {
-          dpr: effect_dpr(view),
+    const captured = panel
+      ? make_panel_capture(target)
+      : capture_text(target, {
+          dpr,
           padding: soft || names.includes("rift") ? WIDE_CAPTURE_PADDING : 8,
           soft,
           owns: (node) => owns_text(target, node),
         });
-      } finally {
-        target.removeAttribute(CAPTURE_ATTRIBUTE);
-      }
-    }
 
     if (!panel && !captured) {
       dispose_item(target);
@@ -270,34 +255,33 @@ export function install_gpu_effects({
       throw backend_error;
     }
 
-    if (!handle || !alive(token) || !lifecycle.renderer) {
+    if (!handle || !alive(token) || !element_is_in_root(target, root)) {
       handle?.dispose?.();
       return false;
     }
 
-    const rect = target.getBoundingClientRect();
     const item = {
       target,
       names,
       kind: panel ? "panel" : "text",
+      layout_key,
       handle,
-      width: captured?.width ?? rect.width,
-      height: captured?.height ?? rect.height,
+      width: captured.width,
+      height: captured.height,
+      dpr,
       presentation: null,
-      wants_frame() {
-        if (visible_clip(item, document_value, view)) return true;
-        restore_target(target);
-        return false;
-      },
+      animated: names.some((name) => !STATIC_EFFECTS.has(name)),
     };
     // A DOM morph can keep a target and remove its presenter. That presenter
     // shows nothing, so the item gets a new one.
     if (previous?.kind === item.kind && presentation_is_attached(previous)) {
-      await frame.drawing;
-      if (!alive(token) || items.get(target) !== previous) {
+      if (frame.drawing) await frame.drawing;
+
+      if (!alive(token) || items.get(target) !== previous || !element_is_in_root(target, root)) {
         handle.dispose?.();
         return false;
       }
+
       item.presentation = previous.presentation;
       previous.presentation = null;
       previous.handle?.dispose?.();
@@ -313,35 +297,56 @@ export function install_gpu_effects({
       return false;
     }
     items.set(target, item);
+
     if (!previous) mark_owners_above(target);
-    resize_observer?.observe(target);
-    frame.invalidate();
+
     return true;
   }
 
   async function refresh_targets() {
     if (disposed || lifecycle.failed) return;
 
-    const token = lifecycle.epoch;
-    await lifecycle.boot();
+    const discover = full_refresh;
+    full_refresh = false;
 
-    if (!lifecycle.renderer || !alive(token)) return;
-    const targets = find_targets(query_root);
-    const target_set = new Set(targets);
-    for (const target of [...items.keys()]) {
-      if (!target_set.has(target) || !element_is_in_root(target, root))
+    if (discover) {
+      const next = new Set(find_targets(query_root).reverse());
+      for (const target of targets) {
+        if (next.has(target)) continue;
+
         dispose_item(target);
+        dirty_targets.delete(target);
+        resized.delete(target);
+        resize_observer?.unobserve(target);
+      }
+      if (resize_observer) {
+        for (const target of next)
+          if (!targets.has(target)) resize_observer.observe(target);
+      }
+
+      targets = next;
     }
+
+    const token = lifecycle.epoch;
+
+    if (targets.size && !lifecycle.renderer) await lifecycle.boot();
 
     // Nested items settle before their owners capture the remaining ink.
-    for (const target of [...targets].reverse()) {
+    for (const target of targets) {
+      if (!alive(token) || !lifecycle.renderer) return;
+      if (!discover && !dirty_targets.has(target)) continue;
+      if (!element_is_in_root(target, root)) continue;
+
       const names = effective_effect_names(target);
       const existing = items.get(target);
-      const changed =
-        !existing || existing.names.join("\u0000") !== names.join("\u0000");
-      if (changed || dirty_targets.has(target))
+
+      if (dirty_targets.has(target) || !existing ||
+          existing.names.length !== names.length ||
+          names.some((name, index) => existing.names[index] !== name))
         await prepare_target(target, names, token);
     }
+
+    if (!alive(token)) return;
 
     frame.invalidate();
     frame.schedule();
@@ -349,42 +354,71 @@ export function install_gpu_effects({
 
   function schedule_refresh() {
     if (disposed) return;
+    if (capture_requested) {
+      frame.cancel_capture(schedule_refresh);
+      capture_requested = false;
+    }
     if (refresh_promise) {
       queued_again = true;
       return;
     }
 
-    const refresh_epoch = lifecycle.epoch;
     refresh_promise = Promise.resolve().then(async () => {
-      try {
-        await refresh_targets();
-      } catch (error) {
-        if (!alive(refresh_epoch)) return;
-        if (error?.folly_backend_failure && lifecycle.can_fall_back)
-          await lifecycle.recover(error);
-        else lifecycle.fail(error);
-      } finally {
-        refresh_promise = null;
-        if (queued_again && !disposed) {
-          queued_again = false;
-          schedule_refresh();
-        } else if (!disposed) {
-          // Every dirty target is prepared (or restored after a failure). A
-          // host page can show its text effects now.
-          document_value.dispatchEvent(
-            new view.CustomEvent("folly:gpu-settled"),
-          );
-          warm_when_idle();
+      do {
+        queued_again = false;
+        const refresh_epoch = lifecycle.epoch;
+        try {
+          await refresh_targets();
+        } catch (error) {
+          if (!alive(refresh_epoch)) continue;
+          if (error?.folly_backend_failure && lifecycle.can_fall_back)
+            await lifecycle.recover(error);
+          else lifecycle.fail(error);
         }
-      }
+      } while (queued_again && !disposed);
+
+      refresh_promise = null;
+
+      if (disposed || capture_requested) return;
+
+      // A host page can now reveal the prepared effects or the native ink.
+      document_value.dispatchEvent(new view.CustomEvent("folly:gpu-settled"));
+      warm_when_idle();
     });
+  }
+
+  // Mutations and Pretext layouts of one frame share one capture pass, on
+  // the next animation frame: a pass makes new capture textures for each
+  // target it captures. They do not wait for the settle of a resize: until
+  // its next capture, a presenter shows the old text.
+  function request_capture(discover = true) {
+    full_refresh ||= discover;
+
+    if (capture_requested || disposed || lifecycle.failed) return;
+    if (!full_refresh && !dirty_targets.size) return;
+
+    capture_requested = true;
+    frame.request_capture(schedule_refresh);
+  }
+
+  function cancel_warm() {
+    if (warm_task === null) return;
+    if (view.cancelIdleCallback) view.cancelIdleCallback(warm_task);
+    else view.clearTimeout(warm_task);
+
+    warm_task = null;
   }
 
   // Asks the renderer for a spare draw while the page is idle. The next new
   // capture then does not wait for the shader text.
   function warm_when_idle() {
+    if (disposed || warm_task !== null || !items.size) return;
+
     const warm = () => {
+      warm_task = null;
+
       if (disposed) return;
+
       try {
         lifecycle.renderer?.warm?.();
       } catch (error) {
@@ -394,63 +428,69 @@ export function install_gpu_effects({
       }
     };
     if (typeof view.requestIdleCallback === "function")
-      view.requestIdleCallback(warm, { timeout: 2000 });
-    else view.setTimeout(warm, 200);
+      warm_task = view.requestIdleCallback(warm, { timeout: 2000 });
+    else warm_task = view.setTimeout(warm, 200);
   }
 
   function handle_mutations(records) {
     let changed = false;
+    let discover = false;
     for (const record of records) {
+      const attribute = record.attributeName;
+
+      if (record.type === "attributes" && (
+        attribute === "data-text-fx-hydrated" ||
+        !(attribute === "class" || attribute === "style" || attribute === "data-text-fx" ||
+          attribute.startsWith("data-text-fx-") || attribute.startsWith("data-block-fx-") ||
+          attribute.startsWith("data-site-")) ||
+        record.target === lifecycle.canvas || is_internal_node(record.target) ||
+        record.oldValue === record.target.getAttribute(attribute)
+      )) continue;
       if (ignore_mutation?.(record) || scene.ignores_mutation(record)) continue;
+
       if (record.type === "attributes") {
-        if (
-          record.target === lifecycle.canvas ||
-          is_internal_node(record.target)
-        )
+        if (attribute === "data-site-fps") {
+          frame.reset_clock();
           continue;
-        const attribute_name = record.attributeName || "";
-        if (
-          attribute_name === "data-text-fx-hydrated" ||
-          attribute_name === "data-combat-tokens-hydrated" ||
-          record.oldValue === record.target.getAttribute(attribute_name)
-        )
-          continue;
-        if (
-          DYNAMIC_ATTRIBUTES.has(attribute_name) ||
-          attribute_name.startsWith("data-text-fx-") ||
-          attribute_name.startsWith("data-block-fx-") ||
-          attribute_name.startsWith("data-site-")
-        ) {
-          const effect_target = find_effect_target(record.target, query_root);
-          if (effect_target) mark_dirty(effect_target);
-          else mark_affected(record.target);
-          changed = true;
         }
+
+        discover ||= attribute === "class" || attribute === "data-text-fx";
+        const effect_target = find_effect_target(record.target, query_root);
+
+        if (effect_target) mark_dirty(effect_target);
+        else mark_affected(record.target);
+
+        changed = true;
       } else if (record.type === "characterData") {
         const effect_target = find_effect_target(record.target, query_root);
+
         if (effect_target) {
           mark_dirty(effect_target);
           changed = true;
         }
       } else if (record.type === "childList") {
         const nodes = [...record.addedNodes, ...record.removedNodes];
-        if (
-          is_internal_node(record.target) ||
-          (nodes.length > 0 && nodes.every(is_internal_node))
-        )
-          continue;
+
+        if (is_internal_node(record.target) || nodes.every(is_internal_node)) continue;
+
         const effect_target = find_effect_target(record.target, query_root);
-        if (effect_target) mark_dirty(effect_target);
-        for (const node of nodes) {
-          for (const target of items.keys()) {
-            if (node.contains(target)) mark_dirty(target);
-          }
+
+        if (effect_target) {
+          mark_dirty(effect_target);
+          changed = true;
         }
-        changed = true;
+
+        // Replacing textContent emits childList, but cannot add an effect.
+        for (const node of nodes) {
+          if (!is_element(node) || is_internal_node(node)) continue;
+
+          mark_dirty(node);
+          discover = changed = true;
+        }
       }
     }
 
-    if (changed) schedule_refresh();
+    if (changed) request_capture(discover);
   }
 
   function add_listener(target, name, callback, options) {
@@ -469,6 +509,47 @@ export function install_gpu_effects({
     });
     cleanup.push(() => observer.disconnect());
 
+    // Presentation follows the drag. Compare capture inputs once it stops.
+    const settle = () => {
+      settle_timer = null;
+      const candidates = viewport_changed ? targets : resized;
+      viewport_changed = false;
+      const dpr = effect_dpr(view);
+      let changed = false;
+      for (const target of candidates) {
+        if (!element_is_in_root(target, root)) continue;
+
+        const item = items.get(target);
+
+        if (item && resize_key(target, dpr, item.names) === item.layout_key)
+          continue;
+
+        dirty_targets.add(target);
+        changed = true;
+      }
+      resized.clear();
+
+      if (changed) request_capture(false);
+    };
+
+    const check_visibility = () => {
+      if (items.size) frame.check_visibility();
+    };
+
+    const queue_resize = () => {
+      if (!targets.size) return;
+
+      view.clearTimeout(settle_timer);
+      settle_timer = view.setTimeout(settle, 120);
+      check_visibility();
+    };
+    cleanup.push(() => {
+      view.clearTimeout(settle_timer);
+      frame.cancel_capture(schedule_refresh);
+      cancel_warm();
+      resized.clear();
+    });
+
     resize_observer =
       typeof ResizeObserver === "function"
         ? new ResizeObserver((entries) => {
@@ -483,58 +564,36 @@ export function install_gpu_effects({
                 (previous.width === width && previous.height === height)
               )
                 continue;
-              mark_dirty(entry.target);
+              resized.add(entry.target);
               changed = true;
             }
-            if (changed) schedule_refresh();
+            if (changed) queue_resize();
           })
         : null;
     if (resize_observer) cleanup.push(() => resize_observer.disconnect());
-    for (const target of find_targets(query_root))
-      resize_observer?.observe(target);
 
     add_listener(
       view,
       "resize",
       () => {
-        mark_all_dirty();
-        schedule_refresh();
+        viewport_changed = true;
+        queue_resize();
       },
       { passive: true },
     );
 
-    add_listener(
-      view,
-      "scroll",
-      () => {
-        frame.invalidate();
-        frame.schedule();
-      },
-      { passive: true, capture: true },
-    );
+    add_listener(view, "scroll", check_visibility, { passive: true, capture: true });
 
-    add_listener(document_value, "visibilitychange", () => {
-      if (document_value.visibilityState === "hidden") {
-        restore_all_targets();
-      } else {
-        frame.invalidate();
-        schedule_refresh();
-      }
-    });
-
-    add_listener(document_value, "htmx:afterSwap", () => {
+    const swapped = () => {
       mark_all_dirty();
-      schedule_refresh();
-    });
-
-    add_listener(document_value, "htmx:historyRestore", () => {
-      mark_all_dirty();
-      schedule_refresh();
-    });
+      request_capture();
+    };
+    add_listener(document_value, "htmx:afterSwap", swapped);
+    add_listener(document_value, "htmx:historyRestore", swapped);
 
     add_listener(document_value, "folly:pretext-before-layout", (event) => {
       const fragment = event.detail?.element || event.target;
-      for (const target of [...items.keys()]) {
+      for (const target of items.keys()) {
         if (target === fragment || fragment?.contains?.(target))
           dispose_item(target);
       }
@@ -542,35 +601,22 @@ export function install_gpu_effects({
 
     add_listener(document_value, "folly:pretext-layout", (event) => {
       mark_affected(event.detail?.element || event.target);
-      schedule_refresh();
+      request_capture();
     });
 
-    add_listener(document_value.fonts, "loadingdone", () => {
+    const fonts_changed = () => {
       mark_all_dirty();
-      schedule_refresh();
-    });
-
-    add_listener(document_value.fonts, "loadingerror", () => {
-      mark_all_dirty();
-      schedule_refresh();
-    });
-
-    add_listener(
-      view.matchMedia?.("(prefers-reduced-motion: reduce)"),
-      "change",
-      () => {
-        frame.reset_clock();
-        frame.invalidate();
-        restore_all_targets();
-        frame.schedule();
-      },
-    );
+      request_capture(false);
+    };
+    add_listener(document_value.fonts, "loadingdone", fonts_changed);
+    add_listener(document_value.fonts, "loadingerror", fonts_changed);
   }
 
   async function refresh() {
     if (disposed) return;
 
     lifecycle.rearm();
+    full_refresh = true;
     mark_all_dirty();
     schedule_refresh();
 
@@ -585,16 +631,16 @@ export function install_gpu_effects({
     disposed = true;
 
     queued_again = false;
-    dirty_targets.clear();
     for (const remove_listener of cleanup.splice(0)) remove_listener();
-    restore_all_targets();
     dispose_items();
+    targets.clear();
     leave();
   }
 
   attach_observers();
 
-  schedule_refresh();
+  if (document_value.visibilityState === "hidden") request_capture();
+  else schedule_refresh();
 
   // `budget` lets a host show the frame budget and tune it while it runs.
   return {

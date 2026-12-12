@@ -91,11 +91,20 @@ function costliest(items, state_of, share_of, direction) {
   return selected;
 }
 
-function adjusted(item, state, direction, time) {
-  if (state.direction !== direction) return { ...state, direction, since: time };
+function adjust(item, state, direction, time) {
+  if (state.direction !== direction) {
+    state.direction = direction;
+    state.since = time;
+    return;
+  }
+
   const hold = direction > 0 ? STEP_DOWN_MS : STEP_UP_MS;
-  if (!direction || time - state.since < hold) return state;
-  return { ...state, level: neighbor(item, state.level, direction), direction: 0, drawn: false };
+
+  if (!direction || time - state.since < hold) return;
+
+  state.level = neighbor(item, state.level, direction);
+  state.direction = 0;
+  state.drawn = false;
 }
 
 function measurement_after(previous, event, capabilities = previous) {
@@ -292,7 +301,10 @@ export function create_frame_budget({
       if (waiting) return;
       const selected = direction && costliest(visible_items, state_of, share_of, direction);
       let total_share = 0;
-      for (const item of visible_items) total_share += share_of(item);
+
+      if (source === "timestamps" && gap > 0) {
+        for (const item of visible_items) total_share += share_of(item);
+      }
 
       for (const item of visible_items) {
         const state = state_of(item);
@@ -305,8 +317,7 @@ export function create_frame_budget({
           const under = up !== undefined && average_ms(state, up) < part * STEP_UP_HEADROOM;
           demand = over ? 1 : under ? -1 : 0;
         }
-        const next = adjusted(item, state, demand, time);
-        if (next !== state) states.set(item, next);
+        adjust(item, state, demand, time);
       }
     },
   };

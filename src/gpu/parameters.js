@@ -1,6 +1,6 @@
 const MIN_CHANNEL = 0.2;
 const MAX_CHANNEL = 5;
-const color_canvases = new WeakMap();
+const color_contexts = new WeakMap();
 
 function clamp_channel(value) {
   const numeric_value = Number(value);
@@ -9,16 +9,12 @@ function clamp_channel(value) {
 }
 
 function channel_value(style, effect_name, channel_name) {
-  const effect_value = style
-    .getPropertyValue(`--text_fx_${effect_name}_${channel_name}`)
-    .trim();
-  const text_marker = style
-    .getPropertyValue(`--text_fx_marker_${channel_name}`)
-    .trim();
-  const block_marker = style
-    .getPropertyValue(`--block_fx_marker_${channel_name}`)
-    .trim();
-  return clamp_channel(effect_value || text_marker || block_marker || 1);
+  return clamp_channel(
+    style.getPropertyValue(`--text_fx_${effect_name}_${channel_name}`).trim() ||
+      style.getPropertyValue(`--text_fx_marker_${channel_name}`).trim() ||
+      style.getPropertyValue(`--block_fx_marker_${channel_name}`).trim() ||
+      1,
+  );
 }
 
 function css_multiplier(style, property_name) {
@@ -62,22 +58,43 @@ function color_probe(element, value) {
 
 function color_value(element, value, fallback_value = null) {
   const document_value = element.ownerDocument;
-  const resolved_value = color_probe(element, value);
-  let canvas = color_canvases.get(document_value);
-  if (!canvas) {
-    canvas = document_value.createElement("canvas");
+  // Computed sRGB ink already has the three channels. Custom properties
+  // may still depend on the owner's currentColor, variables or color scheme.
+  const rgb = /^rgb\((\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})\)$/u.exec(value);
+
+  if (rgb) {
+    return [
+      Math.min(255, Number(rgb[1])) / 255,
+      Math.min(255, Number(rgb[2])) / 255,
+      Math.min(255, Number(rgb[3])) / 255,
+    ];
+  }
+
+  let context = color_contexts.get(document_value);
+
+  if (!context) {
+    const canvas = document_value.createElement("canvas");
     canvas.width = 1;
     canvas.height = 1;
-    color_canvases.set(document_value, canvas);
+    context = canvas.getContext("2d", { willReadFrequently: true });
+
+    if (!context) return [0, 0, 0];
+
+    // A translucent probe must not blend with the previous effect.
+    context.globalCompositeOperation = "copy";
+    color_contexts.set(document_value, context);
   }
-  const context = canvas.getContext("2d", { willReadFrequently: true });
-  if (!context) return [0, 0, 0];
-  context.fillStyle = resolved_value;
+
+  context.fillStyle = /^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/iu.test(value)
+    ? value
+    : color_probe(element, value);
   context.fillRect(0, 0, 1, 1);
   const [red, green, blue, alpha] = context.getImageData(0, 0, 1, 1).data;
+
   if (alpha === 0 && fallback_value && fallback_value !== value) {
     return color_value(element, fallback_value);
   }
+
   return [red / 255, green / 255, blue / 255];
 }
 
@@ -104,7 +121,9 @@ export function read_effect_parameters(element, effect_name, captured) {
     base_css,
     style.color || "currentColor",
   );
-  const rect = element.getBoundingClientRect();
+  const rect = captured?.width == null || captured?.height == null
+    ? element.getBoundingClientRect()
+    : captured;
   const size = [captured?.width ?? rect.width, captured?.height ?? rect.height];
   const font_size =
     captured?.font_size ?? (Number.parseFloat(style.fontSize) || 16);

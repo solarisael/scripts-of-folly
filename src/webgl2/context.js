@@ -55,6 +55,9 @@ export const init = async () => {
     gl,
     float_targets: Boolean(gl.getExtension("EXT_color_buffer_float")),
     float_linear: Boolean(gl.getExtension("OES_texture_float_linear")),
+    // With this extension the driver links off the main thread and answers
+    // COMPLETION_STATUS_KHR without waiting (./programs.js).
+    parallel_compile: gl.getExtension("KHR_parallel_shader_compile"),
     programs: new Map(),
     surfaces: new Map(),
     disposed: false,

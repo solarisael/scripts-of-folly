@@ -131,8 +131,8 @@ const create_uniform_buffer = (gl, layout) => {
   };
 };
 
-// ponytail: uniform buffers live until gpu.dispose(); upgrade when an effect
-// rebuilds draws often enough (lettering prepare) to show in GPU memory.
+// A drawable owns its uniform buffers until its dispose() (./programs.js) or
+// gpu.dispose().
 export const bind_block = (state, block) => {
   const { gl } = state.gpu;
   let buffer = state.buffers.get(block.name);

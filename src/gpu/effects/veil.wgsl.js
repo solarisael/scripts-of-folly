@@ -19,9 +19,13 @@ fn veil_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
 
   // Wide, low-y-frequency curtain; motion 0.2 flattens it to an even frost.
   let drift = time * speed * 0.08;
-  let curtain = ink_fbm(vec3f(em.x * 0.35 - drift * 0.6, em.y * 1.1 - drift, drift * 0.7));
   let sway = clamp((motion - 0.2) / 0.8, 0.0, 1.5);
-  let thickness = clamp(0.5 + (0.5 - smoothstep(-0.32, 0.32, curtain)) * sway, 0.0, 1.0);
+  var thickness = 0.5;
+
+  if (sway > 0.0) {
+    let curtain = ink_fbm(vec3f(em.x * 0.35 - drift * 0.6, em.y * 1.1 - drift, drift * 0.7));
+    thickness = clamp(0.5 + (0.5 - smoothstep(-0.32, 0.32, curtain)) * sway, 0.0, 1.0);
+  }
 
   // Washing dark ink toward paper costs contrast faster, so paper frosts lighter.
   let wash_range = mix(vec2f(0.12, 0.4), vec2f(0.15, 0.55), dark_page);

@@ -51,31 +51,17 @@ struct VertexOut {
 @group(0) @binding(4) var<uniform> base: vec4f;
 @group(0) @binding(5) var<uniform> settings: array<vec4f, ${EFFECT_SLOT_COUNT}>;
 @group(0) @binding(6) var<uniform> colors: array<vec4f, ${EFFECT_SLOT_COUNT}>;
-@group(0) @binding(7) var<uniform> order: array<vec4f, ${EFFECT_SLOT_COUNT}>;
-@group(0) @binding(8) var<uniform> order_count: vec4f;
-@group(0) @binding(9) var glyph: texture_2d<f32>;
-@group(0) @binding(10) var glyph_sampler: sampler;
-@group(0) @binding(11) var<uniform> transition: vec4f;
-@group(0) @binding(12) var soft_glyph: texture_2d<f32>;
+@group(0) @binding(7) var glyph: texture_2d<f32>;
+@group(0) @binding(8) var glyph_sampler: sampler;
+@group(0) @binding(9) var<uniform> transition: vec4f;
+@group(0) @binding(10) var soft_glyph: texture_2d<f32>;
 // Crumble only. A travel: the CSS pixels the crumbs travel. A well: its place
 // in CSS pixels of the capture. The quad grows to hold it.
-@group(0) @binding(13) var<uniform> travel: vec4f;
+@group(0) @binding(11) var<uniform> travel: vec4f;
 
-fn ordered_slot(slot: u32) -> bool {
-  let count = u32(order_count.x);
-  for (var index: u32 = 0u; index < ${EFFECT_SLOT_COUNT}u; index = index + 1u) {
-    if (index >= count) {
-      break;
-    }
-    if (u32(order[index].x) == slot) {
-      return true;
-    }
-  }
-  return false;
-}
-
+// Composition order is fixed below. Unnamed slots have zero intensity.
 fn effect_active(slot: u32) -> bool {
-  return ordered_slot(slot) && settings[slot].x > 0.0;
+  return settings[slot].x > 0.0;
 }
 
 // A value in [0, 1) for a point. The point is rounded to 1/64 and hashed as
@@ -185,34 +171,38 @@ fn sample_rgba(uv: vec2f) -> vec4f {
 fn sample_mask(uv: vec2f) -> f32 {
   return sample_rgba(uv).a;
 }
+
 fn sample_soft_mask(uv: vec2f, layer: f32) -> f32 {
-  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
-    return 0.0;
+  if (layer == 0.0) {
+    return textureSampleLevel(glyph, glyph_sampler, uv, 0.0).a;
   }
-  let atlas_uv = vec2f(uv.x, (layer + uv.y) / ${BLUR_RADII.length}.0);
+
+  // Blur layers start at radius 2. Keep bilinear taps within their own
+  // row even when the half-density atlas is magnified.
+  let layers = ${BLUR_RADII.length - 1}.0;
+  let half_texel = 0.5 * layers / max(layers, f32(textureDimensions(soft_glyph).y));
+  let y = clamp(uv.y, half_texel, 1.0 - half_texel);
+  let atlas_uv = vec2f(uv.x, (layer - 1.0 + y) / layers);
+
   return textureSampleLevel(soft_glyph, glyph_sampler, atlas_uv, 0.0).a;
 }
 
 fn soft_mask(uv: vec2f, radius: vec2f) -> f32 {
-  let radii = array<f32, ${BLUR_RADII.length}>(${BLUR_RADII.map((value) => `${value}.0`).join(", ")});
-  let requested = max(radius.x * surface.x, radius.y * surface.y);
-  var level = f32(${BLUR_RADII.length - 1});
-  for (var index = 0; index < ${BLUR_RADII.length - 1}; index += 1) {
-    if (requested <= radii[index + 1]) {
-      level = f32(index) + clamp(
-        (requested - radii[index]) / (radii[index + 1] - radii[index]),
-        0.0, 1.0
-      );
-      break;
-    }
+  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+    return 0.0;
   }
 
+  // Each crossed interval adds one level; only the current one contributes a fraction.
+  let requested = max(radius.x * surface.x, radius.y * surface.y);
+  let level = ${BLUR_RADII.slice(1).map((end, i) =>
+    `clamp((requested - ${BLUR_RADII[i]}.0) / ${end - BLUR_RADII[i]}.0, 0.0, 1.0)`,
+  ).join("\n    + ")};
   let lower = floor(level);
-  return mix(
-    sample_soft_mask(uv, lower),
-    sample_soft_mask(uv, min(lower + 1.0, f32(${BLUR_RADII.length - 1}))),
-    fract(level)
-  );
+  let mask = sample_soft_mask(uv, lower);
+
+  if (level == lower) { return mask; }
+
+  return mix(mask, sample_soft_mask(uv, lower + 1.0), level - lower);
 }
 
 fn over(under: vec4f, rgb: vec3f, alpha: f32) -> vec4f {
@@ -233,6 +223,7 @@ struct Ink {
   behind: vec4f,
   core_color: vec3f,
   core_alpha: f32,
+  glyph_alpha: f32,
 }
 ${GLOW_WGSL}
 ${NEON_WGSL}
@@ -327,31 +318,10 @@ fn glitch_motion(phase: f32) -> vec2f {
 
 ${TRANSITION_WGSL}
 
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
-  var points = array<vec2f, 6>(
-    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
-    vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0)
-  );
-
-  let uv = points[vertex_index];
-  let box = crumble_box();
-  let css = rect.xy + box.xy + uv * (box.zw - box.xy);
-  let ndc = vec2f(css.x / max(frame.x, 1.0) * 2.0 - 1.0,
-    1.0 - css.y / max(frame.y, 1.0) * 2.0);
-
-  var output: VertexOut;
-  output.position = vec4f(ndc, 0.0, 1.0);
-  output.uv = uv;
-  output.css = css;
-  return output;
-}
-
-@fragment
-fn fs_main(input: VertexOut) -> @location(0) vec4f {
-  let time = frame.z;
-  let dpr = max(frame.w, 1.0);
-  var uv = input.uv;
+// A rotation and translations are affine: interpolate the moved corners
+// instead of evaluating the motion curves at every pixel of the capture.
+fn text_motion(point: vec2f, time: f32) -> vec2f {
+  var uv = point;
 
   if (effect_active(14u)) {
     let speed = max(settings[14].z, 0.001);
@@ -392,21 +362,56 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
     uv.y -= pulse * settings[11].x * settings[11].y * 0.075 * max(surface.z, 1.0) / max(surface.y, 1.0);
   }
 
-  if (effect_active(20u)) {
-    uv = drown_motion(uv, time);
+  return uv;
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
+  var points = array<vec2f, 6>(
+    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
+    vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0)
+  );
+  let uv = points[vertex_index];
+  // The quantized tile can be slightly larger than the captured CSS
+  // dimensions. Only crumbs expand beyond the draw rectangle.
+  var box = vec4f(0.0, 0.0, rect.zw);
+
+  if (transition.x > 2.5) {
+    box = crumble_box();
   }
 
+  let css = rect.xy + box.xy + uv * (box.zw - box.xy);
+  let ndc = vec2f(css.x / max(frame.x, 1.0) * 2.0 - 1.0,
+    1.0 - css.y / max(frame.y, 1.0) * 2.0);
+  var output: VertexOut;
+  output.position = vec4f(ndc, 0.0, 1.0);
+  output.uv = text_motion(uv, frame.z);
+  output.css = css;
+
+  return output;
+}
+
+@fragment
+fn fs_main(input: VertexOut) -> @location(0) vec4f {
   if (input.css.x < clip.x || input.css.y < clip.y
       || input.css.x > clip.z || input.css.y > clip.w) {
     return vec4f(0.0);
   }
-
   if (transition.x > 0.5) {
-    return transition_ink(uv);
+    return transition_ink(input.uv);
   }
 
-  var core_mask = sample_mask(uv);
-  var ink = Ink(vec4f(0.0), sample_rgba(uv).rgb, 1.0);
+  let time = frame.z;
+  let dpr = max(frame.w, 1.0);
+  var uv = input.uv;
+
+  if (effect_active(20u)) {
+    uv = drown_motion(uv, time);
+  }
+
+  let pixel = sample_rgba(uv);
+  var core_mask = pixel.a;
+  var ink = Ink(vec4f(0.0), pixel.rgb, 1.0, pixel.a);
   var rift_pigment = 0.0;
   let px = vec2f(dpr / max(surface.x, 1.0), dpr / max(surface.y, 1.0));
 
@@ -537,10 +542,11 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
   var output = over(ink.behind, ink.core_color, core_alpha);
 
   if (surface.w > 0.5 && effect_active(18u)) {
-    let edge = min(min(input.uv.x, 1.0 - input.uv.x), min(input.uv.y, 1.0 - input.uv.y));
+    let panel_uv = (input.css - rect.xy) / rect.zw;
+    let edge = min(min(panel_uv.x, 1.0 - panel_uv.x), min(panel_uv.y, 1.0 - panel_uv.y));
     let border = 1.0 - smoothstep(0.0, 0.025 + settings[18].x * 0.025, edge);
     output = over(output, effect_color(18u), border * settings[18].x * 0.34);
-    let glow = 1.0 - smoothstep(0.0, 0.48, distance(input.uv, vec2f(0.5)));
+    let glow = 1.0 - smoothstep(0.0, 0.48, distance(panel_uv, vec2f(0.5)));
     output = over(output, effect_color(18u), glow * settings[18].x * 0.05);
   }
 

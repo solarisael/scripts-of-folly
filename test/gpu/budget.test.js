@@ -85,3 +85,23 @@ test("checked timestamps charge both scene passes to its next accepted quality l
   expect(effect.level).toBe(2);
   expect(effect.cost_ms).toBe(2.75);
 });
+
+test("a still draws once after stepping down and wakes after sustained headroom", () => {
+  let time = 0;
+  const budget = create_frame_budget({ now: () => time });
+  const item = { share: 1, levels: [0, 5] };
+  budget.settle([item], 16);
+  budget.drawn(item, time, 16, 100, 1);
+  for (time = 32; time <= 544; time += 32) budget.settle([item], 16, 32);
+
+  expect(budget.level_of(item).rate).toBe(0);
+  expect(budget.due(item, time)).toBe(true);
+  budget.drawn(item, time, 16, 100, 0.5);
+  expect(budget.due(item, time + 1000)).toBe(false);
+  for (let index = 0; index < 189; index++) {
+    time += 16;
+    budget.settle([item], 16, 16);
+  }
+  expect(budget.level_of(item).rate).toBe(1);
+  expect(budget.due(item, time)).toBe(true);
+});
