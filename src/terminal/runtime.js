@@ -287,6 +287,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
         },
       });
 
+      if (!loaded) return controller.dispose();
       if (!host.isConnected) controller.dispose();
       if (disposed || failed) {
         loaded.dispose();

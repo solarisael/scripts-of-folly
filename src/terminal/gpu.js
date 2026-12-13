@@ -138,7 +138,10 @@ export const create_terminal_gpu = async (
     gpu = lease;
 
     signal?.throwIfAborted();
-    if (kind !== "webgpu") throw new Error("The Terminal renderer requires WebGPU.");
+    if (kind !== "webgpu") {
+      dispose();
+      return null;
+    }
 
     signal?.addEventListener("abort", dispose, { once: true });
     on_state("context");
