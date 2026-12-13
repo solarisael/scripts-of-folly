@@ -115,6 +115,15 @@ const pack = (layout, value, views) => {
   }
 };
 
+// Compare bits after packing, not JS values or object identities.
+const same_words = (packed, uploaded) => {
+  for (let index = 0; index < packed.length; index += 1) {
+    if (packed[index] !== uploaded[index]) return false;
+  }
+
+  return true;
+};
+
 const create_uniform_buffer = (gl, layout) => {
   const bytes = new ArrayBuffer(layout.bytes);
   const handle = gl.createBuffer();
@@ -122,7 +131,7 @@ const create_uniform_buffer = (gl, layout) => {
   gl.bufferData(gl.UNIFORM_BUFFER, layout.bytes, gl.DYNAMIC_DRAW);
   return {
     handle,
-    bytes,
+    uploaded: new Uint32Array(layout.bytes / 4),
     views: {
       f32: new Float32Array(bytes),
       i32: new Int32Array(bytes),
@@ -142,9 +151,17 @@ export const bind_block = (state, block) => {
     state.buffers.set(block.name, buffer);
   }
   if (fresh || state.dirty) {
-    pack(block.layout, state.bag[block.name], buffer.views);
-    gl.bindBuffer(gl.UNIFORM_BUFFER, buffer.handle);
-    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, buffer.bytes);
+    const { views, uploaded } = buffer;
+    pack(block.layout, state.bag[block.name], views);
+
+    const words = views.u32;
+
+    if (fresh || !same_words(words, uploaded)) {
+      gl.bindBuffer(gl.UNIFORM_BUFFER, buffer.handle);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, words.buffer);
+      uploaded.set(words);
+    }
   }
+
   gl.bindBufferBase(gl.UNIFORM_BUFFER, block.point, buffer.handle);
 };

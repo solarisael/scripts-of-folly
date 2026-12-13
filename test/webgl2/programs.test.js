@@ -20,11 +20,11 @@ function make_gpu(options, parallel_compile = PARALLEL) {
   return { gpu, ...driver };
 }
 
-const shader = () =>
+const shader = (extra = "") =>
   shader_module(
     Object.freeze({
       version: 2,
-      wgsl: "@group(0) @binding(0) var<uniform> plane: Plane;",
+      wgsl: `@group(0) @binding(0) var<uniform> plane: Plane;\n${extra}`,
     }),
     { frag: FRAG },
   );
@@ -106,6 +106,61 @@ test("without KHR_parallel_shader_compile a compile still resolves", async () =>
   expect(await drawable.compile()).toBe(drawable);
   expect(program_queries(calls)).not.toContain("COMPLETION_STATUS_KHR");
   expect(program_queries(calls)).toContain("LINK_STATUS");
+});
+
+const uploads = (calls) =>
+  calls_of(calls, "bufferSubData").map(([, , bytes]) => [...new Float32Array(bytes)]);
+
+test("updating a clock uploads only changed uniform bytes, including mutations of omitted bindings", () => {
+  const { gpu, calls } = make_gpu({
+    uniform_names: ["_group_0_binding_0_fs.frame", "_group_0_binding_1_fs.time"],
+  });
+  const plane = { frame: new Float32Array([0, 1, 3, 4]) };
+  const clock = { time: [1, 0, 0, 0] };
+  const drawable = effect(gpu, shader("@group(0) @binding(1) var<uniform> clock: Clock;"), {
+    set: { plane, clock },
+  });
+
+  encode(drawable);
+  expect(uploads(calls)).toEqual([[0, 1, 3, 4], [1, 0, 0, 0]]);
+
+  calls.length = 0;
+  clock.time[0] = 2;
+  encode(drawable.set({ clock }));
+  expect(uploads(calls)).toEqual([[2, 0, 0, 0]]);
+
+  calls.length = 0;
+  plane.frame[0] = -0;
+  encode(drawable.set({ clock }));
+  expect(uploads(calls)).toEqual([[-0, 1, 3, 4]]);
+
+  calls.length = 0;
+  encode(drawable.set({ clock: { time: [2 + 2 ** -26, 0, 0, 0] } }));
+  expect(uploads(calls)).toEqual([]);
+
+  calls.length = 0;
+  encode(drawable.set({ plane: undefined }));
+  expect(uploads(calls)).toEqual([[0, 0, 0, 0]]);
+});
+
+test("a reused draw rebinds its own uniform buffer without uploading unchanged data", () => {
+  const { gpu, calls } = make_gpu();
+  const source = shader();
+  const first = effect(gpu, source, { set: { plane: { frame: [1, 2, 3, 4] } } });
+  const second = effect(gpu, source, { set: { plane: { frame: [4, 3, 2, 1] } } });
+
+  encode(first);
+  const [[, point, original]] = calls_of(calls, "bindBufferBase");
+
+  calls.length = 0;
+  encode(second);
+  const [[, , other]] = calls_of(calls, "bindBufferBase");
+  expect(other).not.toBe(original);
+
+  calls.length = 0;
+  encode(first.set({}));
+  expect(calls_of(calls, "bindBufferBase")).toEqual([["UNIFORM_BUFFER", point, original]]);
+  expect(uploads(calls)).toEqual([]);
 });
 
 test("dispose frees the uniform buffers of a draw, and other draws keep the shared program", () => {

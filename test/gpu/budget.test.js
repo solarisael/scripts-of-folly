@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
 import { create_frame_budget } from "../../src/gpu/budget.js";
 
-function page() {
+function page(items = ["glow", "aura"].map((name) => ({ names: [name], handle: { span_name: name } }))) {
   let now = 0;
   const budget = create_frame_budget({ now: () => now });
-  const items = ["glow", "aura"].map((name) => ({ names: [name], handle: { span_name: name } }));
   function frame(gap) {
     now += gap ?? 0;
     budget.settle(items, 16, gap);
@@ -118,4 +117,73 @@ test("a still draws once after stepping down and wakes after sustained headroom"
   }
   expect(budget.level_of(item).rate).toBe(1);
   expect(budget.due(item, time)).toBe(true);
+});
+
+test("a replacement draws fresh ink at an inherited still level without borrowing recovery time", () => {
+  let time = 0;
+  const budget = create_frame_budget({ now: () => time });
+  const original = { kind: "text", target: {}, names: ["aura", "glow"] };
+  const replacement = { ...original, names: ["aura", "glow"] };
+  function settle(item, gap) {
+    time += gap;
+    budget.settle([item], 16, gap);
+  }
+
+  for (let i = 0; i < 85; i++) settle(original, 32);
+
+  expect(budget.level_of(original).rate).toBe(0);
+  budget.drawn(original, time, 16, 100, 0.5);
+  for (let i = 0; i < 188; i++) settle(original, 16);
+
+  settle(replacement, 16);
+  expect(budget.level_of(replacement).rate).toBe(0);
+  expect(budget.due(replacement, time)).toBe(true);
+  expect(budget.due(original, time)).toBe(false);
+  budget.drawn(replacement, time, 16, 100, 0.5);
+  expect(budget.due(replacement, time + 16)).toBe(false);
+});
+
+test("a text replacement keeps its quality but not its checked draw cost", () => {
+  const original = { kind: "text", target: {}, names: ["aura"], handle: { span_name: "old" } };
+  const { budget, frame } = page([original]);
+  budget.backend_opened({ timestamps: true, fences: false });
+  frame(null);
+  for (let i = 0; i < 33; i++) {
+    budget.timestamp_batch({ old: 12 * budget.level_of(original).scale ** 2 });
+    frame(16);
+  }
+
+  expect(budget.report().effects[0]).toMatchObject({ level: 1, cost_ms: 6.75 });
+
+  const replacement = { ...original, names: ["aura"], handle: { span_name: "new" } };
+  budget.settle([replacement], 16);
+  expect(budget.report().effects[0]).toMatchObject({ level: 1, cost_ms: null });
+});
+
+test.each([
+  ["an unrelated element", {}, { target: {} }],
+  ["a reordered stack", {}, { names: ["glow", "aura"] }],
+  ["a shorter stack", {}, { names: ["aura"] }],
+  ["a panel recapture", { kind: "panel", names: ["skill_popup"] }, {}],
+])("quality does not carry to %s", (_case, properties, changes) => {
+  const original = { kind: "text", target: {}, names: ["aura", "glow"], ...properties };
+  const { budget, frame, levels } = page([original]);
+  for (let i = 0; i < 17; i++) frame(32);
+
+  expect(levels()).toEqual([1]);
+  budget.settle([{ ...original, ...changes }], 16);
+  expect(levels()).toEqual([0]);
+});
+
+test("a backend reopen clears text quality for the same target and stack", () => {
+  const original = { kind: "text", target: {}, names: ["aura"] };
+  const { budget, frame, levels } = page([original]);
+  const backend = { timestamps: false, fences: false };
+  budget.backend_opened(backend);
+  for (let i = 0; i < 17; i++) frame(32);
+
+  expect(levels()).toEqual([1]);
+  budget.backend_opened(backend);
+  budget.settle([{ ...original }], 16);
+  expect(levels()).toEqual([0]);
 });

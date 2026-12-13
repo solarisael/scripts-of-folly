@@ -67,17 +67,19 @@ function make_page({ reduced_motion = false } = {}) {
     drawImage() {},
     fillRect() {},
     fillText(text) {
+      page.paints++;
       (this.runs ??= []).push(text);
     },
     measureText: () => ({ fontBoundingBoxAscent: 10 }),
     scale() {},
-    getImageData: () => ({ data: [255, 255, 255, 255] }),
+    getImageData: () => ({ data: page.accent ?? [255, 255, 255, 255] }),
   };
   const page = {
     leg: fake_leg(),
     clock: 0,
     frames,
     layout_reads: 0,
+    paints: 0,
     scans: 0,
     opened: 0,
     timers,
@@ -535,6 +537,362 @@ function add_text(page, ink, parent = page.document.body) {
 const ready = (target) => target.getAttribute("data-folly-gpu-text");
 const presenter = (target) => target.querySelector(".folly-gpu-presenter");
 
+for (const [effect, padding] of [["chroma", 8], ["rift", 64]]) {
+  test(`${effect} pre-rolls one viewport plus its halo but only presents on screen`, async () => {
+    const page = make_page({ reduced_motion: true });
+    page.panel.remove();
+    const target = add_text(page, "below");
+    target.setAttribute("data-text-fx", effect);
+    target.rect.top = 1200 + padding;
+    const runtime = page.install();
+    await page.idle();
+    expect(page.settled).toBe(1);
+    expect(page.opened).toBe(0);
+    expect(page.paints).toBe(0);
+    expect(presenter(target)).toBeNull();
+    expect(page.frames.size).toBe(0);
+
+    page.scroll();
+    page.run_frame();
+    await page.idle();
+    expect(page.opened).toBe(0);
+    expect(page.settled).toBe(1);
+
+    target.rect.top -= 0.5;
+    page.layout_reads = 0;
+    page.scroll();
+    page.scroll();
+    expect(page.layout_reads).toBe(0);
+    expect(page.frames.size).toBe(1);
+    page.run_frame();
+    await page.idle();
+    expect(page.opened).toBe(1);
+    expect(page.paints).toBe(1);
+    page.run_frame();
+    await page.idle();
+    expect(ready(target)).toBeNull();
+    expect(page.leg.record.passes).toHaveLength(0);
+    expect(page.settled).toBe(1);
+
+    target.rect.top = 600 + padding - 0.5;
+    page.scroll();
+    page.run_frame();
+    await page.idle();
+    expect(ready(target)).toBe("ready");
+    const canvas = presenter(target);
+
+    target.rect.top += 1;
+    page.scroll();
+    page.run_frame();
+    await page.idle();
+    expect(ready(target)).toBeNull();
+    target.rect.top -= 1;
+    page.scroll();
+    page.run_frame();
+    await page.idle();
+    expect(ready(target)).toBe("ready");
+    expect(presenter(target)).toBe(canvas);
+    expect(page.paints).toBe(1);
+    expect(page.leg.record.textures).toHaveLength(1);
+    runtime.dispose();
+  });
+}
+
+test("near-only installs settle native ink before admission without a second notification", async () => {
+  const page = make_page({ reduced_motion: true });
+  page.panel.remove();
+  const target = add_text(page, "soon");
+  target.rect.top = 800;
+  const opening = Promise.withResolvers();
+  const runtime = install_gpu_effects({
+    root: page.document,
+    open_gpu() {
+      page.opened++;
+      return opening.promise;
+    },
+  });
+  await page.idle();
+  expect(page.settled).toBe(1);
+  expect(page.opened).toBe(0);
+  page.run_frame();
+  await page.idle();
+  expect(page.opened).toBe(1);
+  expect(ready(target)).toBeNull();
+
+  opening.resolve(page.leg.opened);
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(page.settled).toBe(1);
+  expect(presenter(target).style.visibility).toBe("hidden");
+  expect(page.leg.record.passes).toHaveLength(0);
+  runtime.dispose();
+});
+
+test("visible ink goes first; pre-roll extends vertically but not sideways", async () => {
+  const page = make_page({ reduced_motion: true });
+  page.panel.remove();
+  const visible = add_text(page, "visible");
+  const above = add_text(page, "above");
+  const below = add_text(page, "below");
+  const side = add_text(page, "side");
+  above.rect.top = -650;
+  below.rect.top = 850;
+  side.rect.left = 808;
+  const uploads = [];
+  page.leg.opened.gpu.gpu.queue.copyExternalImageToTexture = ({ source }) => {
+    uploads.push(...source.getContext("2d").runs);
+  };
+
+  const runtime = page.install();
+  await page.idle();
+  expect(uploads).toEqual(["visible"]);
+  expect(page.settled).toBe(1);
+  page.run_frame();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(visible)).toBe("ready");
+  expect(ready(above)).toBeNull();
+  expect(ready(below)).toBeNull();
+  expect(presenter(side)).toBeNull();
+  expect(uploads.slice(1).sort()).toEqual(["above", "below"]);
+  expect(page.settled).toBe(1);
+  runtime.dispose();
+});
+
+test("scroll during a speculative upload prioritizes new visible ink over the remaining queue", async () => {
+  const page = make_page({ reduced_motion: true });
+  page.panel.remove();
+  add_text(page, "waiting").rect.top = 800;
+  add_text(page, "preparing").rect.top = 850;
+  const entrant = add_text(page, "enters");
+  entrant.rect.top = 1600;
+  const uploads = [];
+  const upload = Promise.withResolvers();
+  const gpu = page.leg.opened.gpu;
+  gpu.gpu.queue.copyExternalImageToTexture = ({ source }) => {
+    uploads.push(...source.getContext("2d").runs);
+  };
+  gpu.settled = () => upload.promise;
+
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(uploads).toEqual(["preparing"]);
+
+  entrant.rect.top = 40;
+  page.scroll();
+  page.run_frame();
+  upload.resolve();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(uploads).toEqual(["preparing", "enters"]);
+
+  page.run_frame();
+  await page.idle();
+  expect(ready(entrant)).toBe("ready");
+  expect(uploads).toEqual(["preparing", "enters", "waiting"]);
+  expect(page.settled).toBe(1);
+  runtime.dispose();
+});
+
+test("an intersection is only a wake-up: clipping, page visibility and disposal still apply", async () => {
+  const page = make_page({ reduced_motion: true });
+  page.panel.remove();
+  const container = page.document.createElement("div");
+  page.document.body.append(container);
+  const target = add_text(page, "clipped", container);
+  target.rect.top = 110;
+  const view = page.document.defaultView;
+  view.getComputedStyle = (node) => node === container ? { ...STYLE, overflow: "hidden" } : STYLE;
+  let notify;
+  view.IntersectionObserver = class {
+    constructor(callback) {
+      notify = () => callback([{ target, isIntersecting: true }]);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+
+  const runtime = page.install();
+  await page.idle();
+  notify();
+  page.run_frame();
+  await page.idle();
+  expect(page.opened).toBe(0);
+  page.visibility("hidden");
+  container.rect.height = 100;
+  notify();
+  await runtime.refresh();
+  expect(page.frames.size).toBe(0);
+  expect(page.opened).toBe(0);
+
+  container.rect.height = 60;
+  page.visibility("visible");
+  page.run_frame();
+  await page.idle();
+  expect(page.opened).toBe(0);
+
+  container.rect.height = 100;
+  notify();
+  page.run_frame();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(target)).toBe("ready");
+  runtime.dispose();
+  notify();
+  expect(page.frames.size).toBe(0);
+});
+
+test("entry of a nested effect transfers its runs from the visible owner", async () => {
+  const page = make_page({ reduced_motion: true });
+  page.panel.remove();
+  const owner = add_text(page, "outer");
+  const child = add_text(page, "inner", owner);
+  child.rect.top = 1400;
+  const uploads = [];
+  page.leg.opened.gpu.gpu.queue.copyExternalImageToTexture = ({ source }) => {
+    uploads.push(source.getContext("2d").runs);
+  };
+
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(owner)).toBe("ready");
+  expect(presenter(child)).toBeNull();
+  expect(uploads).toEqual([["outer", "inner"]]);
+
+  child.rect.top = 40;
+  page.scroll();
+  page.run_frame();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(uploads.slice(1)).toEqual([["inner"], ["outer"]]);
+  expect(ready(owner)).toBe("ready");
+  expect(ready(child)).toBe("ready");
+  runtime.dispose();
+});
+
+test("a dirty offscreen item returns with fresh text when the viewport grows", async () => {
+  const page = make_page({ reduced_motion: true });
+  page.panel.remove();
+  const target = add_text(page, "old");
+  const uploads = [];
+  page.leg.opened.gpu.gpu.queue.copyExternalImageToTexture = ({ source }) => {
+    uploads.push(source.getContext("2d").runs);
+  };
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  target.rect.top = 1400;
+  target.children[0].textContent = "new";
+  for (const notify of page.mutation_callbacks)
+    notify([{ type: "characterData", target: { parentElement: target } }]);
+  page.run_frame();
+  await page.idle();
+  expect(presenter(target)).toBeNull();
+  expect(uploads).toEqual([["old"]]);
+
+  page.document.defaultView.innerHeight = 1600;
+  page.resize();
+  page.run_frame();
+  await page.idle();
+  expect(page.paints).toBe(1);
+  page.settle_resize();
+  page.run_frame();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(uploads).toEqual([["old"], ["new"]]);
+  expect(ready(target)).toBe("ready");
+  runtime.dispose();
+});
+
+test("a target scrolled away during device admission waits for re-entry", async () => {
+  const page = make_page();
+  page.panel.remove();
+  const target = add_text(page, "late");
+  const opening = Promise.withResolvers();
+  const runtime = install_gpu_effects({ root: page.document, open_gpu: () => opening.promise });
+  await page.idle();
+  target.rect.top = 1450;
+  page.scroll();
+  opening.resolve(page.leg.opened);
+  await page.idle();
+  expect(page.settled).toBe(1);
+  expect(page.paints).toBe(0);
+  expect(page.leg.record.textures).toHaveLength(0);
+  target.rect.top = 40;
+  page.scroll();
+  page.run_frame();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(target)).toBe("ready");
+  runtime.dispose();
+});
+
+test("an ambient change reuses a native run only if its resolved shader colour still matches", async () => {
+  const page = make_page();
+  page.panel.remove();
+  const target = page.document.createElement("span");
+  target.setAttribute("data-text-fx", "chroma");
+  page.document.body.append(target);
+  const text = {
+    nodeType: 3, parentElement: target, nodeValue: "same",
+    get nextSibling() { return presenter(target); },
+  };
+  target.firstChild = text;
+  page.document.createTreeWalker = () => {
+    let next = text;
+
+    return { nextNode() { const current = next; next = null; return current; } };
+  };
+  page.document.createRange = () => ({
+    selectNodeContents() {},
+    getClientRects: () => [target.getBoundingClientRect()],
+  });
+
+  const upload = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  page.leg.opened.gpu.settled = () => {
+    started.resolve();
+    return upload.promise;
+  };
+  const runtime = page.install();
+  await started.promise;
+  const root = page.document.documentElement;
+  const change_theme = (value) => {
+    const oldValue = root.getAttribute("data-site-theme");
+    root.setAttribute("data-site-theme", value);
+    for (const notify of page.mutation_callbacks)
+      notify([{ type: "attributes", target: root, attributeName: "data-site-theme", oldValue }]);
+    page.run_frame();
+  };
+
+  change_theme("same");
+  upload.resolve();
+  await page.idle();
+  expect(page.paints).toBe(1);
+  expect(page.leg.record.textures).toHaveLength(1);
+  page.accent = [0, 0, 0, 255];
+  change_theme("changed");
+  await page.idle();
+  expect(page.paints).toBe(2);
+  page.run_frame();
+  await page.idle();
+  expect(ready(target)).toBe("ready");
+  runtime.dispose();
+});
+
 test("one rejected upload keeps native ink while the next target draws and a later edit recovers", async () => {
   const page = make_page();
   const good = add_text(page, "sibling");
@@ -923,6 +1281,41 @@ test("device loss releases page work until an explicit refresh", async () => {
   page.run_frame();
   await page.idle();
   expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.leg.record.textures).toHaveLength(1);
+  runtime.dispose();
+});
+
+test("a new device can publish before a lost device's upload completes", async () => {
+  const page = make_page({ reduced_motion: true });
+  page.panel.remove();
+  const target = add_text(page, "first");
+  const loss = Promise.withResolvers();
+  const upload = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  page.leg.opened.gpu.gpu.lost = loss.promise;
+  page.leg.opened.gpu.settled = () => {
+    started.resolve();
+    return upload.promise;
+  };
+  const runtime = page.install();
+  await started.promise;
+  loss.resolve(new Error("device lost"));
+  await page.idle();
+  page.leg = fake_leg();
+  target.children[0].textContent = "second";
+  const recovered = runtime.refresh();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(target)).toBe("ready");
+  const canvas = presenter(target);
+  const settled = page.settled;
+  upload.resolve();
+  await recovered;
+  await page.idle();
+  expect(page.settled).toBe(settled);
+  expect(presenter(target)).toBe(canvas);
+  expect(ready(target)).toBe("ready");
   expect(page.leg.record.textures).toHaveLength(1);
   runtime.dispose();
 });

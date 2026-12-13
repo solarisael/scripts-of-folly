@@ -314,6 +314,7 @@ const create_drawable = (gpu, source, options, counts) => {
   const drawable = {
     set(values) {
       Object.assign(state.bag, values);
+      // Omitted bindings can still hold objects that the caller mutated.
       state.dirty = true;
       return drawable;
     },

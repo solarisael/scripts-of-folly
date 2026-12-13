@@ -134,6 +134,7 @@ export function create_frame_budget({
   shares = EFFECT_SHARES,
 } = {}) {
   let states = new WeakMap();
+  let text_by_target = new WeakMap();
   const tuning = { frame_share, shares: { ...shares } };
   let last = { items: [], frame_ms: 0 };
   let measurement = { source: "frame_gaps", rejected: false, fences: false };
@@ -152,9 +153,17 @@ export function create_frame_budget({
 
   const state_of = (item) => {
     let state = states.get(item);
+
     if (!state) {
+      const names = item.kind === "text" ? item.names : undefined;
+      const previous = names && text_by_target.get(item.target);
+      const same_stack = previous && names.length === previous.names.length &&
+        names.every((name, index) => name === previous.names[index]);
+
+      // A recapture keeps its quality, but the new ink still needs a draw.
       state = {
-        level: 0,
+        names,
+        level: same_stack ? previous.level : 0,
         // A GPU time came back. A time can be 0: the browser rounds GPU
         // timestamps, and a small pass costs less than one step.
         measured: false,
@@ -166,7 +175,9 @@ export function create_frame_budget({
         drawn: false,
       };
       states.set(item, state);
+      if (names) text_by_target.set(item.target, state);
     }
+
     return state;
   };
   const share_of = (item) => item.share ?? effect_share(item.names, tuning.shares);
@@ -200,6 +211,7 @@ export function create_frame_budget({
 
     backend_opened(capabilities) {
       states = new WeakMap();
+      text_by_target = new WeakMap();
       last = { items: [], frame_ms: 0 };
       drew = false;
       transition("backend_opened", capabilities);

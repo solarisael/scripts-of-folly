@@ -46,10 +46,16 @@ function resources() {
 // A page lease can contain several independent compositions and text targets.
 // A native scope covers just the synchronous work of one such submission.
 // Pop before yielding: the stack belongs to the device, not to this lease.
-export async function validated(gpu, operation) {
+// A synchronous submission can start its completion work after the pop,
+// without waiting for the validation result to make the round trip.
+export async function validated(gpu, operation, complete) {
   const native = gpu.gpu;
 
-  if (!native?.pushErrorScope) return operation();
+  if (!native?.pushErrorScope) {
+    const result = operation();
+
+    return complete && !result?.then ? complete(result) : result;
+  }
 
   const nested = scoped.has(gpu);
   let result;
@@ -65,15 +71,25 @@ export async function validated(gpu, operation) {
   }
 
   const validation = native.popErrorScope();
+  const async_operation = Boolean(result?.then);
 
-  if (result?.then) {
-    // A host build can return a promise. Observe it immediately, but never
-    // leave its native scope open while waiting for the rest of the build.
+  if (complete && !async_operation) {
+    try {
+      result = complete(result);
+    } catch (error) {
+      result = Promise.reject(error);
+    }
+  }
+
+  if (async_operation || complete) {
     const [work, scope] = await Promise.allSettled([result, validation]);
 
-    if (work.status === "rejected") throw work.reason;
+    // Prefer a build/encode failure over validation, and validation over
+    // failure in the completion step.
+    if (async_operation && work.status === "rejected") throw work.reason;
     if (scope.status === "rejected") throw scope.reason;
     if (scope.value) throw scope.value;
+    if (work.status === "rejected") throw work.reason;
 
     return work.value;
   }

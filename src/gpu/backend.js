@@ -145,11 +145,13 @@ export async function create_gpu_backend(
     return null;
   }
 
-  const canvas_format =
-    backend_kind === "webgpu"
-      ? (navigator.gpu.getPreferredCanvasFormat?.() ?? "bgra8unorm")
-      : "rgba8unorm";
+  const webgpu = backend_kind === "webgpu";
+  const canvas_format = webgpu
+    ? (navigator.gpu.getPreferredCanvasFormat?.() ?? "bgra8unorm")
+    : "rgba8unorm";
   let disposed = false;
+  let device_lost = false;
+  const alive = () => !disposed && !device_lost && !gpu.disposed && is_alive();
   const handles = new Set();
   let current_size = physical_size(canvas, {
     width: canvas.width,
@@ -192,6 +194,7 @@ export async function create_gpu_backend(
     // loss invalidates every surface on the page.
     const lost = gpu.lost ?? gpu.gpu?.lost;
     lost?.then((reason) => {
+      device_lost = true;
       if (!disposed) on_lost(reason);
     });
   } catch (error) {
@@ -207,7 +210,7 @@ export async function create_gpu_backend(
   let next_span_id = 0;
   if (
     budget &&
-    backend_kind === "webgpu" &&
+    webgpu &&
     typeof api.timer === "function" &&
     gpu.gpu?.features?.has?.("timestamp-query")
   ) {
@@ -322,7 +325,7 @@ export async function create_gpu_backend(
     parameter_sets = [],
     kind = "text",
   ) => {
-    if (disposed || !is_alive()) throw new Error("vgpu backend is not alive");
+    if (!alive()) throw new Error("vgpu backend is not alive");
     if (!captured?.canvas)
       throw new Error("vgpu prepare requires a captured canvas");
 
@@ -335,6 +338,12 @@ export async function create_gpu_backend(
     const height = Math.max(1, finite(captured.height, texture_height));
     const { soft_canvas } = captured;
     let texture, soft_texture, drawable;
+
+    // Compilation needs the draw and target format, not the glyph upload.
+    const compile_and_settle = async () => {
+      await drawable.compile({ colors: [canvas_format] });
+      await gpu.settled();
+    };
 
     try {
       await validated(gpu, () => {
@@ -370,11 +379,11 @@ export async function create_gpu_backend(
           travel: ZERO,
         });
         copy_capture(gpu, texture, soft_texture, captured, texture_width, texture_height);
-      });
-      await drawable.compile({ colors: [canvas_format] });
-      await gpu.settled();
+      }, webgpu ? compile_and_settle : undefined);
 
-      if (disposed || !is_alive()) throw new Error("vgpu prepare became stale");
+      if (!webgpu) await compile_and_settle();
+
+      if (!alive()) throw new Error("vgpu prepare became stale");
     } catch (error) {
       texture?.dispose();
       if (soft_texture !== texture) soft_texture?.dispose();
@@ -477,14 +486,27 @@ export async function create_gpu_backend(
     return tiles === null;
   }
 
+  const settle_frame = async (presented) => {
+    await gpu.settled();
+
+    return presented;
+  };
+
   const render = async (entries = [], time_seconds = 0, frame_time) => {
-    if (disposed || !is_alive()) return;
+    if (!alive()) return;
 
     const resizing = pending_size !== null;
 
     try {
-      const presented = await validated(gpu, () => encode_text(entries, time_seconds, frame_time));
-      await gpu.settled();
+      const presented = await validated(
+        gpu, () => encode_text(entries, time_seconds, frame_time),
+        webgpu ? settle_frame : undefined,
+      );
+
+      if (!webgpu) await gpu.settled();
+
+      // Loss or disposal can arrive while the other promise is still pending.
+      if (!alive()) throw new Error("vgpu render became stale");
 
       return presented;
     } catch (error) {

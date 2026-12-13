@@ -10,6 +10,7 @@ import { WIDE_CAPTURE_PADDING } from "./blur_levels.js";
 import { capture_text, resize_key } from "./text_capture.js";
 import { read_effect_parameters } from "./parameters.js";
 import { join_gpu_page } from "./lifecycle.js";
+import { create_visible_clip } from "./visibility.js";
 import {
   PANEL_READY_ATTRIBUTE,
   TEXT_READY_ATTRIBUTE,
@@ -91,6 +92,12 @@ export function install_gpu_effects({
   const items = new Map();
   const cleanup = [];
   const dirty_targets = new Set();
+  const deferred = new Map();
+  const intersections = new Map();
+  const Intersection = view.IntersectionObserver ?? globalThis.IntersectionObserver;
+  let appearances = null;
+  let recheck_deferred = false;
+  let styles_changed = false;
   const observed_sizes = new WeakMap();
   let resize_observer = null;
   const resized = new Set();
@@ -102,8 +109,9 @@ export function install_gpu_effects({
   let targets = new Set();
   let full_refresh = true;
   // The refresh is idle, running, or running with one more run queued.
-  // `schedule_refresh()` owns both values.
+  // `schedule_refresh()` owns the refresh for the current device epoch.
   let refresh_promise = null;
+  let refresh_epoch = null;
   let queued_again = false;
   let disposed = false;
   const { budget, frame, lifecycle, leave } = join_gpu_page(document_value, { backend, open_gpu }, {
@@ -136,6 +144,7 @@ export function install_gpu_effects({
     restore_target(target);
     items.delete(target);
     mark_owners_above(target);
+    if (item.presentation) appearances?.unobserve(item.presentation.canvas);
     dispose_presentation(item);
     try {
       item.handle.dispose(reuse);
@@ -182,14 +191,124 @@ export function install_gpu_effects({
     }
   }
 
+  const viewport_height = () =>
+    Math.max(1, view.innerHeight || document_value.documentElement.clientHeight || 1);
+
+  // Only admission gets the extra viewport. The frame loop still clips to
+  // the real viewport, including for a tile prepared before it enters.
+  function capture_range() {
+    const clip = create_visible_clip(document_value, view, { pre_roll: true });
+    const height = viewport_height();
+
+    return (tile) => {
+      const shown = clip(tile);
+
+      if (!shown) return null;
+
+      return shown.bottom > 0 && shown.top < height ? "visible" : "near";
+    };
+  }
+
+  function reset_intersections() {
+    for (const observer of intersections.values()) observer.disconnect();
+    intersections.clear();
+    deferred.clear();
+    recheck_deferred = false;
+  }
+
+  // A layout shift can bring a prepared tile into view without a scroll.
+  // Its canvas already has the padded dimensions.
+  function watch_appearance(canvas) {
+    if (typeof Intersection !== "function") return;
+
+    appearances ??= new Intersection((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting || !items.has(entry.target.parentNode)) continue;
+
+        appearances.unobserve(entry.target);
+        frame.check_visibility();
+      }
+    });
+    appearances.observe(canvas);
+  }
+
+  function forget_deferred(target) {
+    const tile = deferred.get(target);
+
+    if (!tile) return;
+
+    intersections.get(tile.padding)?.unobserve(target);
+    deferred.delete(target);
+  }
+
+  // IntersectionObserver also wakes us for layout shifts without scroll.
+  // It reports the element, not the halo inside each clipping ancestor.
+  function defer(tile) {
+    const { target, padding } = tile;
+
+    if (deferred.get(target)?.padding === padding) return;
+
+    forget_deferred(target);
+    deferred.set(target, tile);
+
+    if (typeof Intersection !== "function") return;
+
+    let observer = intersections.get(padding);
+
+    if (!observer) {
+      observer = new Intersection((entries) => {
+        if (entries.some((entry) => entry.isIntersecting && deferred.has(entry.target)))
+          frame.request_capture(check_deferred);
+      }, { rootMargin: `${viewport_height() + padding}px ${padding}px` });
+      intersections.set(padding, observer);
+    }
+
+    observer.observe(target);
+  }
+
+  function check_deferred() {
+    if (refresh_promise || capture_requested) {
+      recheck_deferred = true;
+      return;
+    }
+
+    let range;
+    let visible = false, near = false;
+
+    for (const [target, tile] of deferred) {
+      if (!element_is_in_root(target, root)) continue;
+
+      try {
+        range ??= capture_range();
+        const distance = range(tile);
+
+        if (!distance) continue;
+
+        dirty_targets.add(target);
+        visible ||= distance === "visible";
+        near ||= distance === "near";
+      } catch (error) {
+        range = null;
+        forget_deferred(target);
+        fail_target(target, error);
+      }
+    }
+
+    if (visible || near) schedule_refresh(visible ? "entry" : "near");
+  }
+
   function release_targets() {
     // After device loss there may be no discovery pass to release a departing page.
     view.clearTimeout(settle_timer);
     settle_timer = null;
     frame.cancel_capture(schedule_refresh);
+    frame.cancel_capture(check_deferred);
     capture_requested = false;
     cancel_warm();
 
+    reset_intersections();
+    appearances?.disconnect();
+    styles_changed = false;
     resize_observer?.disconnect();
     resized.clear();
     viewport_changed = false;
@@ -214,48 +333,97 @@ export function install_gpu_effects({
     for (const target of targets) dirty_targets.add(target);
   }
 
-  function mark_affected(node) {
+  function mark_affected(node, style_change = false) {
     const scope = scene.owner(node)?.element;
+
     if (scope) mark_dirty(scope);
+    else if (style_change) styles_changed = targets.size > 0;
     else mark_all_dirty();
   }
 
-  // Prepares `target` again. The capture reads the DOM when this call starts.
-  // A mark that comes during the GPU work is newer than the capture, so it
-  // stays for the next refresh. A failed effect waits for a new change.
-  async function prepare_target(target, token) {
+  function parameters_for(target, names, captured) {
+    return names.map((name) =>
+      read_effect_parameters(effect_owner(target, name), name, captured),
+    );
+  }
+
+  // resize_key describes native runs, not Pretext fragment bounds or the
+  // colour a CSS probe resolved. Reuse only a single, self-owned native run
+  // and compare its resolved shader inputs as well.
+  function plain_text(target, canvas) {
+    const text = target.firstChild;
+
+    if (text?.nodeType !== 3 || text.nextSibling !== canvas || canvas.nextSibling ||
+        target.matches(".sol__pretext_fragment")) return null;
+
+    return text.nodeValue;
+  }
+
+  function same_run(target, names, ink) {
+    const range = document_value.createRange();
+    range.selectNodeContents(target.firstChild);
+
+    return range.getClientRects().length === 1 &&
+      JSON.stringify(parameters_for(target, names, ink)) === ink.parameters;
+  }
+
+  function prepare_target(target, range, check_styles, pre_roll) {
     const was_dirty = dirty_targets.delete(target);
+    const names = effective_effect_names(target);
+    const existing = items.get(target);
+    let layout_key;
 
-    try {
-      const names = effective_effect_names(target);
-      const existing = items.get(target);
+    if (!was_dirty && existing && presentation_is_attached(existing) &&
+        existing.names.length === names.length &&
+        names.every((name, index) => existing.names[index] === name)) {
+      if (!check_styles) return;
 
-      if (!was_dirty && existing && existing.names.length === names.length &&
-          names.every((name, index) => existing.names[index] === name)) return;
+      const { ink } = existing;
 
-      const prepared = await capture_target(target, names, token);
+      if (ink && plain_text(target, existing.presentation.canvas) === ink.text &&
+          names.every((name) => effect_owner(target, name) === target)) {
+        layout_key = resize_key(target, effect_dpr(view), names);
 
-      if (!prepared && was_dirty && alive(token)) dirty_targets.add(target);
-    } catch (error) {
-      if (alive(token)) fail_target(target, error);
+        if (layout_key === existing.layout_key && same_run(target, names, ink)) return;
+      }
     }
+
+    const panel = is_panel_target(names);
+    const soft = !panel && names.some((name) => SOFT_EFFECTS.has(name));
+    const padding = panel ? 0 : soft || names.includes("rift") ? WIDE_CAPTURE_PADDING : 8;
+    const tile = { target, padding };
+    const distance = range(tile);
+
+    if (!distance || (!pre_roll && distance === "near")) {
+      recheck_deferred ||= distance === "near";
+      // Only stale items reach this gate. A clean item keeps its upload
+      // across a scroll out of view and back.
+      if (existing) dispose_item(target);
+      else if (!deferred.has(target)) restore_target(target);
+
+      defer(tile);
+      return;
+    }
+
+    forget_deferred(target);
+
+    return { names, panel, soft, padding, layout_key, was_dirty, distance };
   }
 
   // True when `target` has its final state for this capture: a new item, or
   // no item because it has no ink.
-  async function capture_target(target, names, token) {
-    const panel = is_panel_target(names);
+  async function capture_target(target, { names, panel, soft, padding, layout_key, distance }, token) {
     const previous = items.get(target);
+
     if (!previous) restore_target(target);
 
     const dpr = effect_dpr(view);
-    const layout_key = resize_key(target, dpr, names);
-    const soft = !panel && names.some((name) => SOFT_EFFECTS.has(name));
+    layout_key ??= resize_key(target, dpr, names);
     const captured = panel
       ? make_panel_capture(target)
       : capture_text(target, {
           dpr,
-          padding: soft || names.includes("rift") ? WIDE_CAPTURE_PADDING : 8,
+          padding,
           soft,
           owns: (node) => owns_text(target, node),
         });
@@ -272,9 +440,7 @@ export function install_gpu_effects({
     )
       return false;
 
-    const parameter_sets = names.map((name) =>
-      read_effect_parameters(effect_owner(target, name), name, captured),
-    );
+    const parameter_sets = parameters_for(target, names, captured);
 
     const kind = panel ? "panel" : "text";
     const handle = await lifecycle.renderer.prepare(captured, names, parameter_sets, kind);
@@ -288,13 +454,15 @@ export function install_gpu_effects({
     };
 
     try {
-      if (!alive(token) || !element_is_in_root(target, root)) return false;
+      if (!alive(token) || dirty_targets.has(target) || items.get(target) !== previous ||
+          !element_is_in_root(target, root)) return false;
 
       // Keep the last good picture until its replacement can be drawn.
       if (previous?.kind === kind && presentation_is_attached(previous)) {
         if (frame.drawing) await frame.drawing;
 
-        if (!alive(token) || items.get(target) !== previous || !element_is_in_root(target, root))
+        if (!alive(token) || dirty_targets.has(target) || items.get(target) !== previous ||
+            !element_is_in_root(target, root))
           return false;
 
         previous.handle.dispose();
@@ -309,7 +477,18 @@ export function install_gpu_effects({
 
       items.set(target, item);
 
+      if (distance === "near") watch_appearance(item.presentation.canvas);
       if (!previous) mark_owners_above(target);
+
+      const text = !panel && plain_text(target, item.presentation.canvas);
+
+      if (text) {
+        item.ink = {
+          text, width: item.width, height: item.height,
+          font_size: captured.font_size, base_color: captured.base_color,
+          parameters: JSON.stringify(parameter_sets),
+        };
+      }
 
       return true;
     } finally {
@@ -317,11 +496,16 @@ export function install_gpu_effects({
     }
   }
 
-  async function refresh_targets() {
-    if (disposed || lifecycle.failed) return;
+  async function refresh_targets(token, pre_roll) {
+    if (!alive(token) || lifecycle.failed) return;
+    if (document_value.visibilityState === "hidden") {
+      request_capture();
+      return;
+    }
 
     const discover = full_refresh;
-    full_refresh = false;
+    const check_styles = styles_changed;
+    full_refresh = styles_changed = false;
 
     if (discover) {
       const next = new Set(find_targets(query_root).reverse());
@@ -329,8 +513,10 @@ export function install_gpu_effects({
         if (next.has(target)) continue;
 
         dispose_item(target);
+        forget_deferred(target);
         dirty_targets.delete(target);
         resized.delete(target);
+        observed_sizes.delete(target);
         resize_observer?.unobserve(target);
       }
       if (resize_observer) {
@@ -341,55 +527,106 @@ export function install_gpu_effects({
       targets = next;
     }
 
-    const token = lifecycle.epoch;
-
-    if (targets.size && !lifecycle.renderer) await lifecycle.boot();
+    let range;
 
     // Nested items settle before their owners capture the remaining ink.
     for (const target of targets) {
-      if (!alive(token) || !lifecycle.renderer) return;
-      if (!discover && !dirty_targets.has(target)) continue;
+      if (!alive(token)) return;
+      if (pre_roll && (queued_again || capture_requested)) break;
+      if (!discover && !check_styles && !dirty_targets.has(target)) continue;
       if (!element_is_in_root(target, root)) continue;
 
-      await prepare_target(target, token);
+      // Re-rank waiting tiles after a scroll, but finish the owners whose
+      // ink changed when their nested tile completed.
+      if (pre_roll && recheck_deferred && deferred.has(target)) {
+        dirty_targets.delete(target);
+        continue;
+      }
+
+      try {
+        range ??= capture_range();
+        let inputs = prepare_target(target, range, check_styles, pre_roll);
+
+        if (!inputs) continue;
+
+        range = null;
+
+        if (!lifecycle.renderer) {
+          await lifecycle.boot();
+
+          if (!alive(token) || !lifecycle.renderer || full_refresh) return;
+          if (!element_is_in_root(target, root)) continue;
+
+          // The viewport and the DOM can both change during device admission.
+          inputs = prepare_target(target, capture_range(), false, pre_roll);
+
+          if (!inputs) continue;
+        }
+
+        const prepared = await capture_target(target, inputs, token);
+
+        if (!prepared && inputs.was_dirty && alive(token)) dirty_targets.add(target);
+      } catch (error) {
+        if (!alive(token)) return;
+
+        // A mark made during a rejected upload still belongs to the next pass.
+        range = null;
+        forget_deferred(target);
+        fail_target(target, error);
+      }
     }
 
-    if (!alive(token)) return;
+    if (!alive(token) || !items.size) return;
 
     frame.invalidate();
     frame.schedule();
   }
 
-  function schedule_refresh() {
+  function schedule_refresh(mode = "refresh") {
     if (disposed) return;
     if (capture_requested) {
       frame.cancel_capture(schedule_refresh);
       capture_requested = false;
     }
-    if (refresh_promise) {
+    const token = lifecycle.epoch;
+
+    if (refresh_promise && refresh_epoch === token) {
       queued_again = true;
       return;
     }
 
+    // A lost device's outstanding upload might never settle.
+    refresh_epoch = token;
     refresh_promise = Promise.resolve().then(async () => {
       do {
+        if (!alive(token)) break;
+
         queued_again = false;
-        const refresh_epoch = lifecycle.epoch;
         try {
-          await refresh_targets();
+          await refresh_targets(token, mode === "near");
         } catch (error) {
-          if (!alive(refresh_epoch)) continue;
+          if (!alive(token)) break;
+
           release_targets();
           console.error("[Scripts of Folly] GPU text discovery failed.", error);
         }
-      } while (queued_again && !disposed);
+
+        if (queued_again) mode = "refresh";
+      } while (queued_again);
+
+      if (refresh_epoch !== token) return;
 
       refresh_promise = null;
 
       if (disposed || capture_requested) return;
 
-      // A host page can now reveal the prepared effects or the native ink.
-      document_value.dispatchEvent(new view.CustomEvent("folly:gpu-settled"));
+      // The loader waits for visible ink, not speculation or later scrolling.
+      if (mode === "refresh")
+        document_value.dispatchEvent(new view.CustomEvent("folly:gpu-settled"));
+
+      if (recheck_deferred && deferred.size) frame.request_capture(check_deferred);
+
+      recheck_deferred = false;
       warm_when_idle();
     });
   }
@@ -402,7 +639,7 @@ export function install_gpu_effects({
     full_refresh ||= discover;
 
     if (capture_requested || disposed || lifecycle.failed) return;
-    if (!full_refresh && !dirty_targets.size) return;
+    if (!full_refresh && !styles_changed && !dirty_targets.size) return;
 
     capture_requested = true;
     frame.request_capture(schedule_refresh);
@@ -470,7 +707,7 @@ export function install_gpu_effects({
         const effect_target = find_effect_target(record.target, query_root);
 
         if (effect_target) mark_dirty(effect_target);
-        else mark_affected(record.target);
+        else mark_affected(record.target, true);
 
         changed = true;
       } else if (record.type === "characterData") {
@@ -525,6 +762,10 @@ export function install_gpu_effects({
     const settle = () => {
       settle_timer = null;
       const candidates = viewport_changed ? targets : resized;
+
+      // Rebuild pixel root margins with the new viewport height.
+      if (viewport_changed) reset_intersections();
+
       viewport_changed = false;
       const dpr = effect_dpr(view);
       let changed = false;
@@ -551,6 +792,7 @@ export function install_gpu_effects({
 
     const check_visibility = () => {
       if (items.size) frame.check_visibility();
+      if (deferred.size) frame.request_capture(check_deferred);
     };
 
     const queue_resize = () => {
@@ -558,7 +800,8 @@ export function install_gpu_effects({
 
       view.clearTimeout(settle_timer);
       settle_timer = view.setTimeout(settle, 120);
-      check_visibility();
+
+      if (items.size) frame.check_visibility();
     };
 
     resize_observer =
@@ -566,6 +809,8 @@ export function install_gpu_effects({
         ? new ResizeObserver((entries) => {
             let changed = false;
             for (const entry of entries) {
+              if (!targets.has(entry.target)) continue;
+
               const width = Number(entry.contentRect?.width) || 0;
               const height = Number(entry.contentRect?.height) || 0;
               const previous = observed_sizes.get(entry.target);
@@ -593,6 +838,10 @@ export function install_gpu_effects({
     );
 
     add_listener(view, "scroll", check_visibility, { passive: true, capture: true });
+    add_listener(document_value, "visibilitychange", () => {
+      if (document_value.visibilityState !== "hidden" && deferred.size)
+        frame.request_capture(check_deferred);
+    });
 
     add_listener(document_value, "folly:pretext-before-layout", (event) => {
       const fragment = event.detail?.element || event.target;

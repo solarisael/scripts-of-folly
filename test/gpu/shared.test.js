@@ -4,6 +4,7 @@ import * as vgpu from "vgpu/mock";
 import * as webgl from "../../src/webgl2/index.js";
 import banner_shader from "../../src/vision/wgsl.generated.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
+import { create_gpu_backend } from "../../src/gpu/backend.js";
 import { open_webgpu } from "../../src/gpu/open_gpu.js";
 import { shared_gpu, validated } from "../../src/gpu/shared.js";
 import { fake_gl, calls_of } from "../webgl2/fake_gl.js";
@@ -212,6 +213,157 @@ test("async build errors take precedence without holding the native validation s
   await expect(work).rejects.toThrow("host build failed");
   await gpu.settled();
   gpu_lifecycle(doc).stop();
+});
+
+const glyph = { canvas: { width: 2, height: 2 }, width: 2, height: 2 };
+const next_turn = () => new Promise(setImmediate);
+
+async function open_text_backend(doc, { start, native }) {
+  const opened = await shared_gpu(doc, start);
+  let texture;
+  const context = {
+    configure({ format, usage }) {
+      texture = native.createTexture({ size: [2, 2], format, usage });
+    },
+    getCurrentTexture: () => texture,
+    unconfigure() { texture?.destroy(); },
+  };
+  const canvas = { width: 2, height: 2, getContext: () => context };
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true, value: { gpu: {} },
+  });
+  try {
+    // The preferred format is read synchronously, before surface validation.
+    return create_gpu_backend(canvas, opened);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  }
+}
+
+function deferred_scopes(native) {
+  const scopes = [];
+  native.pushErrorScope = () => scopes.push(null);
+  native.popErrorScope = () => Promise.resolve(scopes.pop());
+
+  return {
+    open: () => scopes.length > 0,
+    hold(promise) {
+      expect(scopes.length).toBeGreaterThan(0);
+      scopes[scopes.length - 1] = promise;
+    },
+  };
+}
+
+test("a WebGPU text frame starts settlement early but cannot publish after validation failure or loss", async () => {
+  const doc = {};
+  const device = physical();
+  const validation = Promise.withResolvers();
+  const completion = Promise.withResolvers();
+  const late_validation = Promise.withResolvers();
+
+  try {
+    device.native.queue.copyExternalImageToTexture = () => {};
+    const renderer = await open_text_backend(doc, device);
+    const handle = await renderer.prepare(glyph);
+    const scopes = deferred_scopes(device.native);
+    device.native.queue.submit = () => scopes.hold(validation.promise);
+    let settlement_started = false;
+    device.native.queue.onSubmittedWorkDone = () => {
+      // Vgpu's Frame.done fence starts in the scope; the lease fence must
+      // start after popping it, before the scope's result is available.
+      if (!scopes.open()) settlement_started = true;
+      return completion.promise;
+    };
+
+    const entry = {
+      handle,
+      rect: { left: 0, top: 0, width: 2, height: 2 },
+      clip: { left: 0, top: 0, right: 2, bottom: 2 },
+    };
+    let ready = false;
+    const render = renderer.render([entry]).then(
+      () => { ready = true; },
+      (error) => error,
+    );
+
+    expect(settlement_started).toBe(true);
+    completion.resolve();
+    await next_turn();
+    expect(ready).toBe(false);
+
+    const problem = new Error("invalid text submission");
+    validation.resolve(problem);
+    expect(await render).toBe(problem);
+
+    device.native.queue.submit = () => {};
+    expect(await renderer.render([entry])).toBe(false); // The caller copies the atlas.
+
+    device.native.queue.submit = () => scopes.hold(late_validation.promise);
+    const stale = renderer.render([entry]).then(() => false, (error) => error);
+    await next_turn(); // Settlement has no pending queue work now.
+    device.loss.resolve({ reason: "unknown", message: "reset" });
+    await renderer.gpu.lost;
+    late_validation.resolve(null);
+
+    expect(await stale).toBeInstanceOf(Error);
+  } finally {
+    validation.resolve(null);
+    completion.resolve();
+    late_validation.resolve(null);
+    gpu_lifecycle(doc).stop();
+  }
+});
+
+test("WebGPU compiles ahead of upload validation and does not release a handle before work settles", async () => {
+  const doc = {};
+  const device = physical();
+  const validation = Promise.withResolvers();
+  const pipeline = Promise.withResolvers();
+  const completion = Promise.withResolvers();
+
+  try {
+    const renderer = await open_text_backend(doc, device);
+    const scopes = deferred_scopes(device.native);
+    device.native.queue.copyExternalImageToTexture = () => scopes.hold(validation.promise);
+    let compiling = false;
+    device.native.createRenderPipelineAsync = () => {
+      compiling = true;
+
+      return pipeline.promise;
+    };
+    let settling = false;
+    device.native.queue.onSubmittedWorkDone = () => {
+      settling = true;
+
+      return completion.promise;
+    };
+
+    let ready = false;
+    const preparing = renderer.prepare(glyph).then(
+      (handle) => { ready = true; return handle; },
+      (error) => error,
+    );
+
+    expect(compiling).toBe(true);
+    validation.resolve(null);
+    await next_turn();
+    expect(ready).toBe(false);
+
+    pipeline.resolve({});
+    await next_turn();
+    expect(settling).toBe(true);
+    expect(ready).toBe(false);
+    completion.resolve();
+    (await preparing).dispose();
+  } finally {
+    validation.resolve(null);
+    pipeline.resolve({});
+    completion.resolve();
+    gpu_lifecycle(doc).stop();
+  }
 });
 
 test("native queue upload validation stays with the uploader", async () => {
