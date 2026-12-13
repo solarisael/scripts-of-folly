@@ -2,8 +2,8 @@
 
 Collection of text and overlay effects for digital books and novels.
 
-The [`next` plan](docs/next_plan.md) covers the first text effect and the checks before release.
-It also proposes a [book engine](docs/next_plan.md#book-engine) for interactive stories.
+See the [development roadmap](docs/next_plan.md#development-roadmap) for the proposed work on `next` and the checks before release.
+The [book engine design](docs/next_plan.md#book-engine) describes how Folly can play interactive stories.
 
 The Drown shader uses white water with light text and black water with dark text.
 This default follows the page ink for dark and light themes.
