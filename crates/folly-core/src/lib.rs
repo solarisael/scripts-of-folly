@@ -30,6 +30,8 @@ pub struct Run {
 pub enum Material {
     Plain,
     Whisper,
+    Rift,
+    Drown,
 }
 
 #[derive(Debug)]

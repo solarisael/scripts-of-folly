@@ -29,7 +29,7 @@ Run `CHROME_PATH=/path/to/chromium bun run book:check` to check both modes with 
 Use a level-two heading for each passage. End the heading with a unique ID such as `{#shore}`.
 Start the ID with a lowercase ASCII letter. Use only lowercase ASCII letters, digits and hyphens in the ID.
 Separate paragraphs with blank lines. Use `{{fx:whisper}}stay.{{/fx}}` for a Whisper run.
-This chapter format supports plain text and Whisper. It does not change the Markdown API for other effects.
+Use `{{fx:rift}}open{{/fx}}` for Rift or `{{fx:drown}}sink{{/fx}}` for Drown. Do not nest markers.
 
 Use `bun run book:build path/to/chapter.md` to build another chapter.
 To update only the text, run the compiler separately. Replace `chapter.json` only after the command succeeds.
@@ -47,7 +47,8 @@ See [the browser entry](examples/book/main.js) for an example.
 
 ### Stress the reader
 
-Open `stress.html` in the same build. Select 1 to 128 voices. Each voice uses a separate Whisper span.
+Open `stress.html` in the same build. Choose Whisper, Rift or Drown. Select 1 to 128 voices.
+Each word uses a separate effect span. For example, open `stress.html?effect=rift&voices=128` to start with 128 Rifts.
 The page generates two passages in memory and sends them through the WASM reader.
 Use **Turn 8 times** to replace the passage every 450 ms. Use **Stop** to release the reader and keep the last sample.
 

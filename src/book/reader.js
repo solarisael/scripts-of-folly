@@ -1,15 +1,12 @@
 // The reader of one chapter. It shows the current passage of a ready WASM
-// Reader as native HTML with Previous and Next controls. A Whisper run takes
-// the existing text effect classes, so the GPU text runtime draws it and the
-// text stays native until then. The caller frees the Reader after dispose().
+// Reader as native HTML with Previous and Next controls. The caller frees
+// the Reader after dispose().
 import {
   TEXT_FX_TEXT_BASE_CLASS,
   text_fx_text_class_for,
 } from "../js/contract.js";
 import { apply_text_fx_classes } from "../js/text_effects.js";
 import { install_gpu_effects } from "../gpu/runtime.js";
-
-const WHISPER_CLASS = `${TEXT_FX_TEXT_BASE_CLASS} ${text_fx_text_class_for("whisper")}`;
 
 export function mount_reader(root, reader, { gpu = true } = {}) {
   const document_value = root.ownerDocument;
@@ -46,16 +43,16 @@ export function mount_reader(root, reader, { gpu = true } = {}) {
       const paragraph = document_value.createElement("p");
 
       for (const run of runs) {
-        if (run.material !== "whisper") {
+        if (run.material === "plain") {
           paragraph.append(document_value.createTextNode(run.text));
           continue;
         }
 
-        const whisper = document_value.createElement("span");
-        whisper.className = WHISPER_CLASS;
-        whisper.textContent = run.text;
-        apply_text_fx_classes(whisper);
-        paragraph.append(whisper);
+        const span = document_value.createElement("span");
+        span.className = TEXT_FX_TEXT_BASE_CLASS + " " + text_fx_text_class_for(run.material);
+        span.textContent = run.text;
+        apply_text_fx_classes(span);
+        paragraph.append(span);
       }
 
       return paragraph;

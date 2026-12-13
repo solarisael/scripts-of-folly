@@ -6,7 +6,9 @@ const panel = document.querySelector(".panel");
 const loads = panel.querySelector("fieldset");
 const burst = by_id("burst");
 const stop = by_id("stop");
-const gpu = new URLSearchParams(location.search).get("gpu") !== "off";
+const params = new URLSearchParams(location.search);
+const gpu = params.get("gpu") !== "off";
+const effect = by_id("effect");
 const motion = matchMedia("(prefers-reduced-motion: reduce)");
 
 const verses = [
@@ -36,7 +38,7 @@ function passage(id, title, offset, count) {
     const runs = [];
     for (const text of line.slice(0, Math.min(8, count - row * 8))) {
       if (runs.length) runs.push({ text: " ", material: "plain" });
-      runs.push({ text, material: "whisper" });
+      runs.push({ text, material: effect.value });
     }
     paragraphs.push(runs);
   }
@@ -141,9 +143,19 @@ window.addEventListener("pagehide", (event) => {
 try {
   const { default: init, Reader } = await import(new URL("./folly.js", import.meta.url).href);
   await init();
-  loads.disabled = false;
-  for (const button of loads.querySelectorAll("button")) button.onclick = () => play(Reader, button);
-  play(Reader, loads.querySelectorAll("button")[2]);
+  const buttons = [...loads.querySelectorAll("button")];
+  const selected = buttons.find((button) => button.textContent === params.get("voices"));
+  const material = [...effect.options].find((option) => option.value === params.get("effect"));
+
+  if (material) effect.value = material.value;
+  loads.disabled = effect.disabled = false;
+  for (const button of buttons) button.onclick = () => play(Reader, button);
+  effect.onchange = () => {
+    const active = loads.querySelector('[aria-pressed="true"]');
+
+    if (active) play(Reader, active);
+  };
+  play(Reader, selected ?? buttons[2]);
 } catch (error) {
   by_id("backend").textContent = "Failed";
   stage.textContent = "The stress test could not start.";

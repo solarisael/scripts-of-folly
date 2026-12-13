@@ -1,12 +1,16 @@
 //! Compiles one Markdown chapter into a validated [`Chapter`].
 //!
 //! Accepted: level 2 headings ending in `{#id}`, paragraphs, soft breaks, plain text
-//! and unnested `{{fx:whisper}}…{{/fx}}`. Everything else is rejected with its line.
+//! and unnested effect markers. Everything else is rejected with its line.
 
 use folly_core::{Chapter, Material, Passage, Run, VERSION};
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 
-const OPEN: &str = "{{fx:whisper}}";
+const EFFECTS: [(&str, Material); 3] = [
+    ("{{fx:whisper}}", Material::Whisper),
+    ("{{fx:rift}}", Material::Rift),
+    ("{{fx:drown}}", Material::Drown),
+];
 const CLOSE: &str = "{{/fx}}";
 
 #[derive(Debug)]
@@ -104,7 +108,7 @@ fn line_at(source: &str, offset: usize) -> usize {
 /// Splits paragraph text into runs. An error carries the byte offset of its cause in `text`.
 fn split_runs(text: &str) -> Result<Vec<Run>, (usize, String)> {
     let mut runs = Vec::new();
-    let mut open = None; // offset of the `{{fx:whisper}}` awaiting its close
+    let mut open: Option<(usize, &str, Material)> = None;
     let mut pos = 0;
 
     loop {
@@ -118,39 +122,41 @@ fn split_runs(text: &str) -> Result<Vec<Run>, (usize, String)> {
         if end > pos {
             runs.push(Run {
                 text: text[pos..end].to_owned(),
-                material: if open.is_some() {
-                    Material::Whisper
-                } else {
-                    Material::Plain
-                },
+                material: open
+                    .as_ref()
+                    .map_or(Material::Plain, |(_, _, fx)| fx.clone()),
             });
         }
 
         let Some(at) = marker else { break };
         let rest = &text[at..];
 
-        if open.is_none() && rest.starts_with(OPEN) {
-            open = Some(at);
-            pos = at + OPEN.len();
-        } else if open.is_some() && rest.starts_with(CLOSE) {
+        if open.is_some() && rest.starts_with(CLOSE) {
             if at == pos {
-                return Err((at, "empty Whisper marker".into()));
+                return Err((at, "empty effect marker".into()));
             }
 
             open = None;
             pos = at + CLOSE.len();
-        } else {
-            let marker = rest.find("}}").map_or(rest, |end| &rest[..end + 2]);
-
-            return Err((
-                at,
-                format!("unsupported marker `{marker}`: only unnested {OPEN}…{CLOSE} is supported"),
-            ));
+            continue;
         }
+
+        if open.is_none()
+            && let Some((marker, material)) =
+                EFFECTS.into_iter().find(|(name, _)| rest.starts_with(name))
+        {
+            open = Some((at, marker, material));
+            pos = at + marker.len();
+            continue;
+        }
+
+        let marker = rest.find("}}").map_or(rest, |end| &rest[..end + 2]);
+
+        return Err((at, format!("unsupported marker `{marker}`")));
     }
 
     match open {
-        Some(at) => Err((at, format!("unclosed {OPEN}"))),
+        Some((at, marker, _)) => Err((at, format!("unclosed {marker}"))),
         None => Ok(runs),
     }
 }
@@ -187,6 +193,19 @@ mod tests {
         };
 
         assert_eq!(compile(source).unwrap(), expected);
+    }
+
+    #[test]
+    fn adjacent_effects_keep_their_own_material() {
+        let runs = split_runs("{{fx:rift}}open{{/fx}}{{fx:drown}}sink{{/fx}} out").unwrap();
+        assert_eq!(
+            runs,
+            vec![
+                run("open", Material::Rift),
+                run("sink", Material::Drown),
+                run(" out", Plain)
+            ]
+        );
     }
 
     #[test]
@@ -248,7 +267,7 @@ mod tests {
             (
                 "## A {#a}\n\nstay {{fx:whisper}}{{/fx}} here\n",
                 3,
-                "empty Whisper",
+                "empty effect marker",
             ),
             ("", 1, "no passages"),
         ] {

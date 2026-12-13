@@ -11,7 +11,11 @@
   <body>
     <header>
       <a href="./">Scripts of Folly</a>
-      <span>Whisper / stress test</span>
+      <label>Effect <select id="effect" disabled>
+        <option value="whisper">Whisper</option>
+        <option value="rift">Rift</option>
+        <option value="drown">Drown</option>
+      </select></label>
       <strong id="backend">Opening</strong>
     </header>
     <main>
@@ -37,7 +41,7 @@
         </dl>
       </section>
       <div id="reader"><p role="status">Listening for the first voice…</p></div>
-      <footer>Each voice is a separate Whisper effect. The page clock measures browser frames, not shader updates. Choose a load to reset the peak.</footer>
+      <footer>Each voice is a separate text effect. The page clock measures browser frames, not shader updates. Choose a load to reset the peak.</footer>
     </main>
   </body>
 </html>

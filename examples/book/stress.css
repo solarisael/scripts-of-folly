@@ -43,6 +43,15 @@ header {
 
 a { color: var(--paper); text-underline-offset: .35em; }
 strong { color: var(--foam); }
+select {
+  margin-left: .4em;
+  padding: .3em .6em;
+  border: 1px solid #435c63;
+  border-radius: 1em;
+  color: var(--foam);
+  background: #0a141b;
+  font: inherit;
+}
 
 .panel {
   position: sticky;
@@ -99,6 +108,38 @@ article p {
   word-spacing: .22em;
 }
 article span { white-space: nowrap; }
+
+/* Rift ink extends past the word on every side. Keep adjacent glyphs clear. */
+article p:has(.sol__text_fx_rift) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 1.6em 2.3em;
+  margin: .8em 0;
+  font-size: clamp(.875rem, min(var(--voice-size), 3.5vw), 2rem);
+  line-height: 1.2;
+}
+
+@media (min-width: 1240px) {
+  article:has(p:nth-of-type(16) .sol__text_fx_rift) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: auto repeat(8, auto);
+    grid-auto-flow: column;
+    column-gap: 1rem;
+
+    h2 { grid-column: 1 / -1; }
+    p {
+      font-size: clamp(.875rem, 1.1vw, 1rem);
+      margin: 1.25em 0;
+    }
+  }
+}
+
+@media (max-width: 520px) {
+  header label { font-size: 0; }
+  select { font-size: .75rem; }
+}
 nav { justify-content: center; margin: 2rem 0; }
 footer { text-align: center; padding: 1rem 0 2rem; border-top: 1px solid var(--rule); }
 
