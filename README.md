@@ -2,6 +2,8 @@
 
 Collection of text and overlay effects for digital books and novels.
 
+See the [next renderer plan](docs/next_plan.md) for the proposed changes and the checks before release.
+
 The Drown shader uses white water with light text and black water with dark text.
 This default follows the page ink for dark and light themes.
 Explicit effect colors keep their colored water and pale blue highlights.
@@ -18,7 +20,7 @@ Copy cost increases with the visible effect area.
 The runtime removes each canvas when its effect ends.
 Reduced motion uses a settled frame.
 
-Each GPU effect has one shader, written in WGSL.
+Text and panel effects share one WGSL program.
 On WebGPU, vgpu runs the WGSL.
 vgpu 0.6 takes only prepared shaders (ShaderSource v2).
 `prepareShader()` from `@vgpu/wgsl/prepare` prepares each shader at build time, so a page never loads the WGSL parser.
