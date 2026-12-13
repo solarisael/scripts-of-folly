@@ -27,7 +27,13 @@ const create_framebuffer_target = (gpu, size, format, label, clear_color) => {
     );
   }
   const color = create_texture(gl, { size, format, label });
-  const framebuffer = gl.createFramebuffer();
+  let framebuffer = gl.createFramebuffer();
+
+  if (!framebuffer) {
+    color.dispose();
+    throw new Error(`Cannot create ${label ?? "framebuffer"}.`);
+  }
+
   gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
   gl.framebufferTexture2D(
     gl.FRAMEBUFFER,
@@ -37,7 +43,12 @@ const create_framebuffer_target = (gpu, size, format, label, clear_color) => {
     0,
   );
   return {
-    framebuffer,
+    get framebuffer() {
+      if (!color.gpu.handle)
+        throw new Error(`${label ?? "Target"} is disposed.`);
+
+      return framebuffer;
+    },
     format,
     label,
     color,
@@ -54,7 +65,10 @@ const create_framebuffer_target = (gpu, size, format, label, clear_color) => {
       allocate_texture(gl, color.gpu, next);
     },
     destroy() {
+      if (!framebuffer) return;
+
       gl.deleteFramebuffer(framebuffer);
+      framebuffer = null;
       color.dispose();
     },
   };

@@ -38,7 +38,14 @@ const texture_format = (format) => {
   return shape;
 };
 
+const live_texture = (raw) => {
+  if (!raw.handle) throw new Error(`${raw.label ?? "Texture"} is disposed.`);
+
+  return raw;
+};
+
 export const allocate_texture = (gl, raw, [width, height]) => {
+  live_texture(raw);
   const shape = texture_format(raw.format);
   raw.width = Math.max(1, Math.round(width));
   raw.height = Math.max(1, Math.round(height));
@@ -61,7 +68,11 @@ export const allocate_texture = (gl, raw, [width, height]) => {
 };
 
 export const create_texture = (gl, { size, format = "rgba8unorm", label }) => {
-  const raw = { handle: gl.createTexture(), format, width: 1, height: 1 };
+  const handle = gl.createTexture();
+
+  if (!handle) throw new Error(`Cannot create ${label ?? "texture"}.`);
+
+  const raw = { handle, label, format, width: 1, height: 1 };
   allocate_texture(gl, raw, size);
   const texture = {
     gpu: raw,
@@ -71,7 +82,10 @@ export const create_texture = (gl, { size, format = "rgba8unorm", label }) => {
       return [raw.width, raw.height];
     },
     dispose() {
+      if (!raw.handle) return;
+
       gl.deleteTexture(raw.handle);
+      raw.handle = null;
     },
   };
   // vgpu binds `texture.view`; here the view is the texture itself.
@@ -83,7 +97,7 @@ export const write_texture = (gl, destination, data, layout = {}, size) => {
   if (destination.origin) {
     throw new Error("The WebGL2 leg writes whole textures from the origin.");
   }
-  const raw = destination.texture;
+  const raw = live_texture(destination.texture);
   const shape = texture_format(raw.format);
   const [width, height] = Array.isArray(size)
     ? size
@@ -120,7 +134,7 @@ export const copy_external_image = (gl, source, destination, size) => {
   if (destination.origin) {
     throw new Error("The WebGL2 leg copies whole images from the origin.");
   }
-  const raw = destination.texture;
+  const raw = live_texture(destination.texture);
   if (texture_format(raw.format).type !== "UNSIGNED_BYTE") {
     throw new Error("The WebGL2 leg copies images into 8-bit textures only.");
   }
@@ -187,10 +201,12 @@ export const sampler = (gpu, options = {}) => {
 
 const bound_texture = (state, binding) => {
   const raw = state.bag[binding.name]?.gpu;
-  if (!raw?.handle) {
+
+  if (!raw) {
     throw new Error(`${state.label}: texture "${binding.name}" is not set.`);
   }
-  return raw;
+
+  return live_texture(raw);
 };
 
 const paired_sampler = (state, binding) => {
