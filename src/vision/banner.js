@@ -38,10 +38,11 @@ const hydrate_banner = (banner, backend = "auto") => {
   }
   if (!canvas || canvas.nodeName !== "CANVAS") return;
 
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   const state = {
     banner,
     breakout_observer: null,
-    disposed: false,
     image: null,
     image_height: 0,
     image_source: "",
@@ -52,7 +53,7 @@ const hydrate_banner = (banner, backend = "auto") => {
   };
 
   const listener_cleanups = [];
-  const is_alive = () => !state.disposed && banner.isConnected === true;
+  const is_alive = () => !signal.aborted && banner.isConnected === true;
 
   const restore_native_surface = () => {
     banner.classList.remove(
@@ -64,8 +65,9 @@ const hydrate_banner = (banner, backend = "auto") => {
   };
 
   const dispose = () => {
-    if (state.disposed) return;
-    state.disposed = true;
+    if (signal.aborted) return;
+
+    lifetime.abort();
     for (const cleanup_listener of listener_cleanups.splice(0)) {
       try {
         cleanup_listener();
@@ -107,7 +109,7 @@ const hydrate_banner = (banner, backend = "auto") => {
 
     const initialize = async () => {
       if (
-        state.disposed ||
+        signal.aborted ||
         state.initializing ||
         state.initialized ||
         !state.image
@@ -131,7 +133,7 @@ const hydrate_banner = (banner, backend = "auto") => {
           inverted_bowl: banner.dataset.visionVariant === "inverted-bowl",
           backend,
           dpr_cap: 2,
-          is_owner_alive: is_alive,
+          signal,
           on_renderer_reset: restore_native_surface,
           on_first_frame: (renderer_backend) => {
             if (!is_alive()) return;
@@ -145,6 +147,7 @@ const hydrate_banner = (banner, backend = "auto") => {
         });
         if (!runtime || !is_alive()) {
           runtime?.dispose?.();
+          dispose();
           return;
         }
 
@@ -163,7 +166,7 @@ const hydrate_banner = (banner, backend = "auto") => {
     };
 
     const refresh_texture = (event_target = null) => {
-      if (state.disposed) return;
+      if (signal.aborted) return;
       if (!is_alive()) {
         dispose();
         return;
@@ -176,7 +179,7 @@ const hydrate_banner = (banner, backend = "auto") => {
     };
 
     const handle_image_error = (target) => {
-      if (state.disposed) return;
+      if (signal.aborted) return;
       if (!is_alive()) {
         dispose();
         return;

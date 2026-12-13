@@ -7,54 +7,39 @@ const fresh_canvas = (canvas) => {
   return replacement;
 };
 
-const load_backend = async (backend_name, canvas, options) => {
-  const opened = await open_gpu(backend_name, {
-    label: "folly-vision-banner",
-  });
-  return create_vision_backend(canvas, opened, options);
-};
-
 export const create_renderer = async (
   canvas,
-  { backend = "auto", is_alive = () => true, on_lost = () => {} } = {},
+  { backend = "auto", is_alive = () => true, on_lost, signal } = {},
 ) => {
-  if (!canvas || !is_alive()) return null;
+  const alive = () => !signal?.aborted && is_alive();
+
+  if (!canvas || !alive()) return null;
+
+  const attempts = backend === "webgl2" ? ["webgl2"] : ["webgpu", "webgl2"];
   const errors = [];
   let render_canvas = canvas;
 
-  if (backend === "webgl2") {
-    const fallback = await load_backend("webgl2", render_canvas, {
-      is_alive,
-      on_lost,
-    });
-    if (!fallback) return null;
-    return fallback;
+  for (const kind of attempts) {
+    if (errors.length) render_canvas = fresh_canvas(render_canvas);
+
+    try {
+      const opened = await open_gpu(kind, {
+        document: render_canvas.ownerDocument,
+        signal,
+      });
+
+      return await create_vision_backend(render_canvas, opened, {
+        is_alive: alive,
+        on_lost,
+      });
+    } catch (error) {
+      if (error?.name === "AbortError" || !alive()) return null;
+
+      errors.push(error);
+    }
   }
 
-  try {
-    const primary = await load_backend("webgpu", render_canvas, {
-      is_alive,
-      on_lost,
-    });
-    if (primary) return primary;
-  } catch (error) {
-    errors.push(error);
-  }
-  if (!is_alive()) return null;
+  if (errors.length === 1) throw errors[0];
 
-  render_canvas = fresh_canvas(render_canvas);
-  try {
-    const fallback = await load_backend("webgl2", render_canvas, {
-      is_alive,
-      on_lost,
-    });
-    if (fallback) return fallback;
-  } catch (error) {
-    errors.push(error);
-  }
-
-  throw new AggregateError(
-    errors,
-    "Folly vision renderer initialization failed",
-  );
+  throw new AggregateError(errors, "Folly vision renderer initialization failed");
 };

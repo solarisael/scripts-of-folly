@@ -136,7 +136,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   let animation_frame = 0;
   let last_frame = null;
   let elapsed = 0;
-  let pending = false;
+  let opening = null;
   let disposed = false;
   let failed = false;
   let visible = typeof IntersectionObserver !== "function";
@@ -156,6 +156,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   };
 
   const release = () => {
+    opening?.abort();
     const current = backend;
     backend = null;
     current?.dispose();
@@ -257,22 +258,26 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   }
 
   const initialize = async () => {
-    if (pending || backend || !active()) return;
+    if (opening || backend || !active()) return;
 
-    pending = true;
+    opening = new AbortController();
     host.dataset.follyTerminalRenderer = "loading";
     delete host.dataset.follyTerminalError;
 
     try {
       const loaded = await load_gpu(canvas, {
         glyphs,
+        signal: opening.signal,
         on_error: fail,
         on_state: (state) => {
           if (!disposed && !failed) host.dataset.follyTerminalGpuState = state;
         },
       });
+
+      if (!host.isConnected) controller.dispose();
       if (disposed || failed) {
         loaded.dispose();
+
         return;
       }
 
@@ -282,9 +287,10 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
       needs_frame = true;
       request();
     } catch (error) {
-      fail(error);
+      if (error?.name === "AbortError" || !host.isConnected) controller.dispose();
+      else fail(error);
     } finally {
-      pending = false;
+      opening = null;
     }
   };
 

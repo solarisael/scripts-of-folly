@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
+import { gpu_lifecycle } from "../src/gpu/admission.js";
 import { create_terminal_runtime } from "../src/terminal/runtime.js";
 
-test("offscreen terminals do not load, and a disposed late load cannot render", async () => {
-  const backend = Promise.withResolvers();
+async function with_terminal(run) {
   const clock = new Map();
   const motion = new EventTarget();
   const document = Object.assign(new EventTarget(), {
@@ -11,9 +11,6 @@ test("offscreen terminals do not load, and a disposed late load cannot render", 
   });
   let frames = 0;
   let report_visibility;
-  let loads = 0;
-  let draws = 0;
-  let releases = 0;
   class HTMLNode {}
   class Canvas extends HTMLNode {}
   class Observer {
@@ -56,17 +53,44 @@ test("offscreen terminals do not load, and a disposed late load cannot render", 
     for (const [name, value] of Object.entries(globals)) {
       Object.defineProperty(globalThis, name, { value, configurable: true });
     }
-    runtime = create_terminal_runtime(host, new Canvas(), {
-      load_gpu() {
-        loads++;
-        return backend.promise;
+    await run({
+      host,
+      mount(load_gpu) {
+        runtime = create_terminal_runtime(host, new Canvas(), { load_gpu });
+
+        return runtime;
+      },
+      visible: (value) => report_visibility(value),
+      draw() {
+        for (const frame of clock.values()) frame(16);
       },
     });
-    report_visibility(false);
+  } finally {
+    runtime?.dispose();
+    for (const name of Object.keys(globals)) {
+      if (descriptors[name]) Object.defineProperty(globalThis, name, descriptors[name]);
+      else delete globalThis[name];
+    }
+  }
+}
+
+test("offscreen terminals do not load, and a disposed late load cannot render", async () => {
+  await with_terminal(async ({ host, mount, visible, draw }) => {
+    const backend = Promise.withResolvers();
+    let loads = 0;
+    let draws = 0;
+    let releases = 0;
+    const runtime = mount(() => {
+      loads++;
+
+      return backend.promise;
+    });
+
+    visible(false);
     expect(loads).toBe(0);
     expect(host.dataset.follyTerminalRenderer).toBe("static");
 
-    report_visibility(true);
+    visible(true);
     expect(host.dataset.follyTerminalRenderer).toBe("loading");
     expect(loads).toBe(1);
     runtime.dispose();
@@ -75,16 +99,46 @@ test("offscreen terminals do not load, and a disposed late load cannot render", 
       dispose: () => releases++,
     });
     await backend.promise;
-    for (const frame of clock.values()) frame(16);
+    draw();
 
     expect(host.dataset.follyTerminalRenderer).toBe("static");
     expect(releases).toBe(1);
     expect(draws).toBe(0);
-  } finally {
-    runtime?.dispose();
-    for (const name of Object.keys(globals)) {
-      if (descriptors[name]) Object.defineProperty(globalThis, name, descriptors[name]);
-      else delete globalThis[name];
-    }
-  }
+  });
+});
+
+test("a disconnected terminal withdraws a queued device request before acquisition", async () => {
+  await with_terminal(async ({ host, mount, visible }) => {
+    const lifecycle = gpu_lifecycle(host.ownerDocument);
+    let acquired = 0;
+    const runtime = mount((_, { signal }) => lifecycle.open(() => {
+      acquired++;
+
+      return { dispose() {} };
+    }, { signal }));
+
+    visible(true);
+    runtime.dispose();
+    await lifecycle.open(() => ({}));
+
+    expect(acquired).toBe(0);
+    expect(host.dataset.follyTerminalError).toBeUndefined();
+  });
+});
+
+test("a cancelled terminal returns to static without retrying or reporting device failure", async () => {
+  await with_terminal(async ({ host, mount, visible }) => {
+    let loads = 0;
+    mount(async () => {
+      loads++;
+      throw new DOMException("Route replaced", "AbortError");
+    });
+    visible(true);
+    await Promise.resolve();
+    visible(false);
+    visible(true);
+    expect(loads).toBe(1);
+    expect(host.dataset.follyTerminalRenderer).toBe("static");
+    expect(host.dataset.follyTerminalError).toBeUndefined();
+  });
 });

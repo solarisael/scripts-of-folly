@@ -1,3 +1,4 @@
+import { open_gpu } from "../gpu/open_gpu.js";
 import terminal_source from "./terminal_shader.js";
 import { build_glyph_atlas } from "./glyph_atlas.js";
 
@@ -76,14 +77,18 @@ const resize_surface = (surface, resolution, pixel_budget) => {
 
 export const create_terminal_gpu = async (
   canvas,
-  { glyphs, on_error = () => {}, on_state = () => {} },
+  { glyphs, on_error = () => {}, on_state = () => {}, signal },
 ) => {
+  signal?.throwIfAborted();
+
   const glyph_requests = normalize_glyphs(glyphs);
-  const [api, { StorageBuffer }] = await Promise.all([
-    import("vgpu"),
+  const [{ StorageBuffer }] = await Promise.all([
     import("vgpu/core"),
     load_glyph_fonts(glyph_requests),
   ]);
+
+  signal?.throwIfAborted();
+
   const atlas = build_glyph_atlas(glyph_requests);
   let gpu = null;
   let surface = null;
@@ -121,7 +126,16 @@ export const create_terminal_gpu = async (
 
   try {
     on_state("initializing");
-    gpu = await api.init();
+    const opened = await open_gpu("webgpu", {
+      document: canvas.ownerDocument,
+      signal,
+    });
+    const { api } = opened;
+    gpu = opened.gpu;
+
+    signal?.throwIfAborted();
+
+    signal?.addEventListener("abort", dispose, { once: true });
     on_state("context");
     remove_error = gpu.onError(fail);
     gpu.gpu.lost.then(fail);
@@ -178,9 +192,11 @@ export const create_terminal_gpu = async (
     await shader.compile({
       colors: [navigator.gpu.getPreferredCanvasFormat()],
     });
-    on_state("ready");
 
+    signal?.throwIfAborted();
     if (failure) throw failure;
+
+    on_state("ready");
 
     let last_width = 0;
     let last_height = 0;
@@ -210,5 +226,7 @@ export const create_terminal_gpu = async (
   } catch (error) {
     dispose();
     throw error;
+  } finally {
+    signal?.removeEventListener("abort", dispose);
   }
 };

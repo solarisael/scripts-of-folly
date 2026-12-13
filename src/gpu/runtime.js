@@ -74,7 +74,8 @@ function make_panel_capture(element) {
 // default. `request.timing` asks for GPU timing; webgpu_init_options turns it
 // into vgpu init options.
 // `ignore_mutation(record)` lets an editor exclude nonvisual UI mutations.
-export { webgpu_init_options } from "./open_gpu.js";
+export { gpu_lifecycle } from "./admission.js";
+export { webgpu_init_options, within as within_gpu_limit } from "./open_gpu.js";
 export function install_gpu_effects({
   root = document,
   backend = "auto",

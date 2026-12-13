@@ -4,6 +4,7 @@
 // the way one GPUDevice does, so compile() stays context-free and a target
 // pass may run before any surface exists.
 
+import { gpu_lifecycle } from "../gpu/admission.js";
 import {
   copy_external_image,
   create_texture,
@@ -95,7 +96,9 @@ export const init = async () => {
       gpu.disposed = true;
       for (const surface of [...gpu.surfaces.keys()]) surface.dispose();
       resolve_lost({ reason: "destroyed", message: "WebGL2 gpu disposed." });
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      gpu_lifecycle().retire(() => {
+        if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
+      });
     },
   };
   return gpu;

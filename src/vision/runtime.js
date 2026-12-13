@@ -42,7 +42,7 @@ export const create_gpu_effect_runtime = async ({
   image_height,
   inverted_bowl = false,
   backend = "auto",
-  is_owner_alive = () => true,
+  signal,
   on_first_frame = () => {},
   on_renderer_reset = () => {},
   on_error = () => {},
@@ -66,7 +66,7 @@ export const create_gpu_effect_runtime = async ({
   const state = create_frame_state(owner, motion?.matches === true);
   const listener_cleanups = [];
   const alive = () =>
-    !state.disposed && is_owner_alive() && owner?.isConnected !== false;
+    !state.disposed && !signal?.aborted && owner?.isConnected !== false;
   const active = () => alive() && state.document_visible && state.owner_visible;
 
   const dispose_renderer = () => {
@@ -134,6 +134,7 @@ export const create_gpu_effect_runtime = async ({
   const initialize_renderer = async (canvas_to_use, mode) => {
     const next_renderer = await create_renderer(canvas_to_use, {
       backend: mode,
+      signal,
       is_alive: alive,
       on_lost: (reason) => void handle_renderer_loss(reason),
     });
@@ -167,7 +168,9 @@ export const create_gpu_effect_runtime = async ({
     } catch (error_value) {
       const failed_backend = next_renderer.backend;
       next_renderer.dispose?.();
-      if (mode === "auto" && failed_backend === "webgpu" && alive()) {
+
+      if (error_value?.name === "AbortError" || !alive()) return null;
+      if (mode === "auto" && failed_backend === "webgpu") {
         const replacement = canvas_to_use.cloneNode(false);
         canvas_to_use.replaceWith(replacement);
         return initialize_renderer(replacement, "webgl2");

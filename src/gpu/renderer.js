@@ -28,7 +28,7 @@ export async function create_renderer(
     is_alive = () => true,
     on_lost = () => {},
     budget,
-    open = open_gpu,
+    open,
     present,
   } = {},
 ) {
@@ -45,8 +45,17 @@ export async function create_renderer(
 
     let backend_state = null;
     try {
-      // A host open_gpu may ignore the request; timing is then off.
-      const opened = await open(attempts[attempt_index], { timing: Boolean(budget) });
+      // Both the shared page renderer and Pretext's stage span route swaps.
+      const kind = attempts[attempt_index];
+      const timing = Boolean(budget);
+      const opened = open
+        ? await open(kind, { timing })
+        : await open_gpu(kind, {
+            document: current_canvas.ownerDocument,
+            persistent: true,
+            timing,
+          });
+
       backend_state = await create_gpu_backend(current_canvas, opened, {
         is_alive,
         on_lost,
@@ -58,8 +67,15 @@ export async function create_renderer(
       }
       return backend_state;
     } catch (error) {
-      errors.push(error);
       dispose_renderer(backend_state);
+
+      if (error?.name === "AbortError" || !is_alive()) {
+        current_canvas.remove();
+        throw error;
+      }
+
+      errors.push(error);
+
       if (attempt_index < attempts.length - 1) {
         current_canvas = fresh_canvas(current_canvas);
       } else {

@@ -40,6 +40,23 @@ Later clients use that page device. Disposing one client leaves the others runni
 On WebGPU loss, all clients release their resources and rebuild once on WebGL2.
 On WebGL2 loss, text returns to native CSS and compositions clear their output.
 
+Import `gpu_lifecycle` from `scripts-of-folly/gpu` to coordinate other devices with Folly.
+Use `const lifecycle = gpu_lifecycle(document)` for each document.
+Folly opens one device at a time and releases retired WebGL contexts before it opens the next device.
+A custom `open_gpu` must use `lifecycle.open(start, options)` itself.
+Do not wait for another queued open inside `start`.
+
+The `start(signal)` function returns `{ kind, api, gpu }` or a promise for that result.
+Use `options.signal` to cancel a request when its owner leaves.
+Call `lifecycle.swap(replace)` when the router commits a change.
+This cancels pending route requests and calls `replace()` synchronously.
+Set `persistent: true` for devices that serve the document across routes.
+
+If a device arrives after cancellation, Folly calls `result.gpu.dispose()` and rejects the request.
+Use `options.discard` for a different result type.
+The caller owns each device after a successful open.
+Call `lifecycle.stop(error)` to block further GPU requests for the document after an unrecoverable failure.
+
 The text effect CSS sets layout and fonts only.
 The GPU draws all colour, glow, shadow, and motion.
 Without a GPU, the text shows as plain text.
