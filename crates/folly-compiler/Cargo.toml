@@ -1,0 +1,10 @@
+[package]
+name = "folly-compiler"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+folly-core.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+serde_json.workspace = true
