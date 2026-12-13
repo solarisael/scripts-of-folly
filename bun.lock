@@ -12,6 +12,7 @@
         "@ast-grep/cli": "0.51.3",
         "@vgpu/wgsl": "0.6.0",
         "@vgpu/wgsl-std": "^0.6.0",
+        "pngjs": "7.0.0",
         "puppeteer-core": "25.16.0",
       },
     },

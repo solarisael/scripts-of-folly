@@ -5,6 +5,48 @@ Collection of text and overlay effects for digital books and novels.
 See the [development roadmap](docs/next_plan.md#development-roadmap) for the proposed work on `next` and the checks before release.
 The [book engine design](docs/next_plan.md#book-engine) describes how Folly can play interactive stories.
 
+## Play a chapter on `next`
+
+The example uses a native Rust compiler and a WebAssembly reader.
+The compiler writes one JSON file. The reader starts at the first passage.
+The browser displays the text and the Previous and Next buttons.
+The existing effects API does not require Rust or WebAssembly.
+
+Use Bun 1.4.4 and Rust 1.95 or later. Install the matching version of the binding generator.
+
+```sh
+bun install --frozen-lockfile
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.121 --locked
+bun run book:build
+```
+
+Serve `dist/book/` over HTTP. Use the MIME type `application/wasm` for the WASM file.
+Open `index.html` to read [the sample chapter](examples/book/shore.md).
+Add `?gpu=off` to use native text only.
+Run `CHROME_PATH=/path/to/chromium bun run book:check` to check both modes with the sample.
+
+Use a level-two heading for each passage. End the heading with a unique ID such as `{#shore}`.
+Start the ID with a lowercase ASCII letter. Use only lowercase ASCII letters, digits and hyphens in the ID.
+Separate paragraphs with blank lines. Use `{{fx:whisper}}stay.{{/fx}}` for a Whisper run.
+This chapter format supports plain text and Whisper. It does not change the Markdown API for other effects.
+
+Use `bun run book:build path/to/chapter.md` to build another chapter.
+To update only the text, run the compiler separately. Replace `chapter.json` only after the command succeeds.
+
+```sh
+cargo run --locked --release -p folly-compiler -- chapter.md > chapter.new.json && mv chapter.new.json dist/book/chapter.json
+```
+
+To embed the reader, import `mount_reader` from `scripts-of-folly/book` and load the Folly styles.
+Initialize the generated `folly.js` module. Pass the chapter JSON string to `new Reader(json)`.
+Call `mount_reader(root, reader, { gpu: true })` with a dedicated element.
+If the page already installs GPU effects on that element, use `gpu: false` to avoid a second controller.
+Call `dispose()` on the returned view before you call `reader.free()`.
+See [the browser entry](examples/book/main.js) for an example.
+
+## Text and overlay effects
+
 The Drown shader uses white water with light text and black water with dark text.
 This default follows the page ink for dark and light themes.
 Explicit effect colors keep their colored water and pale blue highlights.
@@ -21,7 +63,9 @@ Copy cost increases with the visible effect area.
 The runtime removes each canvas when its effect ends.
 Reduced motion uses a settled frame.
 
-Text and panel effects share one WGSL program.
+A text run with Whisper alone uses a dedicated WGSL program.
+Other text stacks, panels and transitions use the general program.
+Both programs share the device, atlas and limit for spare draws.
 On WebGPU, vgpu runs the WGSL.
 vgpu 0.6 takes only prepared shaders (ShaderSource v2).
 `prepareShader()` from `@vgpu/wgsl/prepare` prepares each shader at build time, so a page never loads the WGSL parser.
@@ -100,7 +144,15 @@ See [Lint checks](docs/lint.md) for the JavaScript rules, the WGSL check, and th
 
 ## Checks for a change to the GPU text runtime
 
-Run `bun run test` for the unit tests.
+Run `bun run test` for the JavaScript tests.
+Run `cargo test --locked --workspace` for the chapter compiler and runtime tests.
+Run `bun run check:text-shader` to validate both text programs on a WebGPU device.
+
+Run `bun run gpu:whisper --before archive/pre-next --executable "$CHROME_PATH" --out dist/walks` to compare first use.
+This compares native text, cold and ready general programs, and cold Whisper in separate profiles.
+The default Chromium run uses software WebGL2. Add `--backend webgl2` or `--backend webgpu` to request native Vulkan on Chromium.
+Use `--firefox /path/to/firefox` instead of `--executable` for Firefox. The report shows the actual backend.
+Use `--reverse` to reverse the order. Compare the startup and scroll gaps together.
 
 Run `bun run gpu:compare --before <revision>` to compare this tree with an earlier commit in a real browser.
 The script builds one test page from each tree.

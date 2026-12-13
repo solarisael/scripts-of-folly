@@ -1,0 +1,51 @@
+@import "../../src/css/text.css";
+@import "../../src/gpu/gpu.css";
+
+:root {
+  color-scheme: light dark;
+  color: light-dark(#29241d, #e8dfcf);
+  background: light-dark(#f9f5eb, #191c1d);
+  font: clamp(1.2rem, 1rem + 1vw, 1.65rem) / 1.65 Georgia, serif;
+}
+
+body {
+  width: min(86%, 32em);
+  margin: 0 auto;
+}
+
+header {
+  margin: 9vh 0 12vh;
+  padding-bottom: 1em;
+  border-bottom: 1px solid;
+  color: light-dark(#845132, #c79e72);
+  text-transform: uppercase;
+  font: 0.55rem / 1.4 system-ui, sans-serif;
+  letter-spacing: 0.22em;
+}
+
+h2 {
+  font-size: 1.85rem;
+  font-weight: normal;
+  line-height: 1.1;
+  margin: 0 0 1em;
+}
+
+button {
+  margin: 2rem 1rem 1rem 0;
+  padding: 0.4rem 0;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid;
+  color: inherit;
+  font: italic 0.8rem / 1.6 Georgia, serif;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+button:enabled:hover {
+  color: light-dark(#845132, #c79e72);
+}

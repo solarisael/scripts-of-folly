@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>folly whisper walk</title>
+    <link rel="icon" href="data:," />
+    <style>
+      body { margin: 0; background: #111; color: #ddd; font: 32px/1.5 serif; }
+      p { margin: 0; }
+      /* Fixed boxes: an effect cannot move the phrase or change the document height. */
+      #top, #stage { box-sizing: border-box; width: 640px; height: 300px; padding: 100px; }
+      /* Four viewports of scroll: the phrase starts beyond the approach of the runtime. */
+      #approach { height: 2900px; }
+      /* The typography of .sol__text_fx_whisper, so that native text has the same box. */
+      #warm, #phrase { font-style: italic; letter-spacing: 0.0174em; }
+    </style>
+  </head>
+  <body>
+    <div id="top"><p><span id="warm">stay.</span></p></div>
+    <div id="approach"></div>
+    <div id="stage"><p><span id="phrase">stay.</span></p></div>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

@@ -10,6 +10,9 @@
     "glsl:build": "bun scripts/build_glsl.js",
     "glsl:check": "bun scripts/build_glsl.js --check",
     "gpu:compare": "bun scripts/gpu_compare.js",
+    "gpu:whisper": "bun scripts/whisper_compare.js",
+    "book:build": "bun scripts/build_book.js",
+    "book:check": "bun scripts/check_book.js",
     "lint": "sg scan src && sg test",
     "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/wgsl.js vision/wgsl.js terminal/terminal.wgsl",
     "test": "bun test"
@@ -22,11 +25,13 @@
     "@ast-grep/cli": "0.51.3",
     "@vgpu/wgsl": "0.6.0",
     "@vgpu/wgsl-std": "^0.6.0",
+    "pngjs": "7.0.0",
     "puppeteer-core": "25.16.0"
   },
   "exports": {
     ".": "./src/js/api.js",
     "./auto": "./src/js/index.js",
+    "./book": "./src/book/reader.js",
     "./styles.css": "./src/css/index.css",
     "./contract": "./src/js/contract.js",
     "./text": "./src/js/text_effects.js",

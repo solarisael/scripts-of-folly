@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - next
       - scene-planes
 
 permissions:
@@ -28,6 +29,19 @@ jobs:
         run: bun run lint
       - name: Check WGSL modules for bindings
         run: bun run wgsl:check
+      - name: Validate text shader entries with software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          bun run check:text-shader
+      - name: Test the compiler and reader
+        run: cargo test --locked --workspace
+      - name: Build the WebAssembly runtime
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --locked -p folly-runtime --target wasm32-unknown-unknown
       - name: Run tests
         run: bun test
       - name: Cache naga-cli
