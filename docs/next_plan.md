@@ -1,8 +1,105 @@
-# Folly next: keep the page responsive on the first text effect
+# Folly next: interactive books and responsive text
 
 Status: design for the `next` branch. No runtime change ships with this plan.
-Start with the first cold scroll to Whisper. Keep native text readable and controls responsive throughout preparation.
+
+The [book engine](#book-engine) lets an author give a passage different behaviour on a later visit.
+The [first renderer experiment](#which-version-to-compare) measures the first cold scroll to Whisper.
+It can run without the book engine.
+Keep native text readable and controls responsive throughout preparation.
 A correct picture after a long pause fails this goal.
+
+## Book engine
+
+An author writes a line that appears in plain text on the first visit.
+After the reader discovers a letter in another chapter, the same line whispers on each return.
+The book contains both treatments. The reader's save records the discovery.
+The renderer only needs to know which treatment to draw.
+
+### Build the engine separately from the book
+
+Use Rust for the proposed native compiler and WebAssembly (WASM) runtime.
+Share the rules for scenes, materials and story events between them.
+A chapter edit that uses existing features must leave the engine binary unchanged.
+
+```mermaid
+flowchart TD
+    Core[folly-core] --> Compiler[folly-compiler: native Rust]
+    Core --> Runtime[folly-runtime: Rust to WASM]
+    Manuscript[Markdown, scenes and assets] --> Compiler
+    Effects[WGSL effects] --> Compiler
+    Compiler --> Book[Book manifest and chapters]
+    Compiler --> Catalogue[Shader catalogue and assets]
+    Book --> Runtime
+    Runtime <-->|Events and commands| Host[folly-web: JavaScript]
+    Catalogue --> Host
+    Host <--> Save[Reader save]
+    Host --> Text[Native HTML and CSS]
+    Host --> GPU[Shared WebGPU or WebGL2 renderer]
+```
+
+These names describe proposed responsibilities. The current [package exports](../package.json) stay available to sites that only use effects.
+
+- **`folly-core`** defines stable passage IDs, event rules and valid material descriptions. It has no browser or device dependencies.
+- **`folly-compiler`** reads the manuscript and scene rules. It checks references and collects the assets and materials for each chapter.
+  Keep the [Markdown integration](../src/markdown/remark.js) as the reference for existing markers.
+- **`folly-runtime`** applies reader events in order. It selects the active passages, updates story state and returns a batch of presentation commands.
+- **`folly-web`** loads resources and passes input, layout changes and completion events to the runtime.
+  The browser owns text layout, selection and accessibility. The host uses the existing clock, device and atlas for GPU text.
+
+### Export and play a book
+
+Start with JSON for book data. Use a separate file for each chapter so the reader can start before all chapters arrive.
+
+| Output | Contents |
+| --- | --- |
+| `index.html`, `folly.js`, `folly.wasm` | The reader page, browser bindings and reusable engine. |
+| `book.json` | The book ID, format version, starting passage and index of chapters, materials and assets. |
+| `chapters/*.json` | Passage IDs, text, scene rules and references to materials and assets. |
+| `shaders/` | Prepared WGSL and matching GLSL for the selected programs. |
+| `fonts/`, `artwork/`, `audio/` | Resources that the book uses. |
+
+Collect materials from all declared outcomes, including passages that the reader has yet to unlock.
+In the letter example, include Whisper even though the first visit uses native text.
+Use the [program families](#first-program-families) to map many passages to a small set of programs.
+Keep a general program available on demand for dynamic stacks that the compiler cannot enumerate.
+The browser still builds the final GPU pipeline on the reader's device.
+
+Keep each save separate from the published files.
+The runtime records the book ID, save format version, current passage ID and story facts that affect future events.
+The host stores the save. Never store DOM nodes, GPU handles or screen coordinates in it.
+Check the book ID, version and passage references before restoring a save.
+Preserve the original save if the runtime cannot load it.
+
+A resize, a redraw or a late shader completion must never count as another visit.
+If the GPU fails, keep the current passage and its controls available in HTML.
+The reader can still discover the letter and save progress.
+
+### Check the design with two chapters
+
+1. Open the first chapter. Check that the line uses native text.
+2. Discover the letter in the second chapter. Save progress and close the page.
+3. Restore the save and return to the first chapter. Check that the line now uses Whisper.
+4. Repeat with GPU access off. Check that the story reaches the same state.
+5. Change the line without changing its ID. Rebuild the book and compare the engine binaries.
+6. Load the original save with the revised book. Check that the new line retains the discovery.
+
+Compare the same events and pictures with the [JavaScript baseline](#which-tools-earn-a-place).
+Count the code that each implementation needs for validation, state changes and browser integration.
+Include binding code and data copies in the comparison.
+
+### Design references
+
+| Reference | Decision for Folly |
+| --- | --- |
+| [Godot web export](https://docs.godotengine.org/en/4.5/tutorials/export/exporting_for_web.html) | Publish the engine and book data separately. |
+| [Bevy web build](https://github.com/bevyengine/bevy/blob/latest/examples/README.md#wasm) | Target `wasm32-unknown-unknown` with Cargo. Generate browser bindings with `wasm-bindgen`. Measure the effect of `wasm-opt`. |
+| [Ink runtime](https://github.com/inkle/ink/blob/master/Documentation/RunningYourInk.md) | Keep the compiled story separate from the state of each playthrough. |
+| [Unity shader variants](https://docs.unity3d.com/6000.0/Documentation/Manual/shader-variant-stripping.html) | Omit unused variants only when the build accounts for changes during play. |
+| [Godot shader specializations](https://github.com/godotengine/godot/blob/4.5-stable/drivers/gles3/shader_gles3.cpp#L304-L426) | Select features before linking. Measure the link on the actual device. |
+
+Keep vgpu and the current WebGL2 backend for the first comparison.
+Evaluate `wgpu` separately if a native reader needs a second graphics host.
+The two chapters need neither a custom binary format nor an entity component system.
 
 ## Which version to compare
 
@@ -130,14 +227,16 @@ Retain the existing split for a failed batch. Never retry a failed tile on every
 
 ## Which tools earn a place
 
-Start with JavaScript and the existing build tools. Compare alternatives on the same traces, inputs and pictures.
+Use JavaScript and the existing build tools for the first Whisper experiment.
+The [book engine](#book-engine) gives Rust a separate test: share rules between the native compiler and the WASM runtime.
+Compare alternatives on the same traces, inputs and pictures.
 Use one implementation of each decision in production. Do not require three runtimes for a single state change.
 
 | Candidate | Job | Evidence required to adopt it |
 | --- | --- | --- |
 | JavaScript and Naga CLI | Generate the first variants and run the existing host integration. | Measure a smaller entry before changing the runtime language. |
 | Rust at build time | Use Naga's intermediate representation for dependency closure or binding metadata. | Show a specific gap in the CLI. Remove the duplicate analysis it replaces. |
-| Rust compiled to WASM | Own a batch of CPU work, such as planning many materials or packing geometry. | Show a CPU bottleneck or a second native consumer. Include download, startup, copies, calls and peak memory in the comparison. |
+| Rust compiled to WASM | Process story events and plan presentation in batches. | Demonstrate shared rules with the native compiler or a measured CPU gain. Include download, startup, copies, calls and peak memory. |
 | Bend 2 | Prove a pure transition function and export it to JavaScript. | Check the laws, generated output, browser behaviour, module size and transition cost before replacing the JS decision function. |
 
 For the WASM comparison, send a batch of events and receive commands with opaque handles.

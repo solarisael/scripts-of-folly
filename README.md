@@ -2,7 +2,8 @@
 
 Collection of text and overlay effects for digital books and novels.
 
-See the [next renderer plan](docs/next_plan.md) for the proposed changes and the checks before release.
+The [`next` plan](docs/next_plan.md) covers the first text effect and the checks before release.
+It also proposes a [book engine](docs/next_plan.md#book-engine) for interactive stories.
 
 The Drown shader uses white water with light text and black water with dark text.
 This default follows the page ink for dark and light themes.
