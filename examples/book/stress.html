@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>The undertow · Scripts of Folly</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="./stress.css">
+    <script type="module" src="./stress.js"></script>
+  </head>
+  <body>
+    <header>
+      <a href="./">Scripts of Folly</a>
+      <span>Whisper / stress test</span>
+      <strong id="backend">Opening</strong>
+    </header>
+    <main>
+      <section class="panel" aria-label="Test controls">
+        <div class="controls">
+          <fieldset disabled>
+            <legend>Voices</legend>
+            <button aria-pressed="false">1</button>
+            <button aria-pressed="false">8</button>
+            <button aria-pressed="false">32</button>
+            <button aria-pressed="false">64</button>
+            <button aria-pressed="false">128</button>
+          </fieldset>
+          <button id="burst" disabled>Turn 8 times</button>
+          <button id="stop" disabled>Stop</button>
+        </div>
+        <dl>
+          <div><dt>GPU ready</dt><dd id="ready">—</dd></div>
+          <div><dt>In view</dt><dd id="visible">—</dd></div>
+          <div><dt>Scaled down</dt><dd id="scaled">—</dd></div>
+          <div><dt>Page FPS</dt><dd id="fps">—</dd></div>
+          <div><dt>Worst gap</dt><dd id="gap">—</dd></div>
+        </dl>
+      </section>
+      <div id="reader"><p role="status">Listening for the first voice…</p></div>
+      <footer>Each voice is a separate Whisper effect. The page clock measures browser frames, not shader updates. Choose a load to reset the peak.</footer>
+    </main>
+  </body>
+</html>

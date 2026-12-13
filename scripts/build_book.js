@@ -20,11 +20,13 @@ await mkdir(outdir, { recursive: true });
 await $`wasm-bindgen --target web --no-typescript --out-dir ${outdir} --out-name folly ${wasm}`;
 
 await Bun.build({
-  entrypoints: [join(example, "main.js"), join(example, "book.css")],
+  entrypoints: ["main.js", "book.css", "stress.js", "stress.css"].map((name) => join(example, name)),
   outdir,
   minify: true,
   splitting: true,
 });
-await copyFile(join(example, "index.html"), join(outdir, "index.html"));
+for (const name of ["index.html", "stress.html"]) {
+  await copyFile(join(example, name), join(outdir, name));
+}
 await Bun.write(join(outdir, "chapter.json"), chapter);
 console.log(`Wrote ${outdir}`);

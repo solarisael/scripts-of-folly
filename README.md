@@ -45,6 +45,16 @@ If the page already installs GPU effects on that element, use `gpu: false` to av
 Call `dispose()` on the returned view before you call `reader.free()`.
 See [the browser entry](examples/book/main.js) for an example.
 
+### Stress the reader
+
+Open `stress.html` in the same build. Select 1 to 128 voices. Each voice uses a separate Whisper span.
+The page generates two passages in memory and sends them through the WASM reader.
+Use **Turn 8 times** to replace the passage every 450 ms. Use **Stop** to release the reader and keep the last sample.
+
+**GPU ready** counts words with a successful presentation. **In view** counts the ready words in the viewport below the controls.
+**Scaled down** counts ready words below full quality. The browser frame rate can stay high while Folly reduces effect quality.
+**Worst gap** includes startup for the selected load. It excludes time in a hidden tab.
+
 ## Text and overlay effects
 
 The Drown shader uses white water with light text and black water with dark text.
