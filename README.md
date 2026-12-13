@@ -37,31 +37,34 @@ Pair each prepared shader (a `.wgsl` import through the vgpu loader) with its GL
 It returns the shader itself and keeps the GLSL for the WebGL2 leg.
 A host can pass `open_gpu(kind, request)` to the first text install or scene composition.
 Later clients use that page device. Disposing one client leaves the others running.
-On WebGPU loss, all clients release their resources and rebuild once on WebGL2.
-On WebGL2 loss, text returns to native CSS and compositions clear their output.
+A failed text effect keeps its native ink. A failed composition clears its output.
+Other effects keep drawing. Loss of either device returns all text to native CSS and clears all compositions.
 
-Import `gpu_lifecycle` from `scripts-of-folly/gpu` to coordinate other devices with Folly.
-Use `const lifecycle = gpu_lifecycle(document)` for each document.
-Folly opens one device at a time and releases retired WebGL contexts before it opens the next device.
-A custom `open_gpu` must use `lifecycle.open(start, options)` itself.
-Do not wait for another queued open inside `start`.
+Import `shared_gpu` and `gpu_lifecycle` from `scripts-of-folly/gpu` to share a document's renderer with Folly.
+A custom opener calls `shared_gpu(document, start, { signal, persistent })`.
+The first `start(signal)` returns `{ kind, api, gpu }` or a promise for it.
+It runs inside admission: do not queue another open there.
+`open_webgpu(api, signal, options)` opens a WebGPU device with timestamps when supported.
+Later effects use the same device or WebGL2 context, even across route changes.
 
-The `start(signal)` function returns `{ kind, api, gpu }` or a promise for that result.
-Use `options.signal` to cancel a request when its owner leaves.
-Call `lifecycle.swap(replace)` when the router commits a change.
-This cancels pending route requests and calls `replace()` synchronously.
-Set `persistent: true` for devices that serve the document across routes.
+Each caller receives its own `{ kind, api, gpu }` lease.
+Use its `api` for allocations and frames, and `gpu.queue` for `writeTexture` and `copyExternalImageToTexture` uploads.
+Call `gpu.dispose()` when the effect leaves.
+It releases that effect's resources, not the shared device.
+Use `gpu.onError` and `await gpu.settled()` for local failures and `gpu.lost` for device loss.
 
-If a device arrives after cancellation, Folly calls `result.gpu.dispose()` and rejects the request.
-Use `options.discard` for a different result type.
-The caller owns each device after a successful open.
-Call `lifecycle.stop(error)` to block further GPU requests for the document after an unrecoverable failure.
+Use `const lifecycle = gpu_lifecycle(document)` for route and frame scheduling.
+`lifecycle.requestFrame(callback)` and `lifecycle.cancelFrame(id)` share one browser tick.
+When the router commits a change, `lifecycle.swap(replace)` cancels pending route requests and calls `replace()` synchronously.
+Use `persistent: true` for clients that span routes, and `signal` to cancel an individual request.
+If the last waiter leaves before the device arrives, Folly closes the late device.
+`lifecycle.stop(error)` closes all leases and the device, then blocks further opens for that document.
 
 The text effect CSS sets layout and fonts only.
 The GPU draws all colour, glow, shadow, and motion.
 Without a GPU, the text shows as plain text.
 The runtime sends `folly:gpu-settled` on the document when all the effects are prepared.
-A host page can show its text effects after this event.
+Keep native text visible during preparation. Folly switches each effect to its canvas only after its first successful draw.
 
 Active compositions and visible text effects share half of each frame on the GPU by default.
 Each effect gets a part of that time in proportion to its share.

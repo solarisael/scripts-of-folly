@@ -63,7 +63,7 @@ export const create_vision_backend = async (
     lost_handled = true;
     on_lost(reason);
   };
-  gpu.gpu.lost.then(lost);
+  (gpu.lost ?? gpu.gpu.lost).then(lost);
   remove_error = gpu.onError(lost);
 
   try {

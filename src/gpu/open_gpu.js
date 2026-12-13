@@ -1,4 +1,4 @@
-import { gpu_lifecycle } from "./admission.js";
+import { shared_gpu } from "./shared.js";
 
 const OPEN_LIMIT_MS = 8000;
 const LEGS = {
@@ -38,37 +38,98 @@ export async function webgpu_init_options({ timing = false } = {}) {
     : undefined;
 }
 
-// Only the default opener enters admission here. A host opener owns its own
-// admission and may return another kind with the same { kind, api, gpu } shape.
-export function open_gpu(kind, request = {}) {
-  const lifecycle = gpu_lifecycle(request.document);
+// Probe and request the same adapter, even if the first client needs neither
+// timing nor adapter metadata. Neither capability can be added to a live device.
+export async function open_webgpu(api, signal, options = {}) {
+  const browser = globalThis.navigator?.gpu;
 
-  return lifecycle.open(async (signal) => {
-    const leg = LEGS[kind];
+  signal.throwIfAborted();
+  if (!browser) throw new Error("WebGPU is unavailable");
 
-    if (!leg) throw new RangeError(`Unknown GPU backend "${kind}"`);
-    if (kind === "webgpu" && !globalThis.navigator?.gpu) {
-      throw new Error("WebGPU is unavailable");
-    }
+  const adapter = await within(
+    browser.requestAdapter({ powerPreference: options.powerPreference }),
+    OPEN_LIMIT_MS, "WebGPU adapter",
+  );
 
-    const api = await within(leg(), OPEN_LIMIT_MS, `${kind} module`);
+  signal.throwIfAborted();
+  if (!adapter) throw new Error("No WebGPU adapter is available");
 
+  const features = new Set(options.requiredFeatures);
+
+  if (adapter.features.has("timestamp-query")) features.add("timestamp-query");
+
+  const device = await within(
+    adapter.requestDevice({
+      label: options.label,
+      requiredFeatures: [...features],
+      requiredLimits: options.requiredLimits,
+    }),
+    OPEN_LIMIT_MS, "WebGPU device", (late) => late.destroy(),
+  );
+
+  try {
     signal.throwIfAborted();
-    if (kind === "webgl2") return { kind, api, gpu: await api.init() };
 
-    let options;
+    const gpu = await api.initFromDevice(device);
+    const dispose = gpu.dispose.bind(gpu);
+    gpu.device.adapterInfo = adapter.info ?? null;
+    gpu.isFallbackAdapter = Boolean(adapter.isFallbackAdapter || adapter.info?.isFallbackAdapter);
+    gpu.dispose = () => {
+      if (gpu.disposed) return;
 
-    if (request.timing) {
-      options = await within(
-        webgpu_init_options(request), OPEN_LIMIT_MS, "WebGPU adapter",
-      );
-      signal.throwIfAborted();
+      try { dispose(); }
+      finally { device.destroy(); }
+    };
+
+    return gpu;
+  } catch (error) {
+    device.destroy();
+    throw error;
+  }
+}
+
+async function start_leg(kind, signal) {
+  const api = await within(LEGS[kind](), OPEN_LIMIT_MS, `${kind} module`);
+
+  signal.throwIfAborted();
+
+  const gpu = kind === "webgpu" ? await open_webgpu(api, signal) : await api.init();
+
+  return { kind, api, gpu };
+}
+
+// Only backend selection may fall back. Once a device is published, a failed
+// effect cannot select a different device for the rest of the document.
+async function start_backend(kind, signal) {
+  if (kind !== "auto") return start_leg(kind, signal);
+
+  try {
+    return await start_leg("webgpu", signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error?.code === "VGPU-DEVICE-LOST") throw error;
+
+    try {
+      return await start_leg("webgl2", signal);
+    } catch (fallback) {
+      throw new AggregateError([error, fallback], "GPU backend initialization failed");
     }
+  }
+}
 
-    const gpu = await within(
-      api.init(options), OPEN_LIMIT_MS, "WebGPU device", (late) => late.dispose(),
-    );
+export async function open_gpu(kind, request = {}) {
+  if (kind !== "auto" && !Object.hasOwn(LEGS, kind)) {
+    throw new RangeError(`Unknown GPU backend "${kind}"`);
+  }
 
-    return { kind, api, gpu };
-  }, { persistent: request.persistent, signal: request.signal });
+  const opened = await shared_gpu(
+    request.document, (signal) => start_backend(kind, signal), request,
+  );
+
+  if (kind !== "auto" && kind !== opened.kind) {
+    opened.gpu.dispose();
+    throw new Error(`The document uses ${opened.kind}, not ${kind}.`);
+  }
+
+  return opened;
 }

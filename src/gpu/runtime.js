@@ -5,7 +5,7 @@
 //   ./visibility.js    which targets are on screen
 //   ./presentation.js  the presenter canvas of an item
 //   ./frame_loop.js    when a frame draws, and the frame itself
-//   ./lifecycle.js     the renderer: boot, loss, fallback, failure
+//   ./lifecycle.js     the renderer: boot, loss and disposal
 import { WIDE_CAPTURE_PADDING } from "./blur_levels.js";
 import { capture_text, resize_key } from "./text_capture.js";
 import { read_effect_parameters } from "./parameters.js";
@@ -75,7 +75,8 @@ function make_panel_capture(element) {
 // into vgpu init options.
 // `ignore_mutation(record)` lets an editor exclude nonvisual UI mutations.
 export { gpu_lifecycle } from "./admission.js";
-export { webgpu_init_options, within as within_gpu_limit } from "./open_gpu.js";
+export { shared_gpu } from "./shared.js";
+export { open_webgpu, webgpu_init_options, within as within_gpu_limit } from "./open_gpu.js";
 export function install_gpu_effects({
   root = document,
   backend = "auto",
@@ -108,7 +109,6 @@ export function install_gpu_effects({
   const { budget, frame, lifecycle, leave } = join_gpu_page(document_value, { backend, open_gpu }, {
     root, items, restore_target, restore_all_targets,
     release: release_targets,
-    restart: refresh_targets,
   }, "text");
   const alive = (token) => !disposed && lifecycle.is_alive(token);
 
@@ -128,21 +128,41 @@ export function install_gpu_effects({
     for (const target of items.keys()) restore_target(target);
   }
 
-  function dispose_item(target) {
+  function dispose_item(target, reuse = true) {
     const item = items.get(target);
 
     if (!item) return;
 
     restore_target(target);
     items.delete(target);
-    dirty_targets.delete(target);
     mark_owners_above(target);
     dispose_presentation(item);
     try {
-      item.handle?.dispose?.();
+      item.handle.dispose(reuse);
     } catch (error) {
-      return error;
+      console.error("[Scripts of Folly] GPU item cleanup failed.", error);
     }
+  }
+
+  function fail_target(target, error) {
+    console.warn("[Scripts of Folly] GPU effect failed; keeping native CSS.", error);
+    dispose_item(target, false);
+  }
+
+  function fail_draw(error) {
+    if (items.get(this.target) !== this) return;
+
+    fail_target(this.target, error);
+
+    // An owner's atlas tile omits the child's ink. Retire such tiles before
+    // this batch can publish them, then recapture the missing runs.
+    if (this.kind !== "text") return;
+
+    for (let owner = this.target.parentElement; owner; owner = owner.parentElement) {
+      if (items.get(owner)?.kind === "text") dispose_item(owner);
+    }
+
+    request_capture(false);
   }
 
   // A ready owner hides all of its descendants. It captures every run that a
@@ -202,14 +222,22 @@ export function install_gpu_effects({
 
   // Prepares `target` again. The capture reads the DOM when this call starts.
   // A mark that comes during the GPU work is newer than the capture, so it
-  // stays for the next refresh. A target that got no new item stays marked.
-  async function prepare_target(target, names, token) {
+  // stays for the next refresh. A failed effect waits for a new change.
+  async function prepare_target(target, token) {
     const was_dirty = dirty_targets.delete(target);
-    let prepared = false;
+
     try {
-      prepared = await capture_target(target, names, token);
-    } finally {
+      const names = effective_effect_names(target);
+      const existing = items.get(target);
+
+      if (!was_dirty && existing && existing.names.length === names.length &&
+          names.every((name, index) => existing.names[index] === name)) return;
+
+      const prepared = await capture_target(target, names, token);
+
       if (!prepared && was_dirty && alive(token)) dirty_targets.add(target);
+    } catch (error) {
+      if (alive(token)) fail_target(target, error);
     }
   }
 
@@ -248,70 +276,45 @@ export function install_gpu_effects({
       read_effect_parameters(effect_owner(target, name), name, captured),
     );
 
-    let handle;
-    try {
-      handle = await lifecycle.renderer.prepare(
-        captured,
-        names,
-        parameter_sets,
-        panel ? "panel" : "text",
-      );
-    } catch (error) {
-      if (!alive(token)) return false;
-      const backend_error =
-        error instanceof Error
-          ? error
-          : new Error(String(error), { cause: error });
-      backend_error.folly_backend_failure = true;
-      throw backend_error;
-    }
-
-    if (!handle || !alive(token) || !element_is_in_root(target, root)) {
-      handle?.dispose?.();
-      return false;
-    }
-
+    const kind = panel ? "panel" : "text";
+    const handle = await lifecycle.renderer.prepare(captured, names, parameter_sets, kind);
     const item = {
-      target,
-      names,
-      kind: panel ? "panel" : "text",
-      layout_key,
-      handle,
+      target, names, kind, layout_key, handle, dpr,
       width: captured.width,
       height: captured.height,
-      dpr,
       presentation: null,
       animated: names.some((name) => !STATIC_EFFECTS.has(name)),
+      fail: fail_draw,
     };
-    // A DOM morph can keep a target and remove its presenter. That presenter
-    // shows nothing, so the item gets a new one.
-    if (previous?.kind === item.kind && presentation_is_attached(previous)) {
-      if (frame.drawing) await frame.drawing;
 
-      if (!alive(token) || items.get(target) !== previous || !element_is_in_root(target, root)) {
-        handle.dispose?.();
-        return false;
+    try {
+      if (!alive(token) || !element_is_in_root(target, root)) return false;
+
+      // Keep the last good picture until its replacement can be drawn.
+      if (previous?.kind === kind && presentation_is_attached(previous)) {
+        if (frame.drawing) await frame.drawing;
+
+        if (!alive(token) || items.get(target) !== previous || !element_is_in_root(target, root))
+          return false;
+
+        previous.handle.dispose();
+        item.presentation = previous.presentation;
+        previous.presentation = null;
+      } else {
+        dispose_item(target);
+        item.presentation = create_presentation(target, item.width, item.height);
+
+        if (!item.presentation) return false;
       }
 
-      item.presentation = previous.presentation;
-      previous.presentation = null;
-      previous.handle?.dispose?.();
-    } else {
-      // The old item goes, and the mark of a newer change stays.
-      const marked = dirty_targets.has(target);
-      dispose_item(target);
-      if (marked) dirty_targets.add(target);
-      item.presentation = create_presentation(target, item.width, item.height);
-    }
-    if (!item.presentation) {
-      handle.dispose?.();
-      return false;
-    }
-    items.set(target, item);
+      items.set(target, item);
 
-    if (!previous) mark_owners_above(target);
+      if (!previous) mark_owners_above(target);
 
-    return true;
+      return true;
+    } finally {
+      if (items.get(target) !== item) handle.dispose();
+    }
   }
 
   async function refresh_targets() {
@@ -348,13 +351,7 @@ export function install_gpu_effects({
       if (!discover && !dirty_targets.has(target)) continue;
       if (!element_is_in_root(target, root)) continue;
 
-      const names = effective_effect_names(target);
-      const existing = items.get(target);
-
-      if (dirty_targets.has(target) || !existing ||
-          existing.names.length !== names.length ||
-          names.some((name, index) => existing.names[index] !== name))
-        await prepare_target(target, names, token);
+      await prepare_target(target, token);
     }
 
     if (!alive(token)) return;
@@ -382,9 +379,8 @@ export function install_gpu_effects({
           await refresh_targets();
         } catch (error) {
           if (!alive(refresh_epoch)) continue;
-          if (error?.folly_backend_failure && lifecycle.can_fall_back)
-            await lifecycle.recover(error);
-          else lifecycle.fail(error);
+          release_targets();
+          console.error("[Scripts of Folly] GPU text discovery failed.", error);
         }
       } while (queued_again && !disposed);
 
@@ -425,16 +421,15 @@ export function install_gpu_effects({
   function warm_when_idle() {
     if (disposed || warm_task !== null || !items.size) return;
 
-    const warm = () => {
+    const warm = async () => {
       warm_task = null;
 
       if (disposed) return;
 
       try {
-        lifecycle.renderer?.warm?.();
+        await lifecycle.renderer?.warm?.();
       } catch (error) {
-        // A spare is optional: the next capture makes its own draw, and a
-        // broken renderer fails there with the full recovery.
+        // A spare is optional: the next capture makes its own draw.
         console.warn("[Scripts of Folly] No spare GPU draw.", error);
       }
     };
@@ -538,8 +533,13 @@ export function install_gpu_effects({
 
         const item = items.get(target);
 
-        if (item && resize_key(target, dpr, item.names) === item.layout_key)
+        try {
+          if (item && resize_key(target, dpr, item.names) === item.layout_key)
+            continue;
+        } catch (error) {
+          item.fail(error);
           continue;
+        }
 
         dirty_targets.add(target);
         changed = true;

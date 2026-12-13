@@ -42,6 +42,7 @@ async function make_page(count, width = WIDTH, height = HEIGHT) {
   };
   const document_value = {
     nodeType: 9,
+    defaultView: view,
     visibilityState: "visible",
     documentElement: root_element,
     body: root_element,
@@ -96,13 +97,7 @@ async function make_page(count, width = WIDTH, height = HEIGHT) {
     texts: new Set([{ root: document_value, items, restore_target() {} }]),
     compositions: new Set(),
     budget: create_frame_budget({ now: () => now }),
-    lifecycle: {
-      dead: false,
-      renderer: backend,
-      async recover(error) {
-        throw error;
-      },
-    },
+    lifecycle: { dead: false, renderer: backend },
   });
 
   return {

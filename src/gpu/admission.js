@@ -24,7 +24,51 @@ function close_backend(opened) {
   opened.gpu.dispose();
 }
 
-function create_admission() {
+// One browser tick per document. The cutoff leaves requests made during
+// dispatch for the next tick; an earlier callback can still cancel a later one.
+function frame_queue(doc) {
+  const callbacks = new Map();
+  let next = 0;
+  let scheduled = null;
+  const view = () => doc.defaultView ?? globalThis;
+
+  function tick(time) {
+    scheduled = null;
+    const due = next;
+
+    for (const [id, callback] of callbacks) {
+      if (id > due) break;
+
+      callbacks.delete(id);
+
+      try {
+        callback(time);
+      } catch (error) {
+        if (globalThis.reportError) globalThis.reportError(error);
+        else console.error(error);
+      }
+    }
+  }
+
+  function requestFrame(callback) {
+    if (scheduled === null) scheduled = view().requestAnimationFrame(tick);
+
+    callbacks.set(++next, callback);
+
+    return next;
+  }
+
+  function cancelFrame(id) {
+    if (!callbacks.delete(id) || callbacks.size || scheduled === null) return;
+
+    view().cancelAnimationFrame(scheduled);
+    scheduled = null;
+  }
+
+  return { requestFrame, cancelFrame };
+}
+
+function create_admission(doc) {
   const pending = new Set();
   const releases = [];
   const visit = new AbortController();
@@ -63,9 +107,15 @@ function create_admission() {
     }
   }
 
-  function open(start, { persistent = false, signal, discard = close_backend } = {}) {
+  function signalFor({ persistent = false, signal } = {}) {
     const lifetime = persistent ? visit.signal : route.signal;
-    const active = signal ? AbortSignal.any([lifetime, signal]) : lifetime;
+
+    return signal ? AbortSignal.any([lifetime, signal]) : lifetime;
+  }
+
+  function open(start, options = {}) {
+    const active = signalFor(options);
+    const { discard = close_backend } = options;
 
     return new Promise((resolve, reject) => {
       active.throwIfAborted();
@@ -104,14 +154,17 @@ function create_admission() {
     while (releases.length) releases.shift()();
   }
 
-  return { open, retire, swap, stop, get failure() { return visit.signal.reason; } };
+  return {
+    open, retire, swap, stop, signalFor, ...frame_queue(doc),
+    get failure() { return visit.signal.reason; },
+  };
 }
 
 export function gpu_lifecycle(doc = globalThis.document ?? globalThis) {
   let owner = documents.get(doc);
 
   if (!owner) {
-    owner = create_admission();
+    owner = create_admission(doc);
     documents.set(doc, owner);
   }
 

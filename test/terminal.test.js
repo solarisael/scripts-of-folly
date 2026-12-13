@@ -11,7 +11,9 @@ async function with_terminal(run) {
   });
   let frames = 0;
   let report_visibility;
-  class HTMLNode {}
+  class HTMLNode {
+    getBoundingClientRect() { return { width: 64, height: 24, left: 0, top: 0 }; }
+  }
   class Canvas extends HTMLNode {}
   class Observer {
     observe() {}
@@ -31,6 +33,7 @@ async function with_terminal(run) {
     MutationObserver: Observer,
     IntersectionObserver,
     matchMedia: () => motion,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
     requestAnimationFrame(callback) {
       clock.set(++frames, callback);
       return frames;
@@ -62,7 +65,10 @@ async function with_terminal(run) {
       },
       visible: (value) => report_visibility(value),
       draw() {
-        for (const frame of clock.values()) frame(16);
+        for (const [id, frame] of [...clock]) {
+          clock.delete(id);
+          frame(16);
+        }
       },
     });
   } finally {
@@ -104,6 +110,27 @@ test("offscreen terminals do not load, and a disposed late load cannot render", 
     expect(host.dataset.follyTerminalRenderer).toBe("static");
     expect(releases).toBe(1);
     expect(draws).toBe(0);
+  });
+});
+
+test("Terminal keeps native styling until first settlement", async () => {
+  await with_terminal(async ({ host, mount, visible, draw }) => {
+    const first = Promise.withResolvers();
+    const runtime = mount(async () => ({
+      rune_count: 1,
+      render: () => first.promise,
+      dispose() {},
+    }));
+    visible(true);
+    await Promise.resolve();
+    draw();
+
+    expect(host.dataset.follyTerminalRenderer).toBe("loading");
+    first.resolve();
+    await first.promise;
+    expect(host.dataset.follyTerminalRenderer).toBe("vgpu");
+    runtime.dispose();
+    expect(host.dataset.follyTerminalRenderer).toBe("static");
   });
 });
 

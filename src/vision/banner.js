@@ -141,7 +141,7 @@ const hydrate_banner = (banner, backend = "auto") => {
             banner.classList.add(GPU_READY_CLASS, VISUAL_READY_CLASS);
             banner.classList.remove(HYDRATING_CLASS);
           },
-          on_error: dispose,
+          on_error: report_failure,
           maximum_frame_rate: () =>
             banner.ownerDocument.documentElement.dataset.siteFps,
         });

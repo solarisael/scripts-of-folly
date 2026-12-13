@@ -1,3 +1,4 @@
+import { gpu_lifecycle } from "./admission.js";
 import { draw_text } from "./text_frame.js";
 import { create_visible_clip } from "./visibility.js";
 
@@ -12,6 +13,7 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
   let generation = 0;
   const display_gaps = [];
   const captures = new Set();
+  const scheduler = gpu_lifecycle(document_value);
   const motion = view.matchMedia?.("(prefers-reduced-motion: reduce)");
 
   function fps_of(source) {
@@ -39,7 +41,7 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
   }
 
   function request_tick() {
-    if (tick === null) tick = view.requestAnimationFrame(on_tick);
+    if (tick === null) tick = scheduler.requestFrame(on_tick);
   }
 
   function request_capture(capture) {
@@ -83,7 +85,7 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
   }
 
   function stop(release = false) {
-    if (tick !== null) view.cancelAnimationFrame(tick);
+    if (tick !== null) scheduler.cancelFrame(tick);
     if (timer !== null) view.clearTimeout(timer);
 
     tick = timer = null;
@@ -133,6 +135,16 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
     }
   }
 
+  function fail_scene(scene, error) {
+    if (!scene.requested) console.error("[Folly scene] Automatic frame failed.", error);
+
+    try {
+      scene.release(error);
+    } catch (cleanup) {
+      console.error("[Folly scene] Frame cleanup failed.", cleanup);
+    }
+  }
+
   async function draw_frame(now, fps) {
     const renderer = lifecycle.renderer;
     const token = generation;
@@ -157,8 +169,14 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
 
             visible_clip ??= create_visible_clip(document_value, view);
 
-            if (!visible_clip(item)) {
-              client.restore_target(item.target);
+            try {
+              if (!visible_clip(item)) {
+                client.restore_target(item.target);
+                continue;
+              }
+            } catch (error) {
+              visible_clip = null;
+              item.fail(error);
               continue;
             }
             // DOM scrolling moves the presenter, not the pixels in it.
@@ -172,7 +190,12 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
 
       const scenes = [];
       for (const scene of compositions) {
-        if (!scene.wants_frame(now)) continue;
+        try {
+          if (!scene.wants_frame(now)) continue;
+        } catch (error) {
+          fail_scene(scene, error);
+          continue;
+        }
 
         scenes.push(scene);
         again ||= scene.continues;
@@ -201,28 +224,29 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
       previous = now;
       budget.settle(active, frame_ms, gap);
 
-      let submitted = false;
       for (const scene of scenes) {
         if (!compositions.has(scene) || (!scene.requested && !budget.due(scene, now))) continue;
 
-        if (await scene.draw(now, frame_ms, budget.level_of(scene))) submitted = true;
+        try {
+          await scene.draw(now, frame_ms, budget.level_of(scene));
+        } catch (error) {
+          // Hiding a page invalidates the frame, not the outstanding request.
+          if (renderer === lifecycle.renderer && compositions.has(scene)) fail_scene(scene, error);
+        }
+
         if (!live()) return;
       }
 
-      // An atlas batch already waits for all preceding scene submissions.
-      const settled = text_items.length && await draw_text(
+      if (text_items.length) await draw_text(
         text_items, renderer, budget, view, now, frame_ms, seconds, live,
       );
 
-      if (submitted && !settled && live()) await renderer.gpu.settled();
       if (!again && live() && budget.source === "timestamps")
         budget.finish_timestamps(view.performance.now() - now);
     })();
 
     try {
       await current;
-    } catch (error) {
-      if (live()) await lifecycle.recover(error);
     } finally {
       if (drawing === current) {
         drawing = null;

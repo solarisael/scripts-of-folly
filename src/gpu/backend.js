@@ -4,6 +4,7 @@
 // from ./glsl.generated.js.
 import { EFFECT_SLOTS, EFFECT_SLOT_COUNT } from "./effect_slots.js";
 import { create_fence_meter } from "./fence_meter.js";
+import { validated } from "./shared.js";
 import text_shader from "./wgsl.generated.js";
 import { FRAG, VERT } from "./glsl.generated.js";
 import { shader_module } from "../webgl2/shader_module.js";
@@ -99,37 +100,27 @@ function update_values(handle, entry, clock) {
   drawable.set(values);
 }
 
-async function copy_capture(gpu, texture, soft_texture, captured, width, height) {
+function copy_capture(gpu, texture, soft_texture, captured, width, height) {
   const queue = gpu.gpu?.queue;
 
   if (!queue || typeof queue.copyExternalImageToTexture !== "function")
     throw new Error("vgpu native queue cannot upload a capture");
 
-  // Both uploads belong to one validation scope. The mask needs only alpha;
-  // keep its native premultiplied channels rather than converting the RGB.
-  gpu.gpu.pushErrorScope?.("validation");
-  try {
+  queue.copyExternalImageToTexture(
+    { source: captured.canvas, flipY: false },
+    { texture: texture.gpu, premultipliedAlpha: false, colorSpace: "srgb" },
+    { width, height, depthOrArrayLayers: 1 },
+  );
+
+  // The mask needs only alpha; keep the native premultiplied channels.
+  if (captured.soft_canvas) {
+    const source = captured.soft_canvas;
     queue.copyExternalImageToTexture(
-      { source: captured.canvas, flipY: false },
-      { texture: texture.gpu, premultipliedAlpha: false, colorSpace: "srgb" },
-      { width, height, depthOrArrayLayers: 1 },
+      { source, flipY: false },
+      { texture: soft_texture.gpu, premultipliedAlpha: true, colorSpace: "srgb" },
+      { width: source.width, height: source.height, depthOrArrayLayers: 1 },
     );
-
-    if (captured.soft_canvas) {
-      const source = captured.soft_canvas;
-      queue.copyExternalImageToTexture(
-        { source, flipY: false },
-        { texture: soft_texture.gpu, premultipliedAlpha: true, colorSpace: "srgb" },
-        { width: source.width, height: source.height, depthOrArrayLayers: 1 },
-      );
-    }
-  } catch (error) {
-    await gpu.gpu.popErrorScope?.();
-    throw error;
   }
-  const error = await gpu.gpu.popErrorScope?.();
-
-  if (error) throw error;
 }
 
 // `opened` is { kind, api, gpu } from renderer.js: the vgpu module or the
@@ -159,12 +150,12 @@ export async function create_gpu_backend(
       ? (navigator.gpu.getPreferredCanvasFormat?.() ?? "bgra8unorm")
       : "rgba8unorm";
   let disposed = false;
-  let loss_notified = false;
   const handles = new Set();
   let current_size = physical_size(canvas, {
     width: canvas.width,
     height: canvas.height,
   });
+  let pending_size = null;
   let current_dpr = 1;
   // Device pixels per CSS pixel of the surface: dpr times the render scale.
   // The shader keeps the real dpr, so a lower scale changes only the pixel
@@ -185,17 +176,9 @@ export async function create_gpu_backend(
     present(tiles, image);
     tiles = null;
   };
-  let unsubscribe_error;
-  let unsubscribe_uncaptured = () => {};
-
-  const notify_lost = (reason) => {
-    if (disposed || loss_notified) return;
-    loss_notified = true;
-    on_lost(reason);
-  };
 
   try {
-    canvas_surface = api.surface(gpu, canvas, {
+    canvas_surface = await validated(gpu, () => api.surface(gpu, canvas, {
       autoResize: false,
       size: current_size,
       dpr: 1,
@@ -203,19 +186,14 @@ export async function create_gpu_backend(
       colorSpace: "srgb",
       label: "folly-vgpu.surface",
       ...(direct && { present: show }),
+    }));
+
+    // A validation error belongs to the submitting effect. Only device
+    // loss invalidates every surface on the page.
+    const lost = gpu.lost ?? gpu.gpu?.lost;
+    lost?.then((reason) => {
+      if (!disposed) on_lost(reason);
     });
-
-    unsubscribe_error = gpu.onError((error) => notify_lost(error));
-    if (typeof gpu.gpu?.addEventListener === "function") {
-      const on_uncaptured = (event) => notify_lost(event.error ?? event);
-      gpu.gpu.addEventListener("uncapturederror", on_uncaptured);
-      unsubscribe_uncaptured = () =>
-        gpu.gpu.removeEventListener?.("uncapturederror", on_uncaptured);
-    }
-
-    if (gpu.gpu?.lost && typeof gpu.gpu.lost.then === "function") {
-      gpu.gpu.lost.then((info) => notify_lost(info));
-    }
   } catch (error) {
     gpu.dispose();
     throw error;
@@ -282,9 +260,17 @@ export async function create_gpu_backend(
   };
   // Makes one spare draw for text effects when there is none. A host calls
   // this while the page is idle, so that a new capture does not wait for it.
-  const warm = () => {
-    if (disposed || !is_alive()) return;
-    if (!idle_draws.get("text")?.length) give_draw("text", make_draw("text"));
+  const warm = async () => {
+    if (disposed || !is_alive() || idle_draws.get("text")?.length) return;
+
+    let spare;
+    try {
+      await validated(gpu, () => { spare = make_draw("text"); });
+      give_draw("text", spare);
+    } catch (error) {
+      spare?.dispose?.();
+      throw error;
+    }
   };
 
   // Sets the density and the extent of the next render: `width` x `height`
@@ -308,12 +294,10 @@ export async function create_gpu_backend(
     const next_width = grow ? Math.max(w, current_size[0]) : w;
     const next_height = grow ? Math.max(h, current_size[1]) : h;
 
-    if (next_width === current_size[0] && next_height === current_size[1])
-      return;
-
-    const next_size = [next_width, next_height];
-    canvas_surface.resize(next_size);
-    current_size = next_size;
+    // Resize in the submission's own validation scope, not in another
+    // target's outstanding upload or the page-wide error stream.
+    pending_size = next_width === current_size[0] && next_height === current_size[1]
+      ? null : [next_width, next_height];
   };
 
   // A transition fills its surface. Atlas batches draw into its top left
@@ -350,66 +334,50 @@ export async function create_gpu_backend(
     const width = Math.max(1, finite(captured.width, texture_width));
     const height = Math.max(1, finite(captured.height, texture_height));
     const { soft_canvas } = captured;
-    const texture = create_texture(
-      "folly-vgpu.capture",
-      texture_width,
-      texture_height,
-    );
-    let soft_texture = texture;
-    let drawable;
-    try {
-      if (soft_canvas) {
-        soft_texture = create_texture(
-          "folly-vgpu.soft-capture",
-          soft_canvas.width,
-          soft_canvas.height,
-        );
-      }
+    let texture, soft_texture, drawable;
 
-      glyph_sampler ??= api.sampler(gpu, {
-        minFilter: "linear",
-        magFilter: "linear",
-        mipmapFilter: "nearest",
-        addressModeU: "clamp-to-edge",
-        addressModeV: "clamp-to-edge",
-        addressModeW: "clamp-to-edge",
+    try {
+      await validated(gpu, () => {
+        texture = create_texture("folly-vgpu.capture", texture_width, texture_height);
+        soft_texture = soft_canvas
+          ? create_texture("folly-vgpu.soft-capture", soft_canvas.width, soft_canvas.height)
+          : texture;
+
+        glyph_sampler ??= api.sampler(gpu, {
+          minFilter: "linear",
+          magFilter: "linear",
+          mipmapFilter: "nearest",
+          addressModeU: "clamp-to-edge",
+          addressModeV: "clamp-to-edge",
+          addressModeW: "clamp-to-edge",
+        });
+        const base_color = parameter_sets.find((values) => values?.base_color)
+          ?.base_color ?? captured.base_color;
+        drawable = take_draw(kind);
+        drawable.set({
+          glyph: texture,
+          soft_glyph: soft_texture,
+          glyph_sampler,
+          surface: [
+            width,
+            height,
+            Math.max(1, finite(captured.font_size, 16)),
+            kind === "panel" ? 1 : 0,
+          ],
+          base: [...color(base_color, [1, 1, 1]), 1],
+          ...pack_effects(kind === "transition" ? [] : effect_names, parameter_sets),
+          transition: ZERO,
+          travel: ZERO,
+        });
+        copy_capture(gpu, texture, soft_texture, captured, texture_width, texture_height);
       });
-      const base_color = parameter_sets.find((values) => values?.base_color)
-        ?.base_color ?? captured.base_color;
-      drawable = take_draw(kind);
-      drawable.set({
-        glyph: texture,
-        soft_glyph: soft_texture,
-        glyph_sampler,
-        surface: [
-          width,
-          height,
-          Math.max(1, finite(captured.font_size, 16)),
-          kind === "panel" ? 1 : 0,
-        ],
-        base: [...color(base_color, [1, 1, 1]), 1],
-        ...pack_effects(
-          kind === "transition" ? [] : effect_names,
-          parameter_sets,
-        ),
-        transition: ZERO,
-        travel: ZERO,
-      });
-      await copy_capture(
-        gpu,
-        texture,
-        soft_texture,
-        captured,
-        texture_width,
-        texture_height,
-      );
       await drawable.compile({ colors: [canvas_format] });
       await gpu.settled();
 
       if (disposed || !is_alive()) throw new Error("vgpu prepare became stale");
     } catch (error) {
-      texture.dispose();
-      if (soft_texture !== texture) soft_texture.dispose();
+      texture?.dispose();
+      if (soft_texture !== texture) soft_texture?.dispose();
       drawable?.dispose?.();
       throw error;
     }
@@ -432,13 +400,14 @@ export async function create_gpu_backend(
       width,
       height,
       values,
-      dispose() {
+      dispose(reuse = true) {
         if (!handles.delete(this)) return;
 
         texture.dispose();
         if (soft_texture !== texture) soft_texture.dispose();
 
-        give_draw(kind, drawable);
+        if (reuse) give_draw(kind, drawable);
+        else drawable.dispose?.();
       },
     };
     handles.add(handle);
@@ -446,8 +415,24 @@ export async function create_gpu_backend(
     return handle;
   };
 
-  const render = async (entries = [], time_seconds = 0, frame_time) => {
-    if (disposed || !is_alive()) return;
+  function draw_entry(pass, entry) {
+    try {
+      update_values(entry.handle, entry, clock);
+      pass.draw(entry.handle.drawable);
+    } catch (error) {
+      // A transition is one indivisible draw, not an atlas of text items.
+      if (!entry.item) throw error;
+
+      entry.item.fail(error);
+    }
+  }
+
+  function encode_text(entries, time_seconds, frame_time) {
+    if (pending_size) {
+      canvas_surface.resize(pending_size);
+      current_size = pending_size;
+      pending_size = null;
+    }
 
     // The draws map their CSS rects onto the extent, not onto the surface.
     frame[0] = area.width / current_density;
@@ -463,8 +448,7 @@ export async function create_gpu_backend(
           for (const entry of entries) {
             if (!handles.has(entry?.handle)) continue;
 
-            update_values(entry.handle, entry, clock);
-            pass.draw(entry.handle.drawable);
+            draw_entry(pass, entry);
           }
         });
         return;
@@ -474,14 +458,13 @@ export async function create_gpu_backend(
       for (const entry of entries) {
         if (!handles.has(entry?.handle)) continue;
 
-        update_values(entry.handle, entry, clock);
         current_frame.pass(
           {
             ...options,
             clear: first ? ZERO : false,
             timer: span_of(entry.handle),
           },
-          (pass) => pass.draw(entry.handle.drawable),
+          (pass) => draw_entry(pass, entry),
         );
         first = false;
       }
@@ -489,12 +472,30 @@ export async function create_gpu_backend(
       // All draws may have been disposed since scheduling. Still clear.
       if (first) current_frame.pass(options, () => {});
     });
-    // A host-supplied WebGL leg can still paint the canvas itself.
-    const presented = tiles === null;
-    tiles = undefined;
-    await gpu.settled();
 
-    return presented;
+    // A host-supplied WebGL leg can still paint the canvas itself.
+    return tiles === null;
+  }
+
+  const render = async (entries = [], time_seconds = 0, frame_time) => {
+    if (disposed || !is_alive()) return;
+
+    const resizing = pending_size !== null;
+
+    try {
+      const presented = await validated(gpu, () => encode_text(entries, time_seconds, frame_time));
+      await gpu.settled();
+
+      return presented;
+    } catch (error) {
+      // A rejected enlargement is not a usable high-water mark. Let the
+      // next tile request its own extent instead of inheriting that size.
+      if (resizing) current_size = [0, 0];
+
+      throw error;
+    } finally {
+      tiles = undefined;
+    }
   };
 
   const dispose = () => {
@@ -505,8 +506,6 @@ export async function create_gpu_backend(
     for (const idle of idle_draws.values()) {
       for (const drawable of idle.splice(0)) drawable.dispose?.();
     }
-    unsubscribe_error?.();
-    unsubscribe_uncaptured();
     unsubscribe_timer();
     meter?.dispose();
     timer?.dispose();

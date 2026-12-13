@@ -121,7 +121,7 @@ It does not report presented frames or GPU execution time.
 
 The page loop draws compositions and text effects on one device.
 By default, a composition waits for `render()`.
-This method requests one page frame and resolves to true after submission, or false for an unchanged image.
+This method requests one page frame and resolves to true after its submission settles, or false for an unchanged image.
 Concurrent explicit requests fail instead of accumulating work.
 Automatic frames use the dimensions from the last request, or the canvas dimensions by default.
 
@@ -204,11 +204,10 @@ Keep device resources in the build result, not in the input declaration.
 Give the result a `dispose()` method to release resources that you own.
 On input disposal and device loss, the compositor releases built resources.
 It also releases results from asynchronous builds that finish after disposal or loss.
-After WebGPU loss, the page tries WebGL2 once. It rebuilds live inputs and uploads source images again, even for a resting composition.
-The output canvas retains its identity. No texture or pipeline crosses devices.
-Loss of the WebGL2 device stops the loop and clears the output. Keep native content available.
+Loss of either device stops the loop and clears all outputs. Keep native content available.
 Initialization and explicit render errors reach the caller.
-An automatic draw error pauses that composition until the next explicit request.
+A failed frame clears and pauses only that composition. Other compositions and text keep drawing.
+The next explicit request rebuilds that composition's resources.
 
 ## Backdrop treatments
 

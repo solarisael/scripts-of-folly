@@ -1,5 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { install_gpu_effects } from "../../src/gpu/runtime.js";
+import { scene_for } from "../../src/scene/index.js";
+import { gpu_lifecycle } from "../../src/gpu/admission.js";
+import { shared_gpu } from "../../src/gpu/shared.js";
 import {
   create_shader_transition,
   warm_shader_transitions,
@@ -63,6 +66,10 @@ function make_page({ reduced_motion = false } = {}) {
     clearRect() {},
     drawImage() {},
     fillRect() {},
+    fillText(text) {
+      (this.runs ??= []).push(text);
+    },
+    measureText: () => ({ fontBoundingBoxAscent: 10 }),
     scale() {},
     getImageData: () => ({ data: [255, 255, 255, 255] }),
   };
@@ -184,7 +191,7 @@ function make_page({ reduced_motion = false } = {}) {
       };
     }
     getContext() {
-      return context;
+      return this.context ??= Object.create(context);
     }
   }
   globalThis.HTMLElement = FakeElement;
@@ -241,7 +248,11 @@ function make_page({ reduced_motion = false } = {}) {
     visibilityState: "visible",
     defaultView: view,
     createElement: (tag) => new FakeElement(tag),
-    createRange: () => ({ selectNodeContents() {}, getClientRects: () => [] }),
+    createRange: () => ({
+      selectNodeContents(node) { this.node = node; },
+      getClientRects: () => [],
+      getBoundingClientRect() { return this.node.getBoundingClientRect(); },
+    }),
     createTreeWalker: () => ({ nextNode: () => null }),
     addEventListener: (name, listener) =>
       listen(document_listeners, name, listener),
@@ -507,6 +518,385 @@ test("leaving a sentence during upload releases the late shader texture", async 
 
   expect(await playing).toBe(false);
   expect(releases).toBe(1);
+});
+
+function add_text(page, ink, parent = page.document.body) {
+  const target = page.document.createElement("p");
+  const fragment = page.document.createElement("span");
+  fragment.className = "sol__pretext_fragment";
+  fragment.textContent = ink;
+  target.setAttribute("data-text-fx", "chroma");
+  target.append(fragment);
+  parent.append(target);
+
+  return target;
+}
+
+const ready = (target) => target.getAttribute("data-folly-gpu-text");
+const presenter = (target) => target.querySelector(".folly-gpu-presenter");
+
+test("one rejected upload keeps native ink while the next target draws and a later edit recovers", async () => {
+  const page = make_page();
+  const good = add_text(page, "sibling");
+  const bad = add_text(page, "unsupported");
+  const queue = page.leg.opened.gpu.gpu.queue;
+  queue.copyExternalImageToTexture = ({ source }) => {
+    if (source.getContext("2d").runs?.includes("unsupported")) throw new Error("Invalid glyph upload");
+  };
+
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(bad)).toBeNull();
+  expect(presenter(bad)).toBeNull();
+  expect(ready(good)).toBe("ready");
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+
+  bad.children[0].textContent = "supported";
+  await runtime.refresh();
+  page.run_frame();
+  await page.idle();
+  expect(ready(bad)).toBe("ready");
+
+  bad.children[0].textContent = "unsupported";
+  await runtime.refresh();
+  expect(ready(bad)).toBeNull();
+  expect(presenter(bad)).toBeNull();
+  expect(ready(good)).toBe("ready");
+  expect(page.opened).toBe(1);
+  runtime.dispose();
+});
+
+function defer_validation(page) {
+  const native = page.leg.opened.gpu.gpu;
+  const scopes = [];
+  const entered = Promise.withResolvers();
+  const validation = Promise.withResolvers();
+  native.pushErrorScope = () => scopes.push(null);
+  native.popErrorScope = () => Promise.resolve(scopes.pop());
+
+  return {
+    entered: entered.promise,
+    hold() {
+      scopes[scopes.length - 1] = validation.promise;
+      entered.resolve();
+    },
+    finish(error) {
+      expect(scopes).toEqual([]);
+      validation.resolve(error);
+    },
+    install(root) {
+      return install_gpu_effects({
+        root, open_gpu: () => shared_gpu(page.document, () => page.leg.opened),
+      });
+    },
+  };
+}
+
+test("a concurrent text install can publish before an unrelated texture validation returns", async () => {
+  const page = make_page({ reduced_motion: true });
+  const bad = add_text(page, "bad");
+  const good = add_text(page, "good");
+  bad.rect.width = 600;
+  const validation = defer_validation(page);
+  const { device } = page.leg.opened.gpu;
+  const allocate = device.createTexture;
+  device.createTexture = (descriptor) => {
+    if (descriptor.size[0] >= bad.rect.width) validation.hold();
+
+    return allocate(descriptor);
+  };
+  const first = validation.install(bad);
+  const second = validation.install(good);
+  await validation.entered;
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(good)).toBe("ready");
+  expect(ready(bad)).toBeNull();
+
+  validation.finish(new Error("Texture validation failed"));
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(presenter(bad)).toBeNull();
+  expect(ready(good)).toBe("ready");
+  first.dispose();
+  second.dispose();
+  gpu_lifecycle(page.document).stop();
+});
+
+test("a late composition error does not reject a text upload on the same page lease", async () => {
+  const page = make_page({ reduced_motion: true });
+  const validation = defer_validation(page);
+  const first = validation.install(page.panel);
+  await first.refresh();
+  const scene = scene_for(page.document);
+  const output = await scene.compose(page.document.createElement("canvas"));
+  output.plane(scene.layer(page.document.createElement("div")), {
+    build: () => ({}),
+    draw: validation.hold,
+  });
+  const rendering = output.render();
+  page.run_frame();
+  await validation.entered;
+
+  const target = add_text(page, "concurrent");
+  const second = validation.install(target);
+  await page.idle();
+  expect(presenter(target)).not.toBeNull();
+  const error = new Error("Invalid scene command");
+  validation.finish(error);
+  await expect(rendering).rejects.toBe(error);
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(target)).toBe("ready");
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  output.dispose();
+  first.dispose();
+  second.dispose();
+  gpu_lifecycle(page.document).stop();
+});
+
+test("direct WebGL copies wait for settlement and discard only the broken drawable", async () => {
+  const page = make_page();
+  const good = add_text(page, "sibling");
+  const bad = add_text(page, "broken");
+  bad.rect.width = 600;
+  const { api, gpu } = page.leg.opened;
+  const { frame, surface, draw } = api;
+  let copy;
+  let discarded = 0;
+  api.surface = (gpu, canvas, options) => {
+    copy = options.present;
+
+    return surface(gpu, canvas, options);
+  };
+  api.frame = (gpu, encode) => {
+    frame(gpu, encode);
+    copy({});
+  };
+  api.draw = () => {
+    const drawable = draw();
+    const set = drawable.set;
+    drawable.set = (values) => {
+      if (values.frame && drawable.values.surface[0] >= bad.rect.width) throw new Error("Invalid draw");
+
+      set(values);
+    };
+    drawable.dispose = () => discarded++;
+
+    return drawable;
+  };
+
+  const runtime = page.install();
+  await page.idle();
+  const submitted = Promise.withResolvers();
+  gpu.settled = () => submitted.promise;
+  page.run_frame();
+  expect(ready(good)).toBeNull();
+  expect(presenter(good).style.visibility).toBe("hidden");
+  submitted.resolve();
+  await page.idle();
+  expect(ready(bad)).toBeNull();
+  expect(presenter(bad)).toBeNull();
+  expect(discarded).toBe(1);
+  expect(ready(good)).toBe("ready");
+  expect(presenter(good).style.visibility).toBe("visible");
+  expect(page.opened).toBe(1);
+  runtime.dispose();
+});
+
+test("a failed nested copy cannot publish an owner tile that omitted the child", async () => {
+  const page = make_page({ reduced_motion: true });
+  const good = add_text(page, "unrelated");
+  const owner = add_text(page, "outer");
+  const child = add_text(page, "inner", owner);
+  const uploads = [];
+  page.leg.opened.gpu.gpu.queue.copyExternalImageToTexture = ({ source }) => {
+    uploads.push(source.getContext("2d").runs);
+  };
+  const runtime = page.install();
+  await page.idle();
+  presenter(child).getContext("2d").drawImage = () => { throw new Error("Canvas copy failed"); };
+  page.run_frame();
+  await page.idle();
+  expect(ready(child)).toBeNull();
+  expect(ready(owner)).toBeNull();
+  expect(ready(good)).toBe("ready");
+
+  page.run_frame();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(uploads.at(-1)).toEqual(["outer", "inner"]);
+  expect(ready(owner)).toBe("ready");
+  expect(ready(child)).toBeNull();
+  expect(page.frames.size).toBe(0);
+  runtime.dispose();
+});
+
+test("an unattributed validation failure isolates the faulty tile without losing a static sibling", async () => {
+  const page = make_page({ reduced_motion: true });
+  const bad = add_text(page, "invalid");
+  const good = add_text(page, "valid");
+  bad.rect.width = 600;
+  const { api, gpu } = page.leg.opened;
+  const { draw } = api;
+  let invalid = false;
+  api.draw = () => {
+    const drawable = draw();
+    const set = drawable.set;
+    drawable.set = (values) => {
+      set(values);
+      invalid ||= Boolean(values.frame && drawable.values.surface[0] >= bad.rect.width);
+    };
+
+    return drawable;
+  };
+  gpu.settled = async () => {
+    if (!invalid) return;
+
+    invalid = false;
+    throw new Error("Invalid submission");
+  };
+
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(bad)).toBeNull();
+  expect(ready(good)).toBe("ready");
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.opened).toBe(1);
+  expect(page.frames.size).toBe(0);
+  runtime.dispose();
+});
+
+test("a rejected atlas enlargement does not force its size on individually valid tiles", async () => {
+  const page = make_page({ reduced_motion: true });
+  const a = add_text(page, "first");
+  const b = add_text(page, "second");
+  page.leg.opened.gpu.settled = async () => {
+    if (page.leg.record.surface.size[0] > 500) throw new Error("Atlas too wide");
+  };
+
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(a)).toBe("ready");
+  expect(ready(b)).toBe("ready");
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.opened).toBe(1);
+  runtime.dispose();
+});
+
+for (const failure of ["request", "build", "draw", "validation"]) {
+  test(`a composition ${failure} failure rejects only that request and clears only its output`, async () => {
+    const page = make_page({ reduced_motion: true });
+    const runtime = page.install();
+    await page.idle();
+    const scene = scene_for(page.document);
+    const canvas = () => page.document.createElement("canvas");
+    const output = canvas();
+    let cleared = 0;
+    output.getContext("2d").clearRect = () => cleared++;
+    const error = new Error(`Bad ${failure}`);
+    let broken = true;
+    const check = (stage) => {
+      if (broken && stage === failure) throw error;
+    };
+    const bad = await scene.compose(output, {
+      wants_frame() {
+        check("request");
+
+        return broken;
+      },
+    });
+    const good = await scene.compose(canvas());
+    const layer = scene.layer(page.document.createElement("div"));
+    let retired = 0;
+    bad.plane(layer, {
+      build() {
+        check("build");
+
+        return { dispose() { retired++; } };
+      },
+      draw() { check("draw"); },
+    });
+    const gpu = page.leg.opened.gpu;
+    let submission = 0;
+    gpu.settled = async () => {
+      if (++submission === 1) check("validation");
+    };
+
+    const requests = Promise.allSettled([bad.render(), good.render()]);
+    page.run_frame();
+    expect(await requests).toEqual([
+      { status: "rejected", reason: error },
+      { status: "fulfilled", value: true },
+    ]);
+    await page.idle();
+    expect(cleared).toBe(1);
+    expect(retired).toBe(["draw", "validation"].includes(failure) ? 1 : 0);
+    expect(good.stats.frames).toBe(1);
+    expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+
+    // A failed animation cannot monopolize subsequent display ticks.
+    page.run_frame();
+    await page.idle();
+    expect(page.frames.size).toBe(0);
+    broken = false;
+    const retry = bad.render();
+    page.run_frame();
+    expect(await retry).toBe(true);
+    expect(page.opened).toBe(1);
+    bad.dispose();
+    good.dispose();
+    runtime.dispose();
+  });
+}
+
+test("lease loss restores all native ink and retires a host build that finishes later", async () => {
+  const page = make_page();
+  const loss = Promise.withResolvers();
+  page.leg.opened.gpu.lost = loss.promise;
+  const runtime = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  const scene = scene_for(page.document);
+  const output = await scene.compose(page.document.createElement("canvas"));
+  const building = Promise.withResolvers();
+  const built = Promise.withResolvers();
+  let retired = 0;
+  output.plane(scene.layer(page.document.createElement("div")), {
+    build() {
+      building.resolve();
+
+      return built.promise;
+    },
+    draw() { throw new Error("The lost device drew a late build"); },
+  });
+  const request = output.render();
+  page.run_frame();
+  await building.promise;
+  const error = new Error("Device lost");
+  loss.resolve(error);
+  await expect(request).rejects.toBe(error);
+  built.resolve({ dispose() { retired++; } });
+  await page.idle();
+  expect(output.backend).toBeNull();
+  expect(retired).toBe(1);
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBeNull();
+  expect(page.panel.children).toHaveLength(0);
+  expect(page.frames.size).toBe(0);
+  expect(page.opened).toBe(1);
+  output.dispose();
+  runtime.dispose();
 });
 
 test("device loss releases page work until an explicit refresh", async () => {

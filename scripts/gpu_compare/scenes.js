@@ -57,18 +57,12 @@ export async function compare_scenes(browser, origin, directory) {
           assert.deepEqual(unchanged.stats, { frames: 2, uploads: 0, passes: 4 });
           assert.deepEqual(unchanged.builds, initial.builds);
           await page.evaluate(() => window.scene_test.lose());
-          if (backend === "webgpu") {
-            await page.waitForFunction(() => window.scene_test.snapshot().builds.length === 8);
-            const rebuilt = await page.evaluate(() => window.scene_test.snapshot());
-            assert.equal(rebuilt.backend, "webgl2");
-            assert.deepEqual(rebuilt.stats, { frames: 3, uploads: 0, passes: 6 });
-            assert.deepEqual(rebuilt.builds, [...initial.builds, ...names.map((name) => [name, 1])]);
-            assert.deepEqual(rebuilt.releases, initial.builds);
-            assert(Buffer.from(png).equals(await capture("-rebuilt")), "rebuilt picture changed");
-          } else {
-            await page.waitForFunction(() => window.scene_test.snapshot().backend === null);
-            await assert.rejects(render(), /page GPU is unavailable/);
-          }
+          await page.waitForFunction(() => window.scene_test.snapshot().backend === null);
+          const lost = await page.evaluate(() => window.scene_test.snapshot());
+          assert.equal(lost.opens, 1);
+          assert.deepEqual(lost.releases, initial.builds);
+          await assert.rejects(render(), /page GPU is unavailable/);
+          assert.deepEqual(await pixel(page, await capture("-native")), [34, 34, 34, 255]);
           console.log(`${backend}: visible RGBA ${visible}; 2 passes/frame; loss released all 4 inputs`);
         }
         await page.evaluate(() => window.scene_test.dispose());
@@ -136,36 +130,22 @@ export async function check_shared_page(browser, origin, directory) {
       }
       await page.evaluate(() => window.scene_test.stop());
 
-      if (backend === "webgpu") await page.evaluate(() => window.scene_test.hold_build());
+      await page.evaluate(() => window.scene_test.hold_build());
       await page.evaluate(() => window.scene_test.lose());
       try {
-        if (backend === "webgpu") {
-          await page.waitForFunction(() => {
-            const s = window.scene_test.snapshot();
-            return s.ready === "ready" && s.text_backend === "webgl2" && s.builds.length === 10;
-          }, { timeout: 4000 });
-          const rebuilt = await snapshot();
-          assert.equal(rebuilt.opens, 2);
-          assert.equal(rebuilt.new_presenter, true);
-          assert.deepEqual(rebuilt.releases, initial.builds);
-          const names = [...initial.builds.map(([name]) => name), "pending"];
-          assert.deepEqual(rebuilt.builds.slice(5), names.map((name) => [name, 1]));
-          await page.evaluate(() => window.scene_test.finish_build());
-          await page.waitForFunction(() => window.scene_test.snapshot().releases.length === 5);
-          await mixed_picture(page, join(directory, "webgpu-rebuilt-webgl2.png"));
-          console.log("One WebGL2 recovery rebuilt text and five inputs before the old build finished");
-          await page.evaluate(() => window.scene_test.lose(1));
-          await page.waitForFunction(() => !window.scene_test.snapshot().ready, { timeout: 4000 });
-          const terminal = await snapshot();
-          assert.equal(terminal.opens, 2);
-          assert.deepEqual(terminal.releases, terminal.builds);
-        } else {
-          await page.waitForFunction(() => !window.scene_test.snapshot().ready, { timeout: 4000 });
-          const failed = await snapshot();
-          assert.equal(failed.opens, 1);
-          assert.deepEqual(failed.releases, initial.builds);
-          console.log("WebGL2 loss released all four inputs and restored native text without reopening");
-        }
+        await page.waitForFunction(() => !window.scene_test.snapshot().ready, { timeout: 4000 });
+        const failed = await snapshot();
+        assert.equal(failed.opens, 1);
+        assert.equal(failed.backend, null);
+        assert.equal(failed.text_backend, undefined);
+        assert.equal(failed.presenter, false);
+        assert.deepEqual(failed.releases, initial.builds);
+        await page.evaluate(() => window.scene_test.finish_build());
+        await page.waitForFunction(() => window.scene_test.snapshot().releases.length === 5);
+        const terminal = await snapshot();
+        assert.equal(terminal.opens, 1);
+        assert.deepEqual(terminal.releases, terminal.builds);
+        console.log(`${backend} loss restored native text and released all inputs, including the late build`);
         await mixed_picture(page, join(directory, `${backend}-native.png`), [34, 34, 34, 255]);
       } catch (error) {
         const { opens, builds, releases, text_backend } = await snapshot();

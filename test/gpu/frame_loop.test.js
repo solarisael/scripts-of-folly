@@ -61,6 +61,7 @@ function make_page({ reduced_motion, fps = null }) {
   };
   const document_value = {
     nodeType: 9,
+    defaultView: view,
     visibilityState: "visible",
     documentElement: element,
     body: element,
@@ -76,7 +77,6 @@ function make_page({ reduced_motion, fps = null }) {
         return new Promise((resolve) => (release = resolve));
       },
     },
-    async recover() {},
   };
   const items = new Map();
   const compositions = new Set();
@@ -318,8 +318,7 @@ test("display mode rests after one shot, and an explicit scene draw wakes it onc
   await page.finish_render();
   expect(page.run_frame()).toBe(false);
 
-  let submissions = 0, settlements = 0;
-  page.lifecycle.renderer.gpu = { settled() { settlements++; } };
+  let submissions = 0;
   page.compositions.add({
     requested: true,
     wants_frame() { return this.requested; },
@@ -329,7 +328,6 @@ test("display mode rests after one shot, and an explicit scene draw wakes it onc
   page.run_frame();
   await page.finish_render();
   expect(submissions).toBe(1);
-  expect(settlements).toBe(1);
   expect(page.renders).toEqual([1]);
   expect(page.run_frame()).toBe(false);
 });

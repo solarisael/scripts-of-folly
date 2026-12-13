@@ -83,7 +83,8 @@ function program(name, bytes, mesh = false) {
       releases.push([name, devices.indexOf(gpu)]);
       effect.dispose?.();
       texture.dispose();
-      if (gpu.gl) gpu.gl.deleteSampler(sampler.handle);
+      if (sampler.dispose) sampler.dispose();
+      else if (gpu.gl) gpu.gl.deleteSampler(sampler.handle);
     } };
   };
 }
@@ -118,7 +119,6 @@ else if (kind === "planes" || kind === "shared") field_scene();
 else throw new Error(`Unknown test scene ${kind}`);
 
 let text;
-let original_presenter;
 let finish_old_build;
 if (kind === "shared") {
   const target = document.createElement("p");
@@ -131,7 +131,6 @@ if (kind === "shared") {
 }
 
 async function render() {
-  original_presenter ??= document.querySelector(".folly-gpu-presenter");
   await compositor.render({ now: 123 });
   const gpu = devices.at(-1);
   await gpu.settled();
@@ -145,7 +144,7 @@ window.scene_test = {
     ready: document.querySelector(".fx-glow")?.getAttribute("data-folly-gpu-text"),
     text_backend: document.querySelector(".folly-gpu-canvas")?.dataset.follyRenderer,
     faults,
-    adapters, new_presenter: original_presenter !== document.querySelector(".folly-gpu-presenter"),
+    adapters, presenter: Boolean(document.querySelector(".folly-gpu-presenter")),
   }),
   async move() {
     document.documentElement.setAttribute("data-site-fps", "1000");
@@ -164,7 +163,6 @@ window.scene_test = {
     compositor.field(last, {
       build(gpu, api) {
         const state = build(gpu, api);
-        if (gpu !== devices[0]) return state;
         started.resolve();
         return pending.promise.then(() => state);
       },
@@ -175,8 +173,8 @@ window.scene_test = {
     await started.promise;
   },
   finish_build() { finish_old_build(); },
-  async lose(index = 0) {
-    const gpu = devices[index];
+  async lose() {
+    const gpu = devices[0];
     if (gpu.gl) gpu.gl.getExtension("WEBGL_lose_context").loseContext();
     else gpu.gpu.destroy();
     await gpu.gpu.lost;

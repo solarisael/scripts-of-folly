@@ -18,6 +18,11 @@ folly-terminal > .folly-terminal-canvas {
   width: calc(100% + 8rem);
   height: calc(100% + 8rem);
   pointer-events: none;
+  visibility: hidden;
+}
+
+folly-terminal[data-folly-terminal-renderer="vgpu"] > .folly-terminal-canvas {
+  visibility: visible;
 }
 
 folly-terminal > .sol__block_fx_terminal {

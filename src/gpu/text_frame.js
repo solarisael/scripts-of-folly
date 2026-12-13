@@ -47,12 +47,11 @@ export function present_batch(tiles, image) {
 
     if (!item.presentation) continue;
 
-    present_tile(item, image, tile);
-    item.presented = true;
-    const marker = ready_attribute(item);
-
-    if (item.target.getAttribute(marker) !== "ready")
-      item.target.setAttribute(marker, "ready");
+    try {
+      present_tile(item, image, tile);
+    } catch (error) {
+      item.fail(error);
+    }
   }
 }
 
@@ -70,22 +69,51 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
     if (!by_scale.has(level.scale)) by_scale.set(level.scale, []);
     by_scale.get(level.scale).push(item);
   }
-  for (const [scale, group] of by_scale) {
+  async function draw_group(group, scale) {
     const density = dpr * scale;
+
     for (const batch of pack_atlas(group, density)) {
-      renderer.fit(batch.width / density, batch.height / density, dpr, scale);
+      if (!live()) return;
 
-      // A timestamp can come back before render resolves.
-      for (const { item } of batch.tiles)
-        budget.drawn(item, now, frame_ms, item.width * item.height * dpr * dpr, scale);
+      let copied;
+      try {
+        renderer.fit(batch.width / density, batch.height / density, dpr, scale);
+        copied = await renderer.render(batch.tiles, seconds, now);
+      } catch (error) {
+        if (!live()) return;
 
-      const presented = await renderer.render(batch.tiles, seconds, now);
+        // A rejected submission cannot name the offending tile. Only split
+        // that batch, never retry a failed individual effect.
+        if (batch.tiles.length === 1) batch.tiles[0].item.fail(error);
+        else {
+          console.warn("[Scripts of Folly] Isolating a failed text atlas.", error);
+          for (const { item } of batch.tiles) {
+            if (item.presentation) await draw_group([item], scale);
+          }
+        }
+        continue;
+      }
 
-      if (!live()) return false;
+      if (!live()) return;
+      if (!copied) present_batch(batch.tiles, renderer.canvas);
 
-      if (!presented) present_batch(batch.tiles, renderer.canvas);
+      // WebGL2 copies its short-lived bitmap during submission. In either
+      // backend, native ink stays visible until the submission has settled.
+      for (const { item } of batch.tiles) {
+        if (!item.presentation || item.presented) continue;
+
+        item.presentation.canvas.style.visibility = "visible";
+        item.target.setAttribute(ready_attribute(item), "ready");
+        item.presented = true;
+      }
     }
   }
 
-  return by_scale.size > 0;
+  for (const [scale, group] of by_scale) {
+    // A timestamp can come back before render resolves.
+    for (const item of group)
+      budget.drawn(item, now, frame_ms, item.width * item.height * dpr * dpr, scale);
+
+    await draw_group(group, scale);
+  }
 }

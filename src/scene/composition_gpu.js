@@ -2,6 +2,7 @@ import scene_shader from "./wgsl.generated.js";
 import { FRAG, VERT } from "./glsl.generated.js";
 import { shader_module } from "../webgl2/shader_module.js";
 import { first_group, scaled_size } from "./passes.js";
+import { validated } from "../gpu/shared.js";
 
 const shader = shader_module(scene_shader, { frag: FRAG, vert: VERT });
 
@@ -29,12 +30,9 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
   const blends = new Map();
   const owned = [];
   let disposed = false;
-  // The caller owns the output node. A WebGPU context on that node would
-  // lock out the WebGL2 presenter after loss. Transfer the bitmap instead.
-  // On WebGL2 the leg draws each frame straight into a 2d context of the
-  // output: one copy, and no canvas in between whose transferToImageBitmap()
-  // drops its backing on every frame. An output that a WebGPU device gave a
-  // bitmap renderer before a loss keeps the transfer.
+  // The caller owns the output node. Use a bitmap transfer on WebGPU.
+  // On WebGL2 draw straight into a 2d context when available: one copy and
+  // no intermediate canvas that gives up its backing every frame.
   const direct = kind === "webgl2" && canvas.getContext("2d");
   const bitmap = !direct && typeof OffscreenCanvas === "function" && canvas.getContext("bitmaprenderer");
   const copy = direct || (!bitmap && canvas.getContext("2d"));
@@ -119,8 +117,10 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
         addressModeU: "clamp-to-edge",
         addressModeV: "clamp-to-edge",
       });
-      if (kind === "webgl2")
-        keep({ dispose: () => gpu.gl.deleteSampler(sampler.handle) });
+
+      if (sampler.dispose) keep(sampler);
+      else if (kind === "webgl2") keep({ dispose: () => gpu.gl.deleteSampler(sampler.handle) });
+
       const blank = keep(gpu.device.createTexture({
         kind: "2d", size: [1, 1], format: "rgba8unorm",
         usage: ["texture_binding", "copy_dst"],
@@ -169,40 +169,45 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
           return { built: await input.build(gpu, build_api), target: null };
         }
         const { make_effect, pair } = image_resources();
-        const effects = [make_effect()];
-        if (input.blur) effects.push(make_effect());
-        // The last effect also draws the top group into the output surface.
-        const compiles = effects.map((effect) => effect.compile(pair[0]));
-        compiles.push(effects.at(-1).compile(surface));
+        const effects = [];
+
         try {
+          effects.push(make_effect());
+
+          if (input.blur) effects.push(make_effect());
+
+          // The last effect also draws the top group into the output surface.
+          const compiles = effects.map((effect) => effect.compile(pair[0]));
+          compiles.push(effects.at(-1).compile(surface));
           await Promise.all(compiles);
+
+          return { effects, texture: null, revision: 0 };
         } catch (error) {
           effects.forEach((effect) => effect.dispose?.());
           throw error;
         }
-        return { effects, texture: null, revision: 0 };
       },
-      async upload(state, input) {
-        const source = input.source;
-        const width = source.videoWidth || source.naturalWidth || source.width;
-        const height =
-          source.videoHeight || source.naturalHeight || source.height;
-        if (
-          !state.texture ||
-          state.texture.size[0] !== width ||
-          state.texture.size[1] !== height
-        ) {
-          const next = gpu.device.createTexture({
-            kind: "2d",
-            size: [width, height],
-            format: "rgba8unorm",
-            usage: ["texture_binding", "copy_dst", "render_attachment"],
-          });
-          state.texture?.dispose();
-          state.texture = next;
-        }
-        gpu.gpu.pushErrorScope?.("validation");
-        try {
+      upload(state, input) {
+        return validated(gpu, () => {
+          const source = input.source;
+          const width = source.videoWidth || source.naturalWidth || source.width;
+          const height = source.videoHeight || source.naturalHeight || source.height;
+
+          if (
+            !state.texture ||
+            state.texture.size[0] !== width ||
+            state.texture.size[1] !== height
+          ) {
+            const next = gpu.device.createTexture({
+              kind: "2d",
+              size: [width, height],
+              format: "rgba8unorm",
+              usage: ["texture_binding", "copy_dst", "render_attachment"],
+            });
+            state.texture?.dispose();
+            state.texture = next;
+          }
+
           gpu.gpu.queue.copyExternalImageToTexture(
             { source, flipY: false },
             {
@@ -212,12 +217,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
             },
             { width, height, depthOrArrayLayers: 1 },
           );
-        } catch (error) {
-          await gpu.gpu.popErrorScope?.();
-          throw error;
-        }
-        const error = await gpu.gpu.popErrorScope?.();
-        if (error) throw error;
+        });
       },
       resize(plan, size, max_pixels, limit) {
         resize(surface, size);

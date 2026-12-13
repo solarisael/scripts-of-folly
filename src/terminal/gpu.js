@@ -77,7 +77,7 @@ const resize_surface = (surface, resolution, pixel_budget) => {
 
 export const create_terminal_gpu = async (
   canvas,
-  { glyphs, on_error = () => {}, on_state = () => {}, signal },
+  { glyphs, on_error = () => {}, on_state = () => {}, signal, open_gpu: open },
 ) => {
   signal?.throwIfAborted();
 
@@ -126,19 +126,24 @@ export const create_terminal_gpu = async (
 
   try {
     on_state("initializing");
-    const opened = await open_gpu("webgpu", {
+    const request = {
       document: canvas.ownerDocument,
+      persistent: false,
+      effect: "terminal",
       signal,
-    });
-    const { api } = opened;
-    gpu = opened.gpu;
+    };
+    const { api, kind, gpu: lease } = open
+      ? await open("webgpu", request)
+      : await open_gpu("auto", request);
+    gpu = lease;
 
     signal?.throwIfAborted();
+    if (kind !== "webgpu") throw new Error("The Terminal renderer requires WebGPU.");
 
     signal?.addEventListener("abort", dispose, { once: true });
     on_state("context");
     remove_error = gpu.onError(fail);
-    gpu.gpu.lost.then(fail);
+    (gpu.lost ?? gpu.gpu.lost).then(fail);
     surface = api.surface(gpu, canvas, {
       autoResize: false,
       size: [1, 1],
@@ -158,7 +163,7 @@ export const create_terminal_gpu = async (
       usage: ["texture_binding", "copy_dst"],
       label: "folly-terminal-glyph-atlas",
     });
-    gpu.gpu.queue.writeTexture(
+    (gpu.queue ?? gpu.gpu.queue).writeTexture(
       { texture: glyph_texture.gpu },
       atlas.pixels,
       { bytesPerRow: atlas.width * 4, rowsPerImage: atlas.height },
@@ -192,6 +197,7 @@ export const create_terminal_gpu = async (
     await shader.compile({
       colors: [navigator.gpu.getPreferredCanvasFormat()],
     });
+    await gpu.settled();
 
     signal?.throwIfAborted();
     if (failure) throw failure;
@@ -220,6 +226,8 @@ export const create_terminal_gpu = async (
 
         shader.set({ window: values });
         api.frame(gpu, (frame) => frame.pass(surface, shader));
+
+        return gpu.settled();
       },
       dispose,
     };

@@ -1,4 +1,5 @@
 import { create_renderer } from "./renderer.js";
+import { gpu_lifecycle } from "../gpu/admission.js";
 import {
   observe_effect_visibility,
   observe_effect_size,
@@ -49,11 +50,9 @@ export const create_gpu_effect_runtime = async ({
   maximum_frame_rate = 60,
   dpr_cap = 2,
 }) => {
-  let render_canvas = canvas;
+  const frames = gpu_lifecycle(canvas.ownerDocument);
   let renderer = null;
   let handle = null;
-  let rebuilding = false;
-  let fallback_attempted = backend === "webgl2";
   let current_image = image;
   let current_image_width = image_width;
   let current_image_height = image_height;
@@ -90,11 +89,11 @@ export const create_gpu_effect_runtime = async ({
       !renderer ||
       state.frame !== null ||
       state.rendering ||
-      typeof globalThis.requestAnimationFrame !== "function"
+      typeof (canvas.ownerDocument?.defaultView ?? globalThis).requestAnimationFrame !== "function"
     )
       return;
     if (state.motion_reduced && !state.needs_render) return;
-    state.frame = globalThis.requestAnimationFrame(draw_frame);
+    state.frame = frames.requestFrame(draw_frame);
   };
 
   const update_activity = () => {
@@ -127,13 +126,13 @@ export const create_gpu_effect_runtime = async ({
 
   function cancel_frame() {
     if (state.frame === null) return;
-    globalThis.cancelAnimationFrame?.(state.frame);
+    frames.cancelFrame(state.frame);
     state.frame = null;
   }
 
-  const initialize_renderer = async (canvas_to_use, mode) => {
-    const next_renderer = await create_renderer(canvas_to_use, {
-      backend: mode,
+  const initialize_renderer = async () => {
+    const next_renderer = await create_renderer(canvas, {
+      backend,
       signal,
       is_alive: alive,
       on_lost: (reason) => void handle_renderer_loss(reason),
@@ -166,75 +165,19 @@ export const create_gpu_effect_runtime = async ({
 
       return { renderer: next_renderer, handle: next_handle, size: next_size };
     } catch (error_value) {
-      const failed_backend = next_renderer.backend;
       next_renderer.dispose?.();
 
       if (error_value?.name === "AbortError" || !alive()) return null;
-      if (mode === "auto" && failed_backend === "webgpu") {
-        const replacement = canvas_to_use.cloneNode(false);
-        canvas_to_use.replaceWith(replacement);
-        return initialize_renderer(replacement, "webgl2");
-      }
+
       throw error_value;
     }
   };
 
-  const rebuild_with_webgl = async (reason) => {
-    if (rebuilding || state.disposed || !alive()) return;
+  function handle_renderer_loss(reason) {
+    if (!alive()) return;
 
-    rebuilding = true;
-    on_renderer_reset(reason);
-    state.first_frame_rendered = false;
-    state.last_frame_time = null;
-    state.elapsed_ms = 0;
-    deadline = null;
-    state.needs_render = true;
-
-    const old_renderer = renderer;
-    const old_canvas = render_canvas;
-    handle = null;
-    renderer = null;
-    old_renderer?.dispose?.();
-    if (!alive()) {
-      rebuilding = false;
-      dispose();
-      return;
-    }
-    const replacement = old_canvas.cloneNode(false);
-    old_canvas.replaceWith(replacement);
-    try {
-      const initialized = await initialize_renderer(replacement, "webgl2");
-      if (!initialized || !alive()) {
-        initialized?.renderer?.dispose?.();
-        initialized?.handle?.dispose?.();
-        dispose();
-        on_error(reason);
-        return;
-      }
-      state.resize_observer?.unobserve(render_canvas);
-      renderer = initialized.renderer;
-      handle = initialized.handle;
-      render_canvas = renderer.canvas;
-      state.size = initialized.size;
-      state.resize_observer?.observe(render_canvas);
-      fallback_attempted = true;
-      state.needs_render = true;
-      update_activity();
-    } catch (error_value) {
-      dispose();
-      on_error(error_value);
-    } finally {
-      rebuilding = false;
-    }
-  };
-
-  async function handle_renderer_loss(reason) {
-    if (!alive() || rebuilding) return;
-    if (renderer?.backend === "webgpu" && !fallback_attempted) {
-      await rebuild_with_webgl(reason);
-      return;
-    }
     dispose();
+    on_renderer_reset(reason);
     on_error(reason);
   }
 
@@ -276,7 +219,7 @@ export const create_gpu_effect_runtime = async ({
 
       if (size_dirty || dpr !== state.size.dpr) {
         const size = size_dirty
-          ? current_size(render_canvas, dpr)
+          ? current_size(canvas, dpr)
           : { ...state.size, dpr };
         size_dirty = false;
 
@@ -306,14 +249,14 @@ export const create_gpu_effect_runtime = async ({
         on_first_frame(drawing_renderer.backend);
       }
     } catch (error_value) {
-      await handle_renderer_loss(error_value);
+      handle_renderer_loss(error_value);
     } finally {
       state.rendering = false;
       request_frame();
     }
   }
 
-  const initialized = await initialize_renderer(canvas, backend);
+  const initialized = await initialize_renderer();
   if (!initialized || !alive()) {
     initialized?.renderer?.dispose?.();
     initialized?.handle?.dispose?.();
@@ -321,11 +264,10 @@ export const create_gpu_effect_runtime = async ({
   }
   renderer = initialized.renderer;
   handle = initialized.handle;
-  render_canvas = renderer.canvas;
   state.size = initialized.size;
 
   try {
-    observe_effect_size(render_canvas, state, listener_cleanups, handle_resize);
+    observe_effect_size(canvas, state, listener_cleanups, handle_resize);
     observe_effect_visibility(owner, state, listener_cleanups, update_activity);
 
     const listener = () => {
@@ -349,9 +291,7 @@ export const create_gpu_effect_runtime = async ({
 
     return {
       backend: renderer.backend,
-      get canvas() {
-        return render_canvas;
-      },
+      canvas,
       dispose,
       invalidate,
       set_image(next_image, next_width, next_height) {

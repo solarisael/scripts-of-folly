@@ -34,6 +34,7 @@ export function fake_leg() {
           const pass = { options, draws: [] };
           record.passes.push(pass);
           encode({
+            target: options.target ?? options,
             draw({ values }) {
               pass.draws.push({
                 frame: [...values.frame],

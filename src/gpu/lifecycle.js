@@ -5,10 +5,9 @@ import { present_batch } from "./text_frame.js";
 
 const pages = new WeakMap();
 
-function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget, release, restart) {
-  let state = "idle"; // idle | booting | ready | recovering | failed | dead
+function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget, release) {
+  let state = "idle"; // idle | booting | ready | failed | dead
   let renderer = null, opening = null, epoch = 0;
-  let used_fallback = false;
   const is_alive = (token) => state !== "dead" && token === epoch;
 
   function drop(reason) {
@@ -26,7 +25,7 @@ function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget
     drop(error);
     console.warn("[Scripts of Folly] GPU effects unavailable; keeping native CSS.", error);
   }
-  async function open(kind, token) {
+  async function open(token) {
     const canvas = document_value.createElement("canvas");
     canvas.className = "folly-gpu-canvas";
     canvas.width = canvas.height = 1;
@@ -35,11 +34,11 @@ function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget
     let early_loss;
     try {
       const next = await create_renderer(canvas, {
-        backend: kind, budget, open: open_gpu, present: present_batch,
+        backend, budget, open: open_gpu, present: present_batch,
         is_alive: () => is_alive(token),
         on_lost(reason) {
           if (!is_alive(token)) return;
-          if (state === "ready") void recover(reason);
+          if (state === "ready") fail(reason);
           else early_loss = reason;
         },
       });
@@ -50,15 +49,9 @@ function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget
         if (early_loss) throw early_loss;
         return null;
       }
-      if (state === "recovering" && next.backend !== "webgl2") {
-        dispose_renderer(next);
-        next.canvas.remove();
-        throw new Error("The page recovery requires a WebGL2 device.");
-      }
       renderer = next;
       renderer.canvas.dataset.follyRenderer = next.backend;
       (document_value.body || document_value.documentElement)?.append(renderer.canvas);
-      used_fallback = next.backend === "webgl2";
       state = "ready";
       return next;
     } catch (error) {
@@ -69,24 +62,11 @@ function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget
     }
   }
   function boot() {
-    if (state === "booting" || state === "recovering") return opening;
+    if (state === "booting") return opening;
     if (state !== "idle") return renderer;
     state = "booting";
-    opening = open(backend, epoch);
+    opening = open(epoch);
     return opening;
-  }
-  async function recover(reason) {
-    if (state !== "ready") return;
-    if (used_fallback) { fail(reason); return; }
-    state = "recovering";
-    const token = ++epoch;
-    drop(reason);
-    try {
-      opening = open("webgl2", token);
-      if (await opening && is_alive(token)) await restart();
-    } catch (error) {
-      if (is_alive(token)) fail(error);
-    }
   }
   return {
     get renderer() { return renderer; },
@@ -94,8 +74,7 @@ function create_lifecycle(document_value, { backend = "auto", open_gpu }, budget
     get dead() { return state === "dead"; },
     get failed() { return state === "failed"; },
     get epoch() { return epoch; },
-    get can_fall_back() { return state === "ready" && !used_fallback; },
-    is_alive, boot, recover, fail,
+    is_alive, boot,
     rearm() { if (state === "failed") state = "idle"; },
     dispose() {
       if (state === "dead") return;
@@ -124,13 +103,7 @@ export function join_gpu_page(document_value, options, client, kind) {
         }
       }
     };
-    const restart = async () => {
-      for (const item of compositions) item.restart();
-      for (const item of texts) await item.restart();
-      frame.invalidate();
-      frame.schedule();
-    };
-    const lifecycle = create_lifecycle(document_value, options, budget, release, restart);
+    const lifecycle = create_lifecycle(document_value, options, budget, release);
     const frame = create_frame_loop({ view, document_value, texts, compositions, budget, lifecycle });
     const visibility = () => {
       if (document_value.visibilityState === "hidden") {

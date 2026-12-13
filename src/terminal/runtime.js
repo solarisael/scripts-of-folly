@@ -1,3 +1,4 @@
+import { gpu_lifecycle } from "../gpu/admission.js";
 import { read_visual_intensity } from "../gpu/parameters.js";
 
 const PANEL_SELECTOR = ".sol__block_fx_terminal";
@@ -116,6 +117,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   const load_gpu = options.load_gpu ?? load_terminal_gpu;
   const motion_query = matchMedia("(prefers-reduced-motion: reduce)");
   const frame_gate = create_frame_gate(options.read_frame_limit);
+  const frames = gpu_lifecycle(host.ownerDocument);
   const values = {
     resolution: [1, 1],
     time: 0,
@@ -142,6 +144,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   let visible = typeof IntersectionObserver !== "function";
   let dirty = true;
   let needs_frame = true;
+  let rendering = false;
 
   host.dataset.follyTerminalRenderer = "static";
 
@@ -149,7 +152,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
     !disposed && !failed && visible && host.isConnected && !document.hidden;
 
   const cancel = () => {
-    if (animation_frame) cancelAnimationFrame(animation_frame);
+    if (animation_frame) frames.cancelFrame(animation_frame);
     animation_frame = 0;
     last_frame = null;
     frame_gate.reset();
@@ -215,20 +218,30 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   };
 
   const request = () => {
-    if (!active() || !backend || animation_frame) return;
+    if (!active() || !backend || animation_frame || rendering) return;
     if (motion_query.matches && !needs_frame) return;
 
-    animation_frame = requestAnimationFrame((now) => {
+    animation_frame = frames.requestFrame((now) => {
       animation_frame = 0;
       draw(now);
     });
   };
 
-  const render = () => {
+  const render = async () => {
+    rendering = true;
+    needs_frame = false;
+
     try {
-      backend.render(values);
+      await backend.render(values);
     } catch (error) {
       fail(error);
+      return;
+    } finally {
+      rendering = false;
+    }
+
+    if (!active()) {
+      needs_frame = true;
       return;
     }
 
@@ -236,8 +249,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
       host.dataset.follyTerminalRenderer = "vgpu";
     }
 
-    needs_frame = false;
-    if (!motion_query.matches) request();
+    request();
   };
 
   function draw(now) {
@@ -254,7 +266,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
     if (values.resolution[0] <= 0 || values.resolution[1] <= 0) return;
 
     update_time(now);
-    render();
+    void render();
   }
 
   const initialize = async () => {
@@ -267,6 +279,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
     try {
       const loaded = await load_gpu(canvas, {
         glyphs,
+        open_gpu: options.open_gpu,
         signal: opening.signal,
         on_error: fail,
         on_state: (state) => {

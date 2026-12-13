@@ -23,9 +23,15 @@ export function create_presentation(target, width, height) {
       )
         return null;
     }
-    target.setAttribute("data-folly-positioned", "");
   }
+
+  const context = canvas.getContext("2d");
+
+  if (!context) return null;
+  if (needs_position) target.setAttribute("data-folly-positioned", "");
+
   canvas.className = "folly-gpu-presenter";
+  canvas.style.visibility = "hidden";
   canvas.setAttribute("aria-hidden", "true");
   canvas.style.width = `${width}px`;
   canvas.style.height = `${height}px`;
@@ -33,13 +39,7 @@ export function create_presentation(target, width, height) {
   canvas.style.top = "50%";
   canvas.style.transform = "translate(-50%, -50%)";
   target.append(canvas);
-  const context = canvas.getContext("2d");
-  if (!context) {
-    canvas.remove();
-    if (needs_position && needs_position_marker)
-      target.removeAttribute("data-folly-positioned");
-    return null;
-  }
+
   return {
     canvas,
     context,
@@ -114,6 +114,4 @@ export function present_tile(item, source_canvas, tile) {
     canvas.width,
     canvas.height,
   );
-
-  if (canvas.style.visibility !== "visible") canvas.style.visibility = "visible";
 }

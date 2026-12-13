@@ -1,3 +1,4 @@
+import { gpu_lifecycle } from "../gpu/admission.js";
 import { capture_text } from "../gpu/text_capture.js";
 import { create_renderer, dispose_renderer } from "../gpu/renderer.js";
 
@@ -11,8 +12,6 @@ const CANVAS_STYLE =
 // compiles the shader, and that takes seconds on a software GPU.
 // Document -> { stage, opening }. `stage` is null until `opening` resolves.
 const stages = new WeakMap();
-// A document that lost a WebGPU device opens its next stage on WebGL2.
-const webgpu_lost = new WeakSet();
 
 const viewport_of = (view) => ({
   width: view.innerWidth,
@@ -59,14 +58,13 @@ async function open_stage(doc, backend, open_gpu) {
 
   // create_renderer removes the canvas when no backend opens.
   const renderer = await create_renderer(first_canvas, {
-    backend: webgpu_lost.has(doc) ? "webgl2" : backend,
+    backend,
     open: open_gpu,
     on_lost: (error) => {
       stage.loss = error;
     },
   });
 
-  // create_renderer gives a new canvas when it changes the backend.
   // The canvas must not have the class folly-gpu-canvas: that class is the
   // hidden atlas of the text effects (visibility: hidden in gpu.css). The
   // data-folly-transition attribute marks it for the mutation observers.
@@ -139,6 +137,7 @@ export function create_shader_transition(
 ) {
   const doc = root.ownerDocument;
   const view = doc.defaultView;
+  const frames = gpu_lifecycle(doc);
   const stage = stages.get(doc)?.stage;
 
   // enough: one shader transition for each document at a time, because one
@@ -193,10 +192,7 @@ export function create_shader_transition(
     return clip;
   };
 
-  // A lost device closes the stage. The caller plays its native animation,
-  // and the next transition opens a new stage.
   const lose_stage = (error) => {
-    if (renderer.backend === "webgpu") webgpu_lost.add(doc);
     close_stage(doc);
     throw error;
   };
@@ -247,7 +243,9 @@ export function create_shader_transition(
     fragments,
     { phase, effect, travel, well, duration, stagger, multiplier },
   ) {
+    canvas.hidden = true;
     restore_items();
+
     if (!alive()) return false;
     if (motion.matches || doc.hidden) return true;
 
@@ -262,8 +260,6 @@ export function create_shader_transition(
         priority: fragment.style.getPropertyPriority("opacity"),
         handle: null,
       });
-      if (phase === "in")
-        fragment.style.setProperty("opacity", "0", "important");
     }
 
     if (!items.length) return true;
@@ -315,13 +311,13 @@ export function create_shader_transition(
       let settled = false;
       let timer = 0;
       let in_flight = null;
-      let hidden = phase === "in";
+      let hidden = false;
 
       const finish = (result, error) => {
         if (settled) return;
 
         settled = true;
-        view.cancelAnimationFrame(frame);
+        frames.cancelFrame(frame);
         view.clearTimeout(timer);
         doc.removeEventListener("visibilitychange", on_visibility);
         motion.removeEventListener("change", on_motion);
@@ -383,13 +379,13 @@ export function create_shader_transition(
             hidden = true;
           }
           if (elapsed >= total) finish(true);
-          else frame = view.requestAnimationFrame(tick);
+          else frame = frames.requestFrame(tick);
         } catch (error) {
           finish(false, error);
         }
       };
 
-      frame = view.requestAnimationFrame(tick);
+      frame = frames.requestFrame(tick);
     });
   }
 

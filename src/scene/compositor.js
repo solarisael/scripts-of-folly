@@ -4,6 +4,7 @@ import { composition_gpu, dispose_input } from "./composition_gpu.js";
 import { composition_plan, scaled_size } from "./passes.js";
 import { draw_composition } from "./composition_frame.js";
 import { join_gpu_page } from "../gpu/lifecycle.js";
+import { validated } from "../gpu/shared.js";
 import { accepted_levels, LEVELS } from "../gpu/budget.js";
 
 const active_outputs = new WeakSet();
@@ -42,35 +43,31 @@ export async function create_compositor(
   let signature = null;
   let pending = null, current_request = null;
   let interrupt = null;
-  let rebuild = false, paused = false;
-  let dimensions = {}, last_time;
+  let paused = true;
+  let dimensions = {};
   const client = {
     target: canvas, share, levels: accepted, handle: {}, continues: false,
-    get requested() { return rebuild || pending !== null; },
+    get requested() { return pending !== null || current_request !== null; },
     wants_frame(now) {
       if (disposed || output.disposed) return false;
-      try {
-        this.continues = !paused && Boolean(wants_frame?.(now));
-      } catch (error) {
-        paused = true;
-        this.continues = false;
-        console.error("[Folly scene] Frame request failed.", error);
-      }
+
+      this.continues = !paused && Boolean(wants_frame?.(now));
+
       return this.requested || this.continues;
     },
     release(reason) {
       interrupt?.(reason);
       pending?.reject(reason);
       current_request?.reject(reason);
-      pending = null;
-      rebuild = true;
+      pending = current_request = null;
+      paused = true;
+      client.continues = false;
       signature = null;
       client.handle = {};
       const previous = resources;
       resources = null;
       previous?.dispose();
     },
-    restart() { paused = false; rebuild = true; },
     draw,
   };
   const { lifecycle, frame, budget, leave } = join_gpu_page(canvas.ownerDocument, { backend, open_gpu }, client, "composition");
@@ -139,13 +136,25 @@ export async function create_compositor(
     pending = null;
     if (!rendering) release();
   }
+
+  function open_resources(renderer) {
+    return validated(renderer.gpu, () => {
+      resources = composition_gpu(canvas, renderer.opened);
+    });
+  }
+
   try {
     const renderer = await lifecycle.boot();
     require_live();
     if (!renderer) throw new Error("The page GPU is unavailable.");
     if (backend !== "auto" && renderer.backend !== backend)
       throw new Error(`The page uses ${renderer.backend}, not ${backend}.`);
-    resources = composition_gpu(canvas, renderer.opened);
+    await open_resources(renderer);
+    require_live();
+
+    if (!resources) throw new Error("The page GPU is unavailable.");
+
+    paused = false;
   } catch (error) {
     dispose();
     throw error;
@@ -188,12 +197,12 @@ export async function create_compositor(
   async function draw(frame_time, frame_ms, quality) {
     current_request = pending;
     pending = null;
-    const now = current_request?.now ?? (rebuild && !client.continues ? last_time : undefined) ?? frame_time;
-    rebuild = false;
+    const now = current_request?.now ?? frame_time;
     const renderer = lifecycle.renderer;
     rendering = true;
     try {
-      resources ??= composition_gpu(canvas, renderer.opened);
+      if (!resources) await while_owned(() => open_resources(renderer));
+
       const current = resources;
       const {
         width = canvas.clientWidth || canvas.width,
@@ -212,19 +221,22 @@ export async function create_compositor(
       ]);
       if (!plan.dynamic && next_signature === signature) {
         current_request?.resolve(false);
-        return false;
+        current_request = null;
+        return;
       }
       for (const input of plan.build) {
         require_live();
         if (input.disposed) throw new Error("A composition input was disposed before build.");
-        await while_owned(async () => {
+        await while_owned(() => validated(renderer.gpu, async () => {
           const prepared = await current.prepare(input);
+
           if (input.disposed || disposed || current !== resources) {
             dispose_input(prepared);
             throw new Error("Composition ownership changed during preparation.");
           }
+
           states.set(input, prepared);
-        });
+        }));
       }
       for (const { input } of plan.ordered) {
         require_live();
@@ -240,29 +252,31 @@ export async function create_compositor(
       }
       current.assert_live();
       require_live();
-      current.resize(plan, size, max_pixels, limit);
-      budget.drawn(client, frame_time, frame_ms, width * height * full_density ** 2, quality.scale);
-      counts.passes += current.present(
-        Math.max(1, Math.floor(width * full_density)),
-        Math.max(1, Math.floor(height * full_density)),
-        () => draw_composition(current, plan, size, density, {
-          now, level: LEVELS.indexOf(quality), renderer, item: client, frame_time,
-        }),
-      );
+      const passes = await while_owned(() => validated(renderer.gpu, () => {
+        current.resize(plan, size, max_pixels, limit);
+        budget.drawn(client, frame_time, frame_ms, width * height * full_density ** 2, quality.scale);
+
+        return current.present(
+          Math.max(1, Math.floor(width * full_density)),
+          Math.max(1, Math.floor(height * full_density)),
+          () => draw_composition(current, plan, size, density, {
+            now, level: LEVELS.indexOf(quality), renderer, item: client, frame_time,
+          }),
+        );
+      }));
+
+      // Settle this submission before the next composition or text atlas
+      // can inherit its validation error. Loss and disposal stop the wait.
+      await while_owned(() => renderer.gpu.settled());
+      current.assert_live();
+      require_live();
+      counts.passes += passes;
       counts.frames++;
       signature = next_signature;
-      last_time = now;
       current_request?.resolve(true);
-      return true;
-    } catch (error) {
-      // A bad application draw does not mean the shared device was lost.
-      if (current_request) current_request.reject(error);
-      else if (!disposed && resources) console.error("[Folly scene] Draw failed.", error);
-      if (renderer === lifecycle.renderer) paused = true;
-      return false;
+      current_request = null;
     } finally {
       interrupt = null;
-      current_request = null;
       rendering = false;
       for (const state of retired.splice(0)) dispose_input(state);
       if (disposed) release();

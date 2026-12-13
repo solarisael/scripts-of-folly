@@ -1,3 +1,5 @@
+import { gpu_lifecycle } from "../gpu/admission.js";
+
 // Page transitions: one ring of ink grows from the link the reader clicked,
 // and the new page shows inside the ring. The View Transitions API keeps a
 // picture of the old page; the ring clips the live new page over it.
@@ -143,6 +145,7 @@ export function create_page_transition({
     colors_of(document_value.body ?? document_value.documentElement),
 } = {}) {
   const view = document_value.defaultView;
+  const frames = gpu_lifecycle(document_value);
   const root = document_value.documentElement;
   const motion = view.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -351,7 +354,7 @@ export function create_page_transition({
       draw(ring, drop_at(ring, elapsed));
 
       if (elapsed < DROP_MS || ring.painter) {
-        drop.frame = view.requestAnimationFrame(step);
+        drop.frame = frames.requestFrame(step);
       }
     };
     step();
@@ -361,7 +364,7 @@ export function create_page_transition({
   const stop_drop = (drop) => {
     if (!drop) return;
     drop.drawing = false;
-    view.cancelAnimationFrame(drop.frame);
+    frames.cancelFrame(drop.frame);
   };
 
   const end_lead = () => {
@@ -375,7 +378,7 @@ export function create_page_transition({
   const release = (running) => {
     if (!running || current !== running) return;
 
-    view.cancelAnimationFrame(running.frame);
+    frames.cancelFrame(running.frame);
     stop_drop(running.drop);
     current = null;
     clean_up();
@@ -449,7 +452,7 @@ export function create_page_transition({
       set_clip(clip_at(frame.x, frame.y, frame.radius));
       draw(ring, frame);
 
-      if (elapsed < ring_ms) running.frame = view.requestAnimationFrame(step);
+      if (elapsed < ring_ms) running.frame = frames.requestFrame(step);
     };
 
     step();

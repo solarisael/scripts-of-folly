@@ -261,7 +261,7 @@ export const DataTexture = (gpu, { size, label }) => {
       }
       words.set(source);
       words.fill(0, source.length);
-      gpu.gpu.queue.writeTexture(
+      (gpu.queue ?? gpu.gpu.queue).writeTexture(
         { texture: texture.gpu },
         floats,
         { bytesPerRow: DATA_TEXTURE_WIDTH * 16, rowsPerImage: rows },
