@@ -51,7 +51,12 @@ function frame_queue(doc) {
   }
 
   function requestFrame(callback) {
-    if (scheduled === null) scheduled = view().requestAnimationFrame(tick);
+    if (scheduled === null) {
+      const frame = view().requestAnimationFrame((time) => {
+        if (scheduled === frame) tick(time);
+      });
+      scheduled = frame;
+    }
 
     callbacks.set(++next, callback);
 
