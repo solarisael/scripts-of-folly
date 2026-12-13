@@ -7,9 +7,12 @@ import { create_fence_meter } from "./fence_meter.js";
 import { validated } from "./shared.js";
 import text_shader from "./wgsl.generated.js";
 import { FRAG, VERT } from "./glsl.generated.js";
+import whisper_shader from "./whisper/wgsl.generated.js";
+import { FRAG as whisper_frag, VERT as whisper_vert } from "./whisper/glsl.generated.js";
 import { shader_module } from "../webgl2/shader_module.js";
 
 const SHADER = shader_module(text_shader, { frag: FRAG, vert: VERT });
+const WHISPER = shader_module(whisper_shader, { frag: whisper_frag, vert: whisper_vert });
 
 const ZERO = Object.freeze([0, 0, 0, 0]);
 
@@ -245,31 +248,32 @@ export async function create_gpu_backend(
   // item needs its own draw only while it lives. So a disposed handle gives
   // its draw back, and the next capture takes it.
   const MAX_IDLE_DRAWS = 32;
-  const idle_draws = new Map();
-  const make_draw = (kind) =>
+  const general = { shader: SHADER, idle: [] };
+  const whisper = { shader: WHISPER, idle: [] };
+  let last_text_pool;
+  const full = () => general.idle.length + whisper.idle.length >= MAX_IDLE_DRAWS;
+  const make_draw = (pool, kind) =>
     api.draw(gpu, {
       label: `folly-vgpu.${kind}`,
-      shader: SHADER,
+      shader: pool.shader,
       vertices: 6,
       blend: "alpha",
       depth: false,
     });
-  const take_draw = (kind) => idle_draws.get(kind)?.pop() ?? make_draw(kind);
-  const give_draw = (kind, drawable) => {
-    let idle = idle_draws.get(kind);
-    if (!idle) idle_draws.set(kind, (idle = []));
-    if (disposed || idle.length >= MAX_IDLE_DRAWS) drawable.dispose?.();
-    else idle.push(drawable);
+  const give_draw = (pool, drawable) => {
+    if (disposed || full()) drawable.dispose?.();
+    else pool.idle.push(drawable);
   };
-  // Makes one spare draw for text effects when there is none. A host calls
-  // this while the page is idle, so that a new capture does not wait for it.
+  // Warm the last text program only. A Whisper page never needs a general draw.
   const warm = async () => {
-    if (disposed || !is_alive() || idle_draws.get("text")?.length) return;
+    const pool = last_text_pool;
+
+    if (!pool || !alive() || pool.idle.length || full()) return;
 
     let spare;
     try {
-      await validated(gpu, () => { spare = make_draw("text"); });
-      give_draw("text", spare);
+      await validated(gpu, () => { spare = make_draw(pool, "text"); });
+      give_draw(pool, spare);
     } catch (error) {
       spare?.dispose?.();
       throw error;
@@ -337,6 +341,8 @@ export async function create_gpu_backend(
     const width = Math.max(1, finite(captured.width, texture_width));
     const height = Math.max(1, finite(captured.height, texture_height));
     const { soft_canvas } = captured;
+    const pool = kind === "text" && effect_names.length === 1 && effect_names[0] === "whisper"
+      ? whisper : general;
     let texture, soft_texture, drawable;
 
     // Compilation needs the draw and target format, not the glyph upload.
@@ -362,7 +368,7 @@ export async function create_gpu_backend(
         });
         const base_color = parameter_sets.find((values) => values?.base_color)
           ?.base_color ?? captured.base_color;
-        drawable = take_draw(kind);
+        drawable = pool.idle.pop() ?? make_draw(pool, kind);
         drawable.set({
           glyph: texture,
           soft_glyph: soft_texture,
@@ -375,8 +381,7 @@ export async function create_gpu_backend(
           ],
           base: [...color(base_color, [1, 1, 1]), 1],
           ...pack_effects(kind === "transition" ? [] : effect_names, parameter_sets),
-          transition: ZERO,
-          travel: ZERO,
+          ...(pool === general && { transition: ZERO, travel: ZERO }),
         });
         copy_capture(gpu, texture, soft_texture, captured, texture_width, texture_height);
       }, webgpu ? compile_and_settle : undefined);
@@ -415,11 +420,12 @@ export async function create_gpu_backend(
         texture.dispose();
         if (soft_texture !== texture) soft_texture.dispose();
 
-        if (reuse) give_draw(kind, drawable);
+        if (reuse) give_draw(pool, drawable);
         else drawable.dispose?.();
       },
     };
     handles.add(handle);
+    if (kind === "text") last_text_pool = pool;
 
     return handle;
   };
@@ -525,8 +531,9 @@ export async function create_gpu_backend(
     disposed = true;
     for (const handle of handles) handle.dispose();
     handles.clear();
-    for (const idle of idle_draws.values()) {
-      for (const drawable of idle.splice(0)) drawable.dispose?.();
+    for (const { idle } of [general, whisper]) {
+      for (const drawable of idle) drawable.dispose?.();
+      idle.length = 0;
     }
     unsubscribe_timer();
     meter?.dispose();

@@ -5,9 +5,9 @@
 //   bun scripts/build_glsl.js --check  fail when a committed file drifted
 // Needs naga-cli 30.0.1 on PATH: cargo install naga-cli --version 30.0.1
 
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepared_module } from "./prepared_shader.js";
 
@@ -15,14 +15,24 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const check_only = process.argv.includes("--check");
 
 // Each shader: the module and export that hold its WGSL, and the generated
-// modules the legs import.
-const SHADERS = [
+// modules the legs import. ./check_text_shader.js validates the text programs.
+export const TEXT_SHADERS = [
   {
     source: "src/gpu/wgsl.js",
     name: "WGSL_SOURCE",
     shader: "src/gpu/wgsl.generated.js",
     glsl: "src/gpu/glsl.generated.js",
   },
+  {
+    source: "src/gpu/wgsl.js",
+    name: "WHISPER_WGSL_SOURCE",
+    shader: "src/gpu/whisper/wgsl.generated.js",
+    glsl: "src/gpu/whisper/glsl.generated.js",
+  },
+];
+
+const SHADERS = [
+  ...TEXT_SHADERS,
   {
     source: "src/vision/wgsl.js",
     name: "BANNER_WGSL",
@@ -69,10 +79,16 @@ const run_naga = async (input, output, entry_point) => {
   return (await readFile(output, "utf8")).replace(/\r\n/g, "\n");
 };
 
-const translate = async ({ source, name }, scratch) => {
+export const shader_wgsl = async ({ source, name }) => {
   const module = await import(join(root, source));
   const wgsl = module[name];
   if (typeof wgsl !== "string") throw new Error(`${source} has no ${name}.`);
+  return wgsl;
+};
+
+const translate = async (shader, scratch) => {
+  const { source, name } = shader;
+  const wgsl = await shader_wgsl(shader);
   const input = join(scratch, `${name}.wgsl`);
   await writeFile(input, wgsl);
   const frag = await run_naga(input, join(scratch, `${name}.frag`), "fs_main");
@@ -89,32 +105,35 @@ const translate = async ({ source, name }, scratch) => {
   };
 };
 
-const scratch = await mkdtemp(join(tmpdir(), "folly-glsl-"));
-try {
-  const stale = [];
-  for (const shader of SHADERS) {
-    const generated = await translate(shader, scratch);
-    for (const kind of ["shader", "glsl"]) {
-      const path = join(root, shader[kind]);
-      if (!check_only) {
-        await writeFile(path, generated[kind]);
-        console.log(`wrote ${shader[kind]}`);
-        continue;
-      }
-      const committed = await readFile(path, "utf8").catch(() => null);
-      if (committed?.replace(/\r\n/g, "\n") !== generated[kind]) {
-        stale.push(shader[kind]);
+if (import.meta.main) {
+  const scratch = await mkdtemp(join(tmpdir(), "folly-glsl-"));
+  try {
+    const stale = [];
+    for (const shader of SHADERS) {
+      const generated = await translate(shader, scratch);
+      for (const kind of ["shader", "glsl"]) {
+        const path = join(root, shader[kind]);
+        if (!check_only) {
+          await mkdir(dirname(path), { recursive: true });
+          await writeFile(path, generated[kind]);
+          console.log(`wrote ${shader[kind]}`);
+          continue;
+        }
+        const committed = await readFile(path, "utf8").catch(() => null);
+        if (committed?.replace(/\r\n/g, "\n") !== generated[kind]) {
+          stale.push(shader[kind]);
+        }
       }
     }
+    if (stale.length) {
+      console.error(
+        `A generated shader drifted from its WGSL; run bun run glsl:build.\n${stale.join("\n")}`,
+      );
+      process.exitCode = 1;
+    } else if (check_only) {
+      console.log(`glsl and prepared shaders ok (${SHADERS.length} shaders)`);
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
   }
-  if (stale.length) {
-    console.error(
-      `A generated shader drifted from its WGSL; run bun run glsl:build.\n${stale.join("\n")}`,
-    );
-    process.exitCode = 1;
-  } else if (check_only) {
-    console.log(`glsl and prepared shaders ok (${SHADERS.length} shaders)`);
-  }
-} finally {
-  await rm(scratch, { recursive: true, force: true });
 }
