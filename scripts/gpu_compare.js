@@ -185,11 +185,12 @@ const STEPS = [
   "after_dispose",
 ];
 
-async function open(name, reduced) {
+async function open(name, reduced, on_page_error) {
   const page = await browser.newPage();
   const logs = [];
+
   page.on("console", (message) => logs.push(message.text()));
-  page.on("pageerror", (error) => logs.push(`PAGEERROR ${error.message}`));
+  page.on("pageerror", on_page_error ?? ((error) => logs.push(`PAGEERROR ${error.message}`)));
   await page.setViewport({ width: 900, height: 700, deviceScaleFactor: 1 });
   await page.emulateMediaFeatures([
     {
@@ -219,8 +220,13 @@ const warnings = (logs) =>
   logs.filter((line) => /error|warn|unavailable/i.test(line)).slice(0, 4);
 
 async function run_steps(name, reduced) {
-  const { page, logs } = await open(name, reduced);
+  let page_error = false;
+  const { page, logs } = await open(name, reduced, (error) => {
+    page_error = true;
+    console.error(`  ${name} PAGEERROR`, error);
+  });
   const steps = {};
+
   for (const step of STEPS) {
     steps[step] = await page.evaluate(
       (step_name, ms) => window.__step(step_name, ms),
@@ -228,8 +234,10 @@ async function run_steps(name, reduced) {
       settle,
     );
   }
+
   await page.close();
-  return { steps, logs };
+
+  return { steps, logs, page_error };
 }
 
 // With motion the pictures and the copy count depend on the clock.
@@ -249,9 +257,10 @@ async function compare_steps(reduced) {
   const left = comparable(old_run.steps, reduced);
   const right = comparable(new_run.steps, reduced);
   const same = JSON.stringify(left) === JSON.stringify(right);
-  console.log(
-    `${reduced ? "reduced motion" : "full motion"}: ${same ? "identical" : "DIFFERENT"}`,
-  );
+  const page_error = old_run.page_error || new_run.page_error;
+  const motion = reduced ? "reduced motion" : "full motion";
+
+  console.log(`${motion}: ${same ? "identical" : "DIFFERENT"}${page_error ? " (FAILED: page error)" : ""}`);
   for (const step of ["initial", "lose_gpu", "refresh_api", "dispose_api"]) {
     const brief = ({ steps }) =>
       `${steps[step].renderer}, ${steps[step].presenters} effects`;
@@ -269,10 +278,12 @@ async function compare_steps(reduced) {
     ["before", old_run],
     ["after", new_run],
   ]) {
-    if (warnings(run.logs).length)
-      console.log(`  ${name} console:`, warnings(run.logs));
+    const messages = warnings(run.logs);
+
+    if (messages.length) console.log(`  ${name} console:`, messages);
   }
-  return same;
+
+  return same && !page_error;
 }
 
 async function count_stale(name) {
