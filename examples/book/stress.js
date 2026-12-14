@@ -1,3 +1,4 @@
+import { graphics_enabled } from "./graphics.js";
 import { mount_reader } from "../../src/book/reader.js";
 import { NATIVE_TEXT_EFFECTS } from "../../src/gpu/registry.js";
 import { text_fx_text_class_for } from "../../src/js/contract.js";
@@ -10,7 +11,7 @@ const loads = panel.querySelector("fieldset");
 const burst = by_id("burst");
 const stop = by_id("stop");
 const params = new URLSearchParams(location.search);
-const gpu = params.get("gpu") !== "off";
+const gpu = graphics_enabled();
 const effect = by_id("effect");
 const motion = matchMedia("(prefers-reduced-motion: reduce)");
 const buttons = [...loads.querySelectorAll("button")];

@@ -1,3 +1,4 @@
+import { graphics_enabled } from "./graphics.js";
 import { mount_reader } from "../../src/book/reader.js";
 
 const root = document.querySelector("main");
@@ -63,7 +64,7 @@ try {
   const save = bookmark(reader, book.id);
   const total = book.chapters.reduce((count, chapter) => count + chapter.passages.length, 0);
   const number = (index) => { folio.textContent = `${index + 1} / ${total}`; };
-  const gpu = new URLSearchParams(location.search).get("gpu") !== "off";
+  const gpu = graphics_enabled();
 
   root.replaceChildren();
   number(JSON.parse(reader.current()).index);

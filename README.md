@@ -27,6 +27,8 @@ Touch the water. Break the seal. Close the page, open it again and return to the
 The question now whispers. The browser keeps your place and discoveries on this device.
 If the reader cannot use a bookmark, it leaves the bookmark unchanged.
 Add `?gpu=off` to use native text only.
+To share a tab preference, set `data-gpu-off-key` on the `html` element of both pages.
+The reader stores `1` under this key in session storage. Add `?gpu=auto` to remove it.
 Run `CHROME_PATH=/path/to/chromium bun run book:check` to check both modes with the sample.
 Set `BOOK_BACKEND` to `webgpu` or `webgl2` for a hardware check on Linux.
 Set `BOOK_URL` to a published sample URL with a final slash to check that release.
