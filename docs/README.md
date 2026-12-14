@@ -47,6 +47,15 @@ The book host builds fresh elements from a passage. Both paths use the same brow
 A discovery changes the book state. A ripple changes the image for a short time. A route change replaces content in a document.
 These events have different owners. For example, a GPU failure must not erase a discovery.
 
+## Proposed extensions
+
+These designs are separate from the release guides. The current parser does not accept the proposed syntax.
+
+- [Ordered effects](ordered-effects.md): distinguish effects on one material from filters that take the previous image as input.
+- [Narrative model](narrative-model.md): separate story time, reading order, viewpoint and the history of a discovery.
+
+Folly defines how a manuscript resolves into a view. The editor owns the writing tools. The host owns accounts, sharing and protected delivery.
+
 ## Design history
 
 The [book and renderer plan](next_plan.md) and the [scene planes plan](scene_planes_plan.md) record proposals and alternatives.
