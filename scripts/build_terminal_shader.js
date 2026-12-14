@@ -28,11 +28,13 @@ const [exit_code, stdout, stderr] = await Promise.all([
   new Response(check.stdout).text(),
   new Response(check.stderr).text(),
 ]);
+
 if (exit_code !== 0) {
   throw new Error(stderr || stdout || "VGPU shader compilation failed.");
 }
 
 const result = JSON.parse(stdout);
+
 if (typeof result.wgsl !== "string" || !result.wgsl) {
   throw new Error("VGPU did not return resolved Terminal WGSL.");
 }
@@ -56,9 +58,8 @@ if (!check_only) {
     text
       .replace(/_vgsl_[0-9a-f]{8,16}__/g, "_vgsl__")
       .replace(/"sourceChecksum": "[^"]*"/, "");
-  const committed = await Bun.file(module_path)
-    .text()
-    .catch(() => "");
+  const committed = await Bun.file(module_path).text();
+
   if (comparable(committed) !== comparable(module_source)) {
     console.error(
       "terminal_shader.js drifted from terminal.wgsl; run bun run build:terminal-shader.",

@@ -22,6 +22,7 @@ for (const input of inputs) {
     .cwd(root)
     .quiet()
     .json();
+
   chapters.push(chapter);
 }
 
@@ -41,7 +42,9 @@ await Bun.build({
   outdir,
   minify: true,
   splitting: true,
+  throw: true,
 });
+
 for (const name of ["index.html", "stress.html"]) {
   await copyFile(join(example, name), join(outdir, name));
 }
@@ -50,5 +53,6 @@ const files = chapters.map((_, i) => i === 0 ? "chapter.json" : `chapter-${i + 1
 for (const [index, file] of files.entries()) {
   await Bun.write(join(outdir, file), JSON.stringify(chapters[index]));
 }
+
 await Bun.write(join(outdir, "book.json"), JSON.stringify({ version: book.version, id, chapters: files }));
 console.log(`Wrote ${outdir}`);

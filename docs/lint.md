@@ -10,7 +10,27 @@ bun test
 bun run glsl:check
 ```
 
-The last command needs naga-cli 30.0.1 on `PATH`. CI runs the same checks.
+The last command needs naga-cli 30.0.1 on `PATH`.
+
+## Shader and book checks
+
+[CI](../.github/workflows/glsl.yml) also validates the text and terminal shaders on Mesa's software Vulkan device.
+Both commands need a WebGPU device. The terminal check compares the generated module with `terminal.wgsl`.
+Run `bun run build:terminal-shader` to regenerate it after a shader change.
+
+```sh
+bun run check:text-shader
+bun run check:terminal-shader
+cargo test --locked --workspace
+bun run book:build
+CHROME_PATH="$(command -v google-chrome)" bun run book:check
+```
+
+Install the [book build tools](writing.md#build-the-sample) first, including the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.121.
+Use the path to your Chromium executable if it isn't named `google-chrome`.
+The browser walks the packaged sample with native text and software WebGL2, restores a discovery and turns back during a water download.
+See [performance and verification](performance.md) for hardware runs and the separate GPU replay.
+The ordinary replay fails on an uncaught page error in either tree, even if its snapshots match.
 
 ## What the rules check
 

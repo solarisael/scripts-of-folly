@@ -14,6 +14,8 @@ permissions:
 jobs:
   glsl:
     runs-on: ubuntu-latest
+    env:
+      WASM_BINDGEN_VERSION: 0.2.121
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
@@ -29,19 +31,31 @@ jobs:
         run: bun run lint
       - name: Check WGSL modules for bindings
         run: bun run wgsl:check
-      - name: Validate text shader entries with software Vulkan
+      - name: Validate text and terminal shaders with software Vulkan
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers
           export XDG_RUNTIME_DIR="$RUNNER_TEMP"
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           bun run check:text-shader
+          bun run check:terminal-shader
       - name: Test the compiler and reader
         run: cargo test --locked --workspace
-      - name: Build the WebAssembly runtime
+      - name: Cache wasm-bindgen
+        id: wasm-bindgen-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-${{ env.WASM_BINDGEN_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install wasm-bindgen
+        if: steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
+      - name: Package the WebAssembly runtime and sample book
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo build --locked -p folly-runtime --target wasm32-unknown-unknown
+          bun run book:build
+      - name: Check the sample book in Chrome with software WebGL2
+        run: CHROME_PATH="$(command -v google-chrome)" bun run book:check
       - name: Run tests
         run: bun test
       - name: Cache naga-cli

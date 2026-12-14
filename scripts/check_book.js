@@ -41,6 +41,13 @@ async function pixels(page, count) {
   }, {}, ink, count);
 }
 
+function collect_errors(page, errors) {
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+}
+
 async function play(browser, gpu) {
   const context = await browser.createBrowserContext();
   const errors = [];
@@ -52,10 +59,7 @@ async function play(browser, gpu) {
     page.on("request", (request) => {
       if (request.url().endsWith("/water.bin")) banks++;
     });
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (message) => {
-      if (message.type() === "error") errors.push(message.text());
-    });
+    collect_errors(page, errors);
     await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
     await page.goto(new URL(gpu ? "" : "?gpu=off", url).href);
     await page.waitForSelector(`[data-passage-id="${id}"]`);
@@ -73,7 +77,7 @@ async function play(browser, gpu) {
       await pixels(page, 1);
       const actual = await page.$eval(".folly-gpu-canvas", (canvas) => canvas.dataset.follyRenderer);
 
-      if (backend) assert.equal(actual, backend);
+      assert.equal(actual, backend || "webgl2");
       console.log(`Reader opened ${actual}`);
     }
 
@@ -130,22 +134,37 @@ async function play(browser, gpu) {
 
 async function delayed_bank(browser) {
   const page = await browser.newPage();
+  const errors = [];
+  const is_bank = (request) => request.url().endsWith("/water.bin");
+
   page.setDefaultTimeout(15000);
+  collect_errors(page, errors);
   await page.setRequestInterception(true);
   page.on("request", (request) => {
-    if (!request.url().endsWith("/water.bin")) void request.continue();
+    if (!is_bank(request)) void request.continue();
   });
   await page.goto(String(url));
   await page.waitForSelector(next);
-  const held = page.waitForRequest((request) => request.url().endsWith("/water.bin"));
-  await page.click(next);
-  const request = await held;
+
+  const [request] = await Promise.all([page.waitForRequest(is_bank), page.click(next)]);
   await page.click(previous);
+  await page.waitForSelector('[data-passage-id="shore"]');
   assert.equal(await page.$("article .sol__text_fx_drown"), null);
+
+  // The shore can draw before the download ends. Wait for the browser to
+  // finish the response body, not just release the intercepted request.
   await request.continue();
+  await page.waitForFunction((bank) => {
+    const [entry] = performance.getEntriesByName(bank, "resource");
+
+    return entry?.responseStatus === 200 && entry.decodedBodySize > 0;
+  }, {}, request.url());
+
   await pixels(page, 1);
   assert.equal(await page.$eval(ink, (node) => node.parentElement.textContent), "stay.");
+  assert.equal(await page.$("article .sol__text_fx_drown"), null);
   await page.close();
+  assert.deepEqual(errors, []);
   console.log("Turn during water download OK");
 }
 
@@ -156,7 +175,10 @@ try {
     args: backend ? [
       "--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native",
       backend === "webgpu" ? "--enable-unsafe-webgpu" : "--disable-features=WebGPUService",
-    ] : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"],
+    ] : [
+      "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+      "--ignore-gpu-blocklist", "--disable-features=WebGPUService",
+    ],
   });
   await play(browser, false);
   await play(browser, true);
