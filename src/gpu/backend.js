@@ -23,6 +23,7 @@ function finite(value, fallback = 0) {
 
 function color(value, fallback = [0, 0, 0]) {
   if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return fallback;
+
   return [finite(value[0]), finite(value[1]), finite(value[2])];
 }
 
@@ -37,6 +38,7 @@ function physical_size(canvas, captured) {
     1,
     Math.round(source_height || finite(captured?.height, 1)),
   );
+
   return [width, height];
 }
 
@@ -70,9 +72,7 @@ function pack_effects(effect_names, parameter_sets) {
 
 function update_values(handle, entry, clock, now) {
   const { values, drawable } = handle;
-  const { rect, clip } = values;
-
-  const { ripple } = values;
+  const { rect, clip, ripple } = values;
   const drop = handle.water?.drop;
   const update_wave = drop || ripple?.[3];
 
@@ -97,6 +97,7 @@ function update_values(handle, entry, clock, now) {
     clip[2] === entry.clip.right && clip[3] === entry.clip.bottom
   ) {
     drawable.set(update_wave ? handle.wave_clock : clock);
+
     return;
   }
 
@@ -153,12 +154,14 @@ export async function create_gpu_backend(
   } = {},
 ) {
   const { kind: backend_kind, api, gpu } = opened;
+
   if (!canvas || typeof canvas.getContext !== "function") {
     gpu.dispose();
     throw new Error("GPU backend requires a canvas");
   }
   if (!is_alive()) {
     gpu.dispose();
+
     return null;
   }
 
@@ -210,8 +213,10 @@ export async function create_gpu_backend(
     // A validation error belongs to the submitting effect. Only device
     // loss invalidates every surface on the page.
     const lost = gpu.lost ?? gpu.gpu?.lost;
+
     lost?.then((reason) => {
       device_lost = true;
+
       if (!disposed) on_lost(reason);
     });
   } catch (error) {
@@ -225,6 +230,7 @@ export async function create_gpu_backend(
   let timer = null;
   let unsubscribe_timer = () => {};
   let next_span_id = 0;
+
   if (
     budget &&
     webgpu &&
@@ -239,34 +245,42 @@ export async function create_gpu_backend(
       timer = null;
     }
   }
+
   const meter = budget && backend_kind === "webgl2" && gpu.gl?.fenceSync
     ? create_fence_meter(gpu.gl, budget) : null;
+
   budget?.backend_opened({ timestamps: Boolean(timer), fences: Boolean(meter) });
+
   const span_of = (handle, pass = 0) => {
     if (budget?.source !== "timestamps") return undefined;
+
     if (!handle.spans) {
       handle.span_name = `fx${++next_span_id}`;
       handle.spans = [];
     }
+
     return handle.spans[pass] ??= timer.span(`${handle.span_name}/${pass}`);
   };
+
   const submit = (frame_time, encode) => {
     const fences = budget?.source === "fences";
     const start = fences ? performance.now() : 0;
+
     api.frame(gpu, encode);
+
     if (fences) meter.submitted(frame_time, start);
   };
 
-  // A draw costs main-thread work when it is made (vgpu 0.5 parsed this shader
-  // then, about 20 ms; the prepared shader of vgpu 0.6 spares the parse). An
-  // item needs its own draw only while it lives. So a disposed handle gives
-  // its draw back, and the next capture takes it.
+  // Captures can reuse draws of the same shader once their handles retire.
+  // Bound the idle draws across all shaders, not per pool.
   const MAX_IDLE_DRAWS = 32;
   const pools = new Map();
   let last_text_pool;
   let bank;
   let spare_count = 0;
+
   const full = () => spare_count >= MAX_IDLE_DRAWS;
+
   const make_draw = (pool, kind) =>
     api.draw(gpu, {
       label: `folly-vgpu.${kind}`,
@@ -275,6 +289,7 @@ export async function create_gpu_backend(
       blend: "alpha",
       depth: false,
     });
+
   const give_draw = (pool, drawable) => {
     if (disposed || full()) drawable.dispose?.();
     else {
@@ -282,6 +297,7 @@ export async function create_gpu_backend(
       spare_count++;
     }
   };
+
   // Warm the last text program only. A Whisper page never needs a general draw.
   const warm = async () => {
     const pool = last_text_pool;
@@ -289,6 +305,7 @@ export async function create_gpu_backend(
     if (!pool || !alive() || pool.idle.length || full()) return;
 
     let spare;
+
     try {
       await validated(gpu, () => { spare = make_draw(pool, "text"); });
       give_draw(pool, spare);
@@ -369,9 +386,20 @@ export async function create_gpu_backend(
     }
 
     if (!pool.shader) {
-      pool.shader = await pool.loading;
+      let shader;
+
+      try {
+        shader = await pool.loading;
+      } catch (error) {
+        // A later waiter must not evict a replacement for the failed load.
+        if (pools.get(key) === pool) pools.delete(key);
+
+        throw error;
+      }
 
       if (!alive()) throw new Error("Shader load became stale");
+
+      pool.shader = shader;
     }
 
     let field;
@@ -406,12 +434,15 @@ export async function create_gpu_backend(
           addressModeV: "clamp-to-edge",
           addressModeW: "clamp-to-edge",
         });
+
         const base_color = parameter_sets.find((values) => values?.base_color)
           ?.base_color ?? captured.base_color;
+
         if (pool.idle.length) {
           drawable = pool.idle.pop();
           spare_count--;
         } else drawable = make_draw(pool, kind);
+
         drawable.set({
           glyph: texture,
           soft_glyph: soft_texture,
@@ -435,7 +466,9 @@ export async function create_gpu_backend(
       if (!alive()) throw new Error("vgpu prepare became stale");
     } catch (error) {
       texture?.dispose();
+
       if (soft_texture !== texture) soft_texture?.dispose();
+
       drawable?.dispose?.();
       throw error;
     }
@@ -462,12 +495,14 @@ export async function create_gpu_backend(
         if (!handles.delete(this)) return;
 
         texture.dispose();
+
         if (soft_texture !== texture) soft_texture.dispose();
 
         if (reuse) give_draw(pool, drawable);
         else drawable.dispose?.();
       },
     };
+
     if (field) {
       values.ripple = new Float32Array(4);
       handle.water = water;
@@ -475,6 +510,7 @@ export async function create_gpu_backend(
     }
 
     handles.add(handle);
+
     if (kind === "text") last_text_pool = pool;
 
     return handle;
@@ -504,7 +540,9 @@ export async function create_gpu_backend(
     frame[1] = area.height / current_density;
     frame[2] = finite(time_seconds);
     frame[3] = current_dpr;
+
     if (direct) tiles = entries;
+
     submit(frame_time, (current_frame) => {
       const options = { target: canvas_surface, clear: ZERO, viewport: area };
 
@@ -516,10 +554,12 @@ export async function create_gpu_backend(
             draw_entry(pass, entry, frame_time);
           }
         });
+
         return;
       }
 
       let first = true;
+
       for (const entry of entries) {
         if (!handles.has(entry?.handle)) continue;
 
@@ -578,13 +618,17 @@ export async function create_gpu_backend(
 
   const dispose = () => {
     if (disposed) return;
+
     disposed = true;
+
     for (const handle of handles) handle.dispose();
-    handles.clear();
+
     bank?.dispose();
+
     for (const { idle } of pools.values()) {
       for (const drawable of idle) drawable.dispose?.();
     }
+
     pools.clear();
     unsubscribe_timer();
     meter?.dispose();

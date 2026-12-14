@@ -6,7 +6,7 @@ const WIDTH = 512;
 const HEIGHT = 2048;
 
 export function water_bank(gpu) {
-  const pending = new Map();
+  const uploads = new Map();
   const abort = new AbortController();
 
   async function upload(url) {
@@ -20,6 +20,7 @@ export function water_bank(gpu) {
     abort.signal.throwIfAborted();
 
     let texture;
+
     try {
       await validated(gpu, () => {
         texture = gpu.device.createTexture({
@@ -30,6 +31,7 @@ export function water_bank(gpu) {
           { texture: texture.gpu }, bytes, { bytesPerRow: WIDTH * 4 }, [WIDTH, HEIGHT],
         );
       });
+
       abort.signal.throwIfAborted();
 
       return texture;
@@ -41,14 +43,26 @@ export function water_bank(gpu) {
 
   return {
     load(url) {
-      if (!pending.has(url)) pending.set(url, upload(url));
+      if (abort.signal.aborted) return Promise.reject(abort.signal.reason);
 
-      return pending.get(url);
+      const cached = uploads.get(url);
+
+      if (cached) return cached;
+
+      const loading = upload(url).catch((error) => {
+        if (uploads.get(url) === loading) uploads.delete(url);
+
+        throw error;
+      });
+      uploads.set(url, loading);
+
+      return loading;
     },
+
     dispose() {
       abort.abort();
       // The shared GPU lease releases its textures, including pending uploads.
-      pending.clear();
+      uploads.clear();
     },
   };
 }
