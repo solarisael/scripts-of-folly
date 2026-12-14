@@ -13,7 +13,7 @@ const scratch = await mkdtemp(join(tmpdir(), "folly-text-shader-"));
 try {
   for (const shader of TEXT_SHADERS) {
     const wgsl = await shader_wgsl(shader);
-    const shader_path = join(scratch, `${shader.name}.wgsl`);
+    const shader_path = join(scratch, `${shader.key}.wgsl`);
     await writeFile(shader_path, wgsl);
     const check = Bun.spawn(
       ["bunx", "vgpu", "check", shader_path, "--require-validation"],
@@ -24,12 +24,14 @@ try {
       new Response(check.stdout).text(),
       new Response(check.stderr).text(),
     ]);
+
     if (exit_code !== 0) {
       throw new Error(
-        `${shader.name}: ${stderr || stdout || "VGPU text shader validation failed."}`,
+        `${shader.key}: ${stderr || stdout || "VGPU text shader validation failed."}`,
       );
     }
-    console.log(`text shader ${shader.name} ok (${wgsl.length} chars)`);
+
+    console.log(`text shader ${shader.key} ok (${wgsl.length} chars)`);
   }
 } finally {
   await rm(scratch, { recursive: true, force: true });

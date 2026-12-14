@@ -1,26 +1,17 @@
-// The text-effect backend. It runs on whichever gpu it gets: vgpu on WebGPU,
-// or the WebGL2 leg in ../webgl2/. Both legs run the same WGSL: vgpu runs it
-// prepared from ./wgsl.generated.js, and the WebGL2 leg runs its naga GLSL
-// from ./glsl.generated.js.
 import { EFFECT_SLOTS, EFFECT_SLOT_COUNT } from "./effect_slots.js";
 import { create_fence_meter } from "./fence_meter.js";
 import { validated } from "./shared.js";
-import text_shader from "./wgsl.generated.js";
-import { FRAG, VERT } from "./glsl.generated.js";
-import whisper_shader from "./whisper/wgsl.generated.js";
-import { FRAG as whisper_frag, VERT as whisper_vert } from "./whisper/glsl.generated.js";
-import drown_shader from "./drown/wgsl.generated.js";
-import { FRAG as drown_frag, VERT as drown_vert } from "./drown/glsl.generated.js";
-import water_shader from "./water/wgsl.generated.js";
-import { FRAG as water_frag, VERT as water_vert } from "./water/glsl.generated.js";
+import { load_text_shader } from "./text_shaders.generated.js";
 import { water_bank } from "./water_bank.js";
-import { shader_module } from "../webgl2/shader_module.js";
 
-const SHADER = shader_module(text_shader, { frag: FRAG, vert: VERT });
-const WHISPER = shader_module(whisper_shader, { frag: whisper_frag, vert: whisper_vert });
+function program_key(kind, names, water) {
+  if (kind === "transition") return "transition";
+  if (names.length !== 1) return "general";
+  if (kind === "panel") return "panel";
+  if (names[0] === "drown" && water) return water.general ? "general" : "water";
 
-const DROWN = shader_module(drown_shader, { frag: drown_frag, vert: drown_vert });
-const WATER = shader_module(water_shader, { frag: water_frag, vert: water_vert });
+  return names[0];
+}
 
 const ZERO = Object.freeze([0, 0, 0, 0]);
 
@@ -271,12 +262,8 @@ export async function create_gpu_backend(
   // item needs its own draw only while it lives. So a disposed handle gives
   // its draw back, and the next capture takes it.
   const MAX_IDLE_DRAWS = 32;
-  const general = { shader: SHADER, idle: [] };
-  const whisper = { shader: WHISPER, idle: [] };
+  const pools = new Map();
   let last_text_pool;
-  const drown = { shader: DROWN, idle: [] };
-  const baked = { shader: WATER, idle: [] };
-  const pools = [general, whisper, drown, baked];
   let bank;
   let spare_count = 0;
   const full = () => spare_count >= MAX_IDLE_DRAWS;
@@ -373,16 +360,23 @@ export async function create_gpu_backend(
     const width = Math.max(1, finite(captured.width, texture_width));
     const height = Math.max(1, finite(captured.height, texture_height));
     const { soft_canvas } = captured;
-    let pool = general;
-    let field;
-    if (kind === "text" && effect_names.length === 1) {
-      if (effect_names[0] === "whisper") pool = whisper;
-      if (effect_names[0] === "drown" && water) {
-        pool = water.procedural ? drown : baked;
-      }
+    const key = program_key(kind, effect_names, water);
+    let pool = pools.get(key);
+
+    if (!pool) {
+      pool = { idle: [], loading: load_text_shader(key) };
+      pools.set(key, pool);
     }
 
-    if (pool === baked) {
+    if (!pool.shader) {
+      pool.shader = await pool.loading;
+
+      if (!alive()) throw new Error("Shader load became stale");
+    }
+
+    let field;
+
+    if (key === "water") {
       bank ??= water_bank(gpu);
       field = await bank.load(water.url);
 
@@ -430,7 +424,7 @@ export async function create_gpu_backend(
           ],
           base: [...color(base_color, [1, 1, 1]), 1],
           ...pack_effects(kind === "transition" ? [] : effect_names, parameter_sets),
-          ...(pool === general && { transition: ZERO, travel: ZERO }),
+          ...(kind === "transition" && { transition: ZERO, travel: ZERO }),
           ...(field && { water_bank: field, variation: water.variation, ripple: ZERO }),
         });
         copy_capture(gpu, texture, soft_texture, captured, texture_width, texture_height);
@@ -588,10 +582,10 @@ export async function create_gpu_backend(
     for (const handle of handles) handle.dispose();
     handles.clear();
     bank?.dispose();
-    for (const { idle } of pools) {
+    for (const { idle } of pools.values()) {
       for (const drawable of idle) drawable.dispose?.();
-      idle.length = 0;
     }
+    pools.clear();
     unsubscribe_timer();
     meter?.dispose();
     timer?.dispose();

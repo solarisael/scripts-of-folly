@@ -1,6 +1,4 @@
-// The reader of one chapter. It shows the current passage of a ready WASM
-// Reader as native HTML with Previous and Next controls. The caller frees
-// the Reader after dispose().
+// The caller owns the WASM Reader and frees it after dispose().
 import {
   TEXT_FX_TEXT_BASE_CLASS,
   text_fx_text_class_for,
@@ -10,7 +8,7 @@ import { install_gpu_effects } from "../gpu/runtime.js";
 import { bind_water_input, water_variants } from "./water.js";
 
 export function mount_reader(root, reader, {
-  gpu = true, water_url = "water.bin", general_drown = false,
+  gpu = true, water_url = "water.bin", general_drown = false, on_change,
 } = {}) {
   const document_value = root.ownerDocument;
   const passage = document_value.createElement("article");
@@ -22,13 +20,18 @@ export function mount_reader(root, reader, {
   const water = new Map();
   const unbind = gpu ? bind_water_input(passage, water) : null;
 
-  // A turn that throws leaves the passage on the page as it was.
+  function advance(json) {
+    const view = JSON.parse(json);
+    show(view, true);
+    on_change?.(view);
+  }
+
   function make_button(label, turn) {
     const button = document_value.createElement("button");
     button.type = "button";
     button.textContent = label;
     button.addEventListener("click", () => {
-      if (!disposed) show(JSON.parse(turn()), true);
+      if (!disposed) advance(turn());
     });
     controls.append(button);
     return button;
@@ -50,18 +53,33 @@ export function mount_reader(root, reader, {
       const paragraph = document_value.createElement("p");
 
       for (const run of runs) {
+        let parent = paragraph;
+
+        if (run.discover) {
+          const button = document_value.createElement("button");
+          button.className = "folly-reader-discover";
+          button.type = "button";
+          button.addEventListener("click", () => {
+            if (disposed || !passage.contains(button)) return;
+
+            advance(reader.discover(run.discover));
+          });
+          paragraph.append(button);
+          parent = button;
+        }
+
         if (run.material === "plain") {
-          paragraph.append(document_value.createTextNode(run.text));
+          parent.append(document_value.createTextNode(run.text));
           continue;
         }
 
         const span = document_value.createElement("span");
         const baked = run.material === "drown:baked" || run.material === "drown:reactive";
-        const name = baked ? "drown" : run.material;
-        span.className = TEXT_FX_TEXT_BASE_CLASS + " " + text_fx_text_class_for(name);
+        const names = baked ? ["drown"] : run.material.split("+");
+        span.className = [TEXT_FX_TEXT_BASE_CLASS, ...names.map(text_fx_text_class_for)].join(" ");
 
         if (gpu && baked) {
-          const reactive = run.material === "drown:reactive";
+          const reactive = run.material === "drown:reactive" && !run.discover;
           variant ??= water_variants(view.passage.id);
           fields.set(span, { url: water_url, variation: variant(), reactive });
 
@@ -69,13 +87,13 @@ export function mount_reader(root, reader, {
             span.tabIndex = 0;
             span.setAttribute("role", "button");
           }
-        } else if (gpu && name === "drown" && !general_drown) {
-          fields.set(span, { procedural: true });
+        } else if (gpu && general_drown && run.material === "drown") {
+          fields.set(span, { general: true });
         }
 
         span.textContent = run.text;
         apply_text_fx_classes(span);
-        paragraph.append(span);
+        parent.append(span);
       }
 
       return paragraph;

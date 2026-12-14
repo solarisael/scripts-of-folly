@@ -328,9 +328,9 @@ test("WebGPU compiles ahead of upload validation and does not release a handle b
     const renderer = await open_text_backend(doc, device);
     const scopes = deferred_scopes(device.native);
     device.native.queue.copyExternalImageToTexture = () => scopes.hold(validation.promise);
-    let compiling = false;
+    const compiling = Promise.withResolvers();
     device.native.createRenderPipelineAsync = () => {
-      compiling = true;
+      compiling.resolve();
 
       return pipeline.promise;
     };
@@ -347,7 +347,9 @@ test("WebGPU compiles ahead of upload validation and does not release a handle b
       (error) => error,
     );
 
-    expect(compiling).toBe(true);
+    // Module loading can cross a task boundary. Compilation must still
+    // start before upload validation resolves.
+    await Promise.race([compiling.promise, preparing.then((result) => { throw result; })]);
     validation.resolve(null);
     await next_turn();
     expect(ready).toBe(false);

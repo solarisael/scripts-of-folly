@@ -35,7 +35,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-export const INK_NOISE_WGSL = String.raw`
+export const INK_PCG3_WGSL = String.raw`
 // Keep the plume field on the menu's @vgpu/wgsl-std 0.4.1 simplex lattice.
 fn ink_pcg3(value: vec3u) -> vec3u {
   var hashed = value * 1664525u + 1013904223u;
@@ -49,7 +49,9 @@ fn ink_pcg3(value: vec3u) -> vec3u {
   hashed = hashed ^ (hashed >> vec3u(16u));
   return hashed;
 }
+`;
 
+export const INK_SIMPLEX_WGSL = String.raw`
 fn ink_grad_dot(index: u32, d: vec3f) -> f32 {
   let pair = index / 4u;
   let a = select(d.x, d.y, pair == 2u);
@@ -93,7 +95,9 @@ fn ink_simplex(position: vec3f) -> f32 {
     + ink_simplex_kernel(cell + vec3i(1, 1, 1), d3);
   return 76.0 * total;
 }
+`;
 
+export const INK_FBM_WGSL = String.raw`
 fn ink_fbm(position: vec3f) -> f32 {
   var sum = 0.0;
   var amplitude = 1.0;
@@ -106,6 +110,8 @@ fn ink_fbm(position: vec3f) -> f32 {
   return sum / 1.75;
 }
 `;
+
+export const INK_NOISE_WGSL = INK_PCG3_WGSL + INK_SIMPLEX_WGSL + INK_FBM_WGSL;
 
 export const EFFECT_COLOR_WGSL = String.raw`
 fn effect_color(slot: u32) -> vec3f {

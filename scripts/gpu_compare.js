@@ -10,6 +10,7 @@
 //   --browser <url>      A browser that already runs, by its debugging URL.
 //   --executable <path>  A Chromium browser to start, headless, with software
 //                        WebGL2. The default is CHROME_PATH.
+//   --backend <name>     Request hardware webgpu or webgl2 (native Vulkan).
 // A browser on another machine must load the page from its own 127.0.0.1:
 // forward the port of this server to it. Other origins are not secure, and
 // then the page has no WebGPU.
@@ -22,6 +23,9 @@
 //                        On a fast GPU these counts depend on the clock.
 //   --stale <rounds>     Count the stale captures after a late style change.
 //   --bench <rounds>     Time a full recapture of all effects.
+//   --catalogue          Compare the complete text catalogue on light and
+//                        dark pages at fixed times, then force device loss.
+//                        Defaults to --before archive/pre-next.
 //   --scenes <directory> Check compositor passes, blends and loss on both
 //                        backends and save visible before/after screenshots.
 //   --shared <directory> Check a mixed page, its quality levels and device loss.
@@ -31,6 +35,7 @@ import { mkdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import puppeteer from "puppeteer-core";
+import { catalogue_html, compare_catalogue } from "./gpu_compare/catalogue.js";
 import { compare_scenes, check_shared_page, scene_html } from "./gpu_compare/scenes.js";
 
 const here = import.meta.dir;
@@ -41,7 +46,9 @@ const option = (name, fallback) => {
   return index < 0 ? fallback : process.argv[index + 1];
 };
 
-const before = option("before", null);
+const catalogue = flag("catalogue");
+const before = option("before", catalogue ? "archive/pre-next" : null);
+const backend = option("backend", null);
 const shared_directory = option("shared", null);
 if (!before && !shared_directory) {
   console.error("gpu:compare needs --before <revision or directory>.");
@@ -54,6 +61,13 @@ const stale_rounds = Number(option("stale", "0"));
 const bench_rounds = Number(option("bench", "0"));
 const with_counters = flag("counters");
 const modes = option("motion", "reduced,full").split(",");
+
+if (backend !== null && !["webgpu", "webgl2"].includes(backend))
+  throw new Error("--backend takes webgpu or webgl2.");
+if (scene_directory && backend) throw new Error("--scenes and --shared check both backends.");
+if (catalogue && (scene_directory || stale_rounds || bench_rounds))
+  throw new Error("Run --catalogue separately from --scenes, --shared, --stale and --bench.");
+
 const work = mkdtempSync(join(tmpdir(), "folly-gpu-compare-"));
 
 const is_directory = (path) => {
@@ -91,8 +105,11 @@ const trees = {
   ...(before && { before: await tree_of(before) }),
   after: resolve(option("after", repository)),
 };
-const html = scene_directory ? scene_html : readFileSync(join(here, "gpu_compare", "index.html"), "utf8");
-const page_script = readFileSync(join(here, "gpu_compare", scene_directory ? "scene_page.js" : "page.js"), "utf8");
+const fixtures = join(here, "gpu_compare");
+const html = catalogue ? catalogue_html : scene_directory ? scene_html : readFileSync(join(fixtures, "index.html"), "utf8");
+const script = catalogue ? "catalogue_page.js" : scene_directory ? "scene_page.js" : "page.js";
+const page_script = readFileSync(join(fixtures, script), "utf8");
+
 for (const [name, tree] of Object.entries(trees)) {
   const source = join(work, `page-${name}`);
   mkdirSync(source);
@@ -136,10 +153,12 @@ const browser = browser_url
       args: [
         "--no-sandbox",
         "--ignore-gpu-blocklist",
-        "--enable-unsafe-swiftshader",
-        ...(scene_directory
-          ? ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native"]
-          : ["--use-angle=swiftshader"]),
+        ...(scene_directory || backend
+          ? [
+              "--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native",
+              backend === "webgl2" ? "--disable-features=WebGPUService" : "--enable-unsafe-webgpu",
+            ]
+          : ["--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--disable-features=WebGPUService"]),
         "--force-device-scale-factor=1",
       ],
     });
@@ -183,6 +202,13 @@ async function open(name, reduced) {
     window.__ready === true && document.querySelectorAll(".folly-gpu-presenter").length === 6,
     { timeout: 20000 },
   );
+
+  if (backend) {
+    const actual = await page.$eval(".folly-gpu-canvas", (canvas) => canvas.dataset.follyRenderer);
+
+    if (actual !== backend) throw new Error(`Requested ${backend}, got ${actual}`);
+  }
+
   return { page, logs };
 }
 
@@ -281,7 +307,23 @@ async function bench(name) {
 
 let failed = false;
 try {
-  if (shared_directory) {
+  const requested = backend ?? (browser_url ? "auto" : "webgl2");
+
+  if (catalogue || backend) {
+    // Brave masks adapter names in page scripts. Ask Chromium itself.
+    const session = await browser.target().createCDPSession();
+    const { gpu } = await session.send("SystemInfo.getInfo");
+    await session.detach();
+    const adapter = gpu.auxAttributes?.glRenderer ?? gpu.devices.map((d) => d.deviceString).join(", ");
+    console.log(`${await browser.version()}: requested ${requested}, adapter ${adapter}`);
+
+    if (backend && (!adapter.trim() || /swiftshader|llvmpipe|lavapipe|softpipe|software/i.test(adapter)))
+      throw new Error(`Not hardware: ${adapter}`);
+  }
+
+  if (catalogue) {
+    await compare_catalogue(browser, `http://127.0.0.1:${server.port}`, modes, requested);
+  } else if (shared_directory) {
     await check_shared_page(browser, `http://127.0.0.1:${server.port}/after/`, shared_directory);
   } else if (scene_directory) {
     await compare_scenes(browser, `http://127.0.0.1:${server.port}`, scene_directory);

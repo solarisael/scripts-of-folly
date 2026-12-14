@@ -1,5 +1,5 @@
 /* fx library — text effects (inline spans): layout and typography only.
-   The GPU runtime (src/gpu/) draws every visual effect from one WGSL shader.
+   The GPU runtime (src/gpu/) selects the WGSL program for each effect stack.
    This file sets no colour, shadow, filter, background or animation, so the
    runtime always captures the plain ink of the passage. Without a GPU, the
    text shows plain. Loaded via css/index.css. */

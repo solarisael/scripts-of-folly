@@ -1,10 +1,13 @@
 import { WIDE_CAPTURE_PADDING } from "./blur_levels.js";
 import { EFFECT_SLOT_COUNT } from "./effect_slots.js";
+import { TEXT_PROGRAMS } from "./shader_manifest.js";
 import {
   CSS_TO_UV_WGSL,
   EFFECT_ACTIVE_WGSL,
   EFFECT_COLOR_WGSL,
-  INK_NOISE_WGSL,
+  INK_FBM_WGSL,
+  INK_PCG3_WGSL,
+  INK_SIMPLEX_WGSL,
   INK_STRUCT_WGSL,
   OVER_WGSL,
   SAMPLE_RGBA_WGSL,
@@ -22,9 +25,8 @@ import { VEIL_WGSL } from "./effects/veil.wgsl.js";
 import { CADENCE_ORACULAR_WGSL } from "./effects/cadence_oracular.wgsl.js";
 import { DROWN_WGSL, WATER_WGSL } from "./effects/drown.wgsl.js";
 
-// The text programs. A program is its parts end to end. Each part starts and
-// ends with a line break, so two parts stand one blank line apart. The parts
-// read the bindings; only a program declares them.
+// Build-time only. Every draw accepts the same capture and instance data.
+// Only transitions need the travel controls, and only baked water uses a bank.
 
 const VERTEX_OUT = String.raw`
 struct VertexOut {
@@ -34,28 +36,25 @@ struct VertexOut {
 };
 `;
 
-// The bindings of the text programs. A program declares the ones it reads.
-// Each has one name, number and type, so the backend sets the same value in
-// every program that declares it.
-const BINDINGS = {
-  frame: `@group(0) @binding(0) var<uniform> frame: vec4f;`,
-  rect: `@group(0) @binding(1) var<uniform> rect: vec4f;`,
-  clip: `@group(0) @binding(2) var<uniform> clip: vec4f;`,
-  surface: `@group(0) @binding(3) var<uniform> surface: vec4f;`,
-  base: `@group(0) @binding(4) var<uniform> base: vec4f;`,
-  settings: `@group(0) @binding(5) var<uniform> settings: array<vec4f, ${EFFECT_SLOT_COUNT}>;`,
-  colors: `@group(0) @binding(6) var<uniform> colors: array<vec4f, ${EFFECT_SLOT_COUNT}>;`,
-  glyph: `@group(0) @binding(7) var glyph: texture_2d<f32>;`,
-  glyph_sampler: `@group(0) @binding(8) var glyph_sampler: sampler;`,
-  transition: `@group(0) @binding(9) var<uniform> transition: vec4f;`,
-  soft_glyph: `@group(0) @binding(10) var soft_glyph: texture_2d<f32>;`,
-  travel: `// Crumble only. A travel: the CSS pixels the crumbs travel. A well: its place
-// in CSS pixels of the capture. The quad grows to hold it.
-@group(0) @binding(11) var<uniform> travel: vec4f;`,
-};
+const COMMON_BINDINGS = String.raw`
+@group(0) @binding(0) var<uniform> frame: vec4f;
+@group(0) @binding(1) var<uniform> rect: vec4f;
+@group(0) @binding(2) var<uniform> clip: vec4f;
+@group(0) @binding(3) var<uniform> surface: vec4f;
+@group(0) @binding(4) var<uniform> base: vec4f;
+@group(0) @binding(5) var<uniform> settings: array<vec4f, ${EFFECT_SLOT_COUNT}>;
+@group(0) @binding(6) var<uniform> colors: array<vec4f, ${EFFECT_SLOT_COUNT}>;
+@group(0) @binding(7) var glyph: texture_2d<f32>;
+@group(0) @binding(8) var glyph_sampler: sampler;
+@group(0) @binding(10) var soft_glyph: texture_2d<f32>;
+`;
 
-const bindings = (...names) =>
-  `\n${names.map((name) => BINDINGS[name]).join("\n")}\n`;
+const TRANSITION_BINDINGS = String.raw`
+@group(0) @binding(9) var<uniform> transition: vec4f;
+// Crumble only. A travel: the CSS pixels the crumbs travel. A well: its place
+// in CSS pixels of the capture. The quad grows to hold it.
+@group(0) @binding(11) var<uniform> travel: vec4f;
+`;
 
 const WATER_BINDINGS = String.raw`
 @group(0) @binding(12) var water_bank: texture_2d<f32>;
@@ -78,16 +77,7 @@ fn hash21(point: vec2f) -> f32 {
 }
 `;
 
-// The universal program: every effect, motion and transition. It draws any
-// valid stack.
-export const WGSL_SOURCE = [
-  VERTEX_OUT,
-  bindings(...Object.keys(BINDINGS)),
-  EFFECT_ACTIVE_WGSL,
-  HASH21_WGSL,
-  INK_NOISE_WGSL,
-  String.raw`
-
+const MENU_SDR_WGSL = String.raw`
 fn menu_sdr(color: vec3f) -> vec3f {
   let encoded = select(
     pow(color, vec3f(1.0 / 2.4)) * 1.055 - vec3f(0.055),
@@ -96,29 +86,15 @@ fn menu_sdr(color: vec3f) -> vec3f {
   );
   return mix(color, encoded, 0.42);
 }
-`,
-  EFFECT_COLOR_WGSL,
-  SAMPLE_RGBA_WGSL,
-  String.raw`
+`;
+
+const SAMPLE_MASK_WGSL = String.raw`
 fn sample_mask(uv: vec2f) -> f32 {
   return sample_rgba(uv).a;
 }
-`,
-  SOFT_MASK_WGSL,
-  OVER_WGSL,
-  CSS_TO_UV_WGSL,
-  INK_STRUCT_WGSL,
-  String.raw`${GLOW_WGSL}
-${NEON_WGSL}
-${SHADOW_WGSL}
-${AURA_WGSL}
-${ETCH_WGSL}
-${WHISPER_WGSL}
-${SIGIL_PULSE_WGSL}
-${VEIL_WGSL}
-${CADENCE_ORACULAR_WGSL}
-${DROWN_WGSL}
+`;
 
+const WIGGLE_MOTION_WGSL = String.raw`
 fn wiggle_motion(phase: f32) -> vec3f {
   let p = fract(phase);
   if (p < 0.25) {
@@ -132,7 +108,9 @@ fn wiggle_motion(phase: f32) -> vec3f {
   }
   return mix(vec3f(0.0, -0.0375, 0.35), vec3f(0.0, 0.0, 0.0), (p - 0.75) * 4.0);
 }
+`;
 
+const FLICKER_ALPHA_WGSL = String.raw`
 fn flicker_alpha(phase: f32, motion: f32) -> f32 {
   let p = fract(phase);
   if (p < 0.04) {
@@ -167,7 +145,9 @@ fn flicker_alpha(phase: f32, motion: f32) -> f32 {
   }
   return 1.0;
 }
+`;
 
+const SHAKE_MOTION_WGSL = String.raw`
 fn shake_motion(phase: f32) -> vec2f {
   let step_phase = floor(fract(phase) * 4.0);
   if (step_phase < 1.0) {
@@ -181,7 +161,9 @@ fn shake_motion(phase: f32) -> vec2f {
   }
   return vec2f(0.075, 0.1);
 }
+`;
 
+const GLITCH_MOTION_WGSL = String.raw`
 fn glitch_motion(phase: f32) -> vec2f {
   let step_phase = floor(fract(phase) * 5.0);
   if (step_phase < 1.0) {
@@ -198,14 +180,39 @@ fn glitch_motion(phase: f32) -> vec2f {
   }
   return vec2f(0.06, 0.04);
 }
+`;
 
-${TRANSITION_WGSL}
+const COMMON = [VERTEX_OUT, COMMON_BINDINGS, SAMPLE_RGBA_WGSL, OVER_WGSL];
+const INK = [
+  EFFECT_ACTIVE_WGSL,
+  INK_STRUCT_WGSL,
+  String.raw`
+fn sample_ink(uv: vec2f) -> Ink {
+  let pixel = sample_rgba(uv);
 
-// A rotation and translations are affine: interpolate the moved corners
-// instead of evaluating the motion curves at every pixel of the capture.
-fn text_motion(point: vec2f, time: f32) -> vec2f {
-  var uv = point;
+  return Ink(vec4f(0.0), pixel.rgb, 1.0, pixel.a);
+}
+`,
+];
 
+const HASH = [INK_PCG3_WGSL, HASH21_WGSL];
+const SIMPLEX = [INK_PCG3_WGSL, INK_SIMPLEX_WGSL];
+const FBM = [...SIMPLEX, INK_FBM_WGSL];
+const HALO = [EFFECT_COLOR_WGSL, SOFT_MASK_WGSL, CSS_TO_UV_WGSL];
+
+// The order here is the composition order, not slot order or author order.
+// Each stage carries its own dependencies. A single effect selects all of
+// its stages (for example Glitch moves the quad and later splits the ink).
+const stage = (key, code, ...parts) => ({ key, code, parts });
+
+const shade = (key, ...parts) => stage(key, String.raw`
+  if (effect_active(${key}_slot)) {
+    ink = ${key}_shade(uv, frame.z, ink);
+  }
+`, ...parts);
+
+const MOTION = [
+  stage("wiggle", String.raw`
   if (effect_active(14u)) {
     let speed = max(settings[14].z, 0.001);
     let motion = wiggle_motion(time * speed / 1.3);
@@ -219,35 +226,60 @@ fn text_motion(point: vec2f, time: f32) -> vec2f {
     uv = vec2f(0.5) + rotated;
     uv.y += motion.y * amount * max(surface.z, 1.0) / max(surface.y, 1.0);
   }
-
+`, WIGGLE_MOTION_WGSL),
+  stage("float", String.raw`
   if (effect_active(15u)) {
     let speed = max(settings[15].z, 0.001);
     let amount = settings[15].x * settings[15].y;
     let phase = fract(time * speed / 2.8);
     uv.y -= sin(phase * 3.14159265) * amount * 0.4 * max(surface.z, 1.0) / max(surface.y, 1.0);
   }
-
+`),
+  stage("shake", String.raw`
   if (effect_active(16u)) {
     let speed = max(settings[16].z, 0.001);
     let amount = settings[16].x * settings[16].y * max(surface.z, 1.0) / max(surface.xy, vec2f(1.0));
     uv += shake_motion(time * speed / 0.7) * amount;
   }
-
+`, SHAKE_MOTION_WGSL),
+  stage("glitch", String.raw`
   if (effect_active(17u)) {
     let speed = max(settings[17].z, 0.001);
     let amount = settings[17].x * settings[17].y * max(surface.z, 1.0) / max(surface.xy, vec2f(1.0));
     uv += glitch_motion(time * speed / 1.05) * amount;
   }
-
+`, GLITCH_MOTION_WGSL),
+  stage("sigil_pulse", String.raw`
   if (effect_active(11u)) {
     let phase = fract(time * max(settings[11].z, 0.001) / 2.4);
     let pulse = sin(phase * 3.14159265);
     uv.y -= pulse * settings[11].x * settings[11].y * 0.075 * max(surface.z, 1.0) / max(surface.y, 1.0);
   }
+`),
+];
 
+const CRUMBLE_RECT = String.raw`
+  // Only crumbs expand beyond the draw rectangle.
+  var box = vec4f(0.0, 0.0, rect.zw);
+
+  if (transition.x > 2.5) {
+    box = crumble_box();
+  }
+
+  let css = rect.xy + box.xy + uv * (box.zw - box.xy);`;
+
+// Interpolate affine motion from the corners rather than evaluating the
+// curves at every pixel. An unmoving quad needs no motion function.
+function vertex(motion = "", rectangle = "  let css = rect.xy + uv * rect.zw;") {
+  const move = motion && String.raw`
+fn text_motion(point: vec2f, time: f32) -> vec2f {
+  var uv = point;
+${motion}
   return uv;
 }
+`;
 
+  return move + String.raw`
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
   var points = array<vec2f, 6>(
@@ -255,57 +287,51 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0)
   );
   let uv = points[vertex_index];
-  // The quantized tile can be slightly larger than the captured CSS
-  // dimensions. Only crumbs expand beyond the draw rectangle.
-  var box = vec4f(0.0, 0.0, rect.zw);
-
-  if (transition.x > 2.5) {
-    box = crumble_box();
-  }
-
-  let css = rect.xy + box.xy + uv * (box.zw - box.xy);
+${rectangle}
   let ndc = vec2f(css.x / max(frame.x, 1.0) * 2.0 - 1.0,
     1.0 - css.y / max(frame.y, 1.0) * 2.0);
   var output: VertexOut;
   output.position = vec4f(ndc, 0.0, 1.0);
-  output.uv = text_motion(uv, frame.z);
+  output.uv = ${motion ? "text_motion(uv, frame.z)" : "uv"};
   output.css = css;
 
   return output;
 }
+`;
+}
 
+const FRAGMENT_START = String.raw`
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4f {
   if (input.css.x < clip.x || input.css.y < clip.y
       || input.css.x > clip.z || input.css.y > clip.w) {
     return vec4f(0.0);
   }
-  if (transition.x > 0.5) {
-    return transition_ink(input.uv);
-  }
+`;
 
-  let time = frame.z;
-  let dpr = max(frame.w, 1.0);
+// Plain strings are shared by all ink programs, including at zero intensity.
+const FRAGMENT = [
+  FRAGMENT_START,
+  String.raw`
   var uv = input.uv;
-
-  if (effect_active(20u)) {
-    uv = drown_motion(uv, time);
+`,
+  stage("drown", String.raw`
+  if (effect_active(drown_slot)) {
+    uv = drown_motion(uv, frame.z);
   }
-
-  let pixel = sample_rgba(uv);
-  var core_mask = pixel.a;
-  var ink = Ink(vec4f(0.0), pixel.rgb, 1.0, pixel.a);
+`),
+  String.raw`
+  var ink = sample_ink(uv);
+  var core_mask = ink.glyph_alpha;
+`,
+  shade("shadow", ...HALO, ...HASH, SHADOW_WGSL),
+  stage("rift", String.raw`
   var rift_pigment = 0.0;
-  let px = vec2f(dpr / max(surface.x, 1.0), dpr / max(surface.y, 1.0));
-
-  if (effect_active(2u)) {
-    ink = shadow_shade(uv, time, ink);
-  }
 
   if (effect_active(19u)) {
     let aspect = surface.x / surface.y;
     let p = (uv - vec2f(0.5)) * vec2f(aspect, 1.0);
-    let drift = time * 0.07;
+    let drift = frame.z * 0.07;
     let current = vec2f(
       ink_fbm(vec3f(p * 1.65, drift)),
       ink_fbm(vec3f(p * 1.65 + vec2f(13.7, 8.2), drift + 4.3))
@@ -341,89 +367,75 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
     let color = select(palette, effect_color(19u), colors[19].a > 0.5);
     ink.behind = over(ink.behind, color, pigment);
   }
-
-  if (effect_active(0u)) {
-    ink = glow_shade(uv, time, ink);
-  }
-
-  if (effect_active(1u)) {
-    ink = neon_shade(uv, time, ink);
-  }
-
+`, ...FBM, MENU_SDR_WGSL, EFFECT_COLOR_WGSL),
+  shade("glow", ...HALO, ...HASH, ...FBM, GLOW_WGSL),
+  shade("neon", ...HALO, ...HASH, ...SIMPLEX, NEON_WGSL),
+  stage("chroma", String.raw`
   if (effect_active(3u)) {
     let strength = settings[3].x;
     let shift = css_to_uv(vec2f(strength * surface.z * 0.05, 0.0));
     ink.behind = over(ink.behind, vec3f(1.0, 0.32, 0.52), sample_mask(uv - shift) * 0.66);
     ink.behind = over(ink.behind, vec3f(0.31, 0.78, 1.0), sample_mask(uv + shift) * 0.66);
   }
-
+`, CSS_TO_UV_WGSL, SAMPLE_MASK_WGSL),
+  stage("rift", String.raw`
   if (effect_active(19u)) {
     let dark_scheme = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
     ink.core_color = select(ink.core_color,
       mix(vec3f(1.0, 0.98, 0.91), vec3f(0.002, 0.0025, 0.003), dark_scheme),
       rift_pigment >= 0.5);
   }
+`),
+  stage("gradient", String.raw`
   if (effect_active(7u)) {
     let gradient = mix(base.rgb, effect_color(7u), clamp(settings[7].x, 0.0, 1.0));
     let white = vec3f(1.0);
     ink.core_color = mix(mix(base.rgb, white, 0.14), gradient, uv.x);
   }
-
+`, EFFECT_COLOR_WGSL),
+  stage("rainbow", String.raw`
   if (effect_active(6u)) {
     let phase = uv.x * 6.2831853;
     let rainbow = 0.5 + 0.5 * cos(phase + vec3f(0.0, 2.094, 4.188));
     ink.core_color = mix(ink.core_color, rainbow, clamp(settings[6].x, 0.0, 1.0));
   }
-
+`),
+  stage("blur", String.raw`
   if (effect_active(4u)) {
+    let dpr = max(frame.w, 1.0);
+    let px = vec2f(dpr / max(surface.x, 1.0), dpr / max(surface.y, 1.0));
     let strength = settings[4].x;
     core_mask = soft_mask(uv, px * (1.0 + 2.0 * strength));
   }
-
-  if (effect_active(8u)) {
-    ink = aura_shade(uv, time, ink);
-  }
-
-  if (effect_active(9u)) {
-    ink = etch_shade(uv, time, ink);
-  }
-
-  if (effect_active(10u)) {
-    ink = whisper_shade(uv, time, ink);
-  }
-
-  if (effect_active(11u)) {
-    ink = sigil_pulse_shade(uv, time, ink);
-  }
-
-  if (effect_active(12u)) {
-    ink = veil_shade(uv, time, ink);
-  }
-
-  if (effect_active(13u)) {
-    ink = cadence_oracular_shade(uv, time, ink);
-  }
-
-  if (effect_active(20u)) {
-    ink = drown_shade(uv, time, ink);
-  }
-
+`, SOFT_MASK_WGSL),
+  shade("aura", ...HALO, ...HASH, ...FBM, AURA_WGSL),
+  shade("etch", ...HASH, ...SIMPLEX, CSS_TO_UV_WGSL, SAMPLE_MASK_WGSL, SOFT_MASK_WGSL, ETCH_WGSL),
+  shade("whisper", ...HALO, ...FBM, WHISPER_WGSL),
+  shade("sigil_pulse", ...HALO, SIGIL_PULSE_WGSL),
+  shade("veil", ...HALO, ...FBM, VEIL_WGSL),
+  shade("cadence_oracular", ...HALO, ...FBM, CADENCE_ORACULAR_WGSL),
+  shade("drown", ...HALO, ...HASH, ...FBM, DROWN_WGSL),
+  stage("glitch", String.raw`
   if (effect_active(17u)) {
     let strength = settings[17].x;
     let shift = css_to_uv(vec2f(strength * surface.z * 0.04, 0.0));
     ink.behind = over(ink.behind, vec3f(1.0, 0.32, 0.52), sample_mask(uv - shift) * 0.64);
     ink.behind = over(ink.behind, vec3f(0.31, 0.78, 1.0), sample_mask(uv + shift) * 0.64);
   }
-
+`, CSS_TO_UV_WGSL, SAMPLE_MASK_WGSL),
+  String.raw`
   var core_alpha = core_mask * ink.core_alpha;
-
+`,
+  stage("flicker", String.raw`
   if (effect_active(5u)) {
     let speed = max(settings[5].z, 0.001);
-    core_alpha *= flicker_alpha(time * speed / 1.8, settings[5].y * 1.25);
+    core_alpha *= flicker_alpha(frame.z * speed / 1.8, settings[5].y * 1.25);
   }
-
+`, FLICKER_ALPHA_WGSL),
+  String.raw`
   var output = over(ink.behind, ink.core_color, core_alpha);
-
+`,
+  stage("panel", String.raw`
   if (surface.w > 0.5 && effect_active(18u)) {
     let panel_uv = (input.css - rect.xy) / rect.zw;
     let edge = min(min(panel_uv.x, 1.0 - panel_uv.x), min(panel_uv.y, 1.0 - panel_uv.y));
@@ -432,136 +444,91 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
     let glow = 1.0 - smoothstep(0.0, 0.48, distance(panel_uv, vec2f(0.5)));
     output = over(output, effect_color(18u), glow * settings[18].x * 0.05);
   }
-
+`, EFFECT_COLOR_WGSL),
+  String.raw`
   return output;
 }
 `,
-].join("");
-
-const ALONE_BINDINGS = bindings(
-  "frame", "rect", "clip", "surface", "base",
-  "settings", "colors", "glyph", "glyph_sampler", "soft_glyph",
-);
-
-const ALONE_INK_WGSL = [
-  EFFECT_COLOR_WGSL,
-  SAMPLE_RGBA_WGSL,
-  SOFT_MASK_WGSL,
-  OVER_WGSL,
-  CSS_TO_UV_WGSL,
-  INK_STRUCT_WGSL,
 ];
 
-const ALONE_VERTEX_WGSL = String.raw`
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
-  var points = array<vec2f, 6>(
-    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
-    vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0)
-  );
-  let uv = points[vertex_index];
-  // The quantized tile can be slightly larger than the captured CSS
-  // dimensions. The quad covers the draw rectangle.
-  let css = rect.xy + uv * rect.zw;
-  let ndc = vec2f(css.x / max(frame.x, 1.0) * 2.0 - 1.0,
-    1.0 - css.y / max(frame.y, 1.0) * 2.0);
-  var output: VertexOut;
-  output.position = vec4f(ndc, 0.0, 1.0);
-  output.uv = uv;
-  output.css = css;
+function ink_program(key) {
+  const parts = new Set();
+  let matched = false;
 
-  return output;
+  function assemble(stages) {
+    let body = "";
+
+    for (const item of stages) {
+      if (typeof item === "string") {
+        body += item;
+      } else if (key === "general" || item.key === key) {
+        matched = true;
+        for (const part of item.parts) parts.add(part);
+        body += item.code;
+      }
+    }
+
+    return body;
+  }
+
+  const motion = assemble(MOTION);
+  const fragment = assemble(FRAGMENT);
+
+  if (!matched) throw new Error(`No ink stages for ${key}.`);
+
+  return [...COMMON, ...INK, ...parts, vertex(motion), fragment].join("");
 }
-`;
 
-// Whisper alone. For a stack that holds only Whisper, and no transition, it
-// draws what the universal program draws from the same values: the same clip,
-// the same shade hook, and the captured glyph at zero intensity. It holds no
-// other effect, no motion and no transition, so it declares neither
-// `transition` nor `travel`, and it reads no slot but its own.
-export const WHISPER_WGSL_SOURCE = [
-  VERTEX_OUT,
-  ALONE_BINDINGS,
-  EFFECT_ACTIVE_WGSL,
-  INK_NOISE_WGSL,
-  ...ALONE_INK_WGSL,
-  WHISPER_WGSL,
-  ALONE_VERTEX_WGSL,
+// Pretext owns the expanded quad. It has no text motion or shading hooks.
+const TRANSITION_SOURCE = [
+  ...COMMON,
+  TRANSITION_BINDINGS,
+  ...HASH,
+  TRANSITION_WGSL,
+  vertex("", CRUMBLE_RECT),
+  FRAGMENT_START,
   String.raw`
-@fragment
-fn fs_main(input: VertexOut) -> @location(0) vec4f {
-  if (input.css.x < clip.x || input.css.y < clip.y
-      || input.css.x > clip.z || input.css.y > clip.w) {
-    return vec4f(0.0);
+  if (transition.x > 0.5) {
+    return transition_ink(input.uv);
   }
 
   let pixel = sample_rgba(input.uv);
-  var ink = Ink(vec4f(0.0), pixel.rgb, 1.0, pixel.a);
 
-  // At zero intensity the glyph is drawn as it was captured.
-  if (effect_active(whisper_slot)) {
-    ink = whisper_shade(input.uv, frame.z, ink);
-  }
-
-  return over(ink.behind, ink.core_color, pixel.a * ink.core_alpha);
+  return over(vec4f(0.0), pixel.rgb, pixel.a);
 }
 `,
 ].join("");
 
-const DROWN_ALONE_FRAGMENT_WGSL = String.raw`
-fn drown_sample(uv: vec2f) -> Ink {
-  let pixel = sample_rgba(uv);
-
-  return Ink(vec4f(0.0), pixel.rgb, 1.0, pixel.a);
-}
-
-@fragment
-fn fs_main(input: VertexOut) -> @location(0) vec4f {
-  if (input.css.x < clip.x || input.css.y < clip.y
-      || input.css.x > clip.z || input.css.y > clip.w) {
-    return vec4f(0.0);
-  }
-
+// The bank replaces only the procedural field; the ink and sink stay live.
+export const WATER_WGSL_SOURCE = [
+  ...COMMON,
+  WATER_BINDINGS,
+  ...INK,
+  ...HALO,
+  WATER_WGSL,
+  vertex(),
+  FRAGMENT_START,
+  String.raw`
   var ink: Ink;
 
   if (effect_active(drown_slot)) {
     ink = drown_single(input.uv, frame.z);
   } else {
-    ink = drown_sample(input.uv);
+    ink = sample_ink(input.uv);
   }
 
   return over(ink.behind, ink.core_color, ink.glyph_alpha * ink.core_alpha);
 }
-`;
-
-// Drown alone uses the universal program's procedural water and ink hooks.
-export const DROWN_WGSL_SOURCE = [
-  VERTEX_OUT,
-  ALONE_BINDINGS,
-  EFFECT_ACTIVE_WGSL,
-  HASH21_WGSL,
-  INK_NOISE_WGSL,
-  ...ALONE_INK_WGSL,
-  DROWN_WGSL,
-  ALONE_VERTEX_WGSL,
-  String.raw`
-fn drown_single(uv: vec2f, time: f32) -> Ink {
-  let moved = drown_motion(uv, time);
-
-  return drown_shade(moved, time, drown_sample(moved));
-}
 `,
-  DROWN_ALONE_FRAGMENT_WGSL,
 ].join("");
 
-// The bank replaces only the procedural field; the ink and sink stay live.
-export const WATER_WGSL_SOURCE = [
-  VERTEX_OUT,
-  ALONE_BINDINGS,
-  WATER_BINDINGS,
-  EFFECT_ACTIVE_WGSL,
-  ...ALONE_INK_WGSL,
-  WATER_WGSL,
-  ALONE_VERTEX_WGSL,
-  DROWN_ALONE_FRAGMENT_WGSL,
-].join("");
+export const TEXT_WGSL = Object.fromEntries(TEXT_PROGRAMS.map((key) => {
+  if (key === "transition") return [key, TRANSITION_SOURCE];
+  if (key === "water") return [key, WATER_WGSL_SOURCE];
+
+  return [key, ink_program(key)];
+}));
+
+export const WGSL_SOURCE = TEXT_WGSL.general;
+export const WHISPER_WGSL_SOURCE = TEXT_WGSL.whisper;
+export const DROWN_WGSL_SOURCE = TEXT_WGSL.drown;

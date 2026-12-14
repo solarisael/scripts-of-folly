@@ -240,7 +240,7 @@ fn drown_single(uv: vec2f, time: f32) -> Ink {
     near = drown_near(moved);
   }
 
-  var ink = drown_ink(moved, drown_sample(moved), state, near, field.b, field.a);
+  var ink = drown_ink(moved, sample_ink(moved), state, near, field.b, field.a);
 
   if (tap_crest > 0.0) {
     // Color the strokes too: adding pale light alone reads as nothing on white ink.

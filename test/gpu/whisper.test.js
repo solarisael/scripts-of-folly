@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { create_gpu_backend } from "../../src/gpu/backend.js";
+import transition_shader from "../../src/gpu/transition/wgsl.generated.js";
 import general from "../../src/gpu/wgsl.generated.js";
 import whisper from "../../src/gpu/whisper/wgsl.generated.js";
 import { shader_glsl } from "../../src/webgl2/shader_module.js";
@@ -29,12 +30,12 @@ test("Whisper reuses only compatible draws, including after a mixed atlas and a 
   const first = await backend.prepare(glyph, ["whisper"], [{ intensity: 1 }]);
   const texture = first.drawable.values.glyph;
   expect(live.get(first.drawable)).toBe(whisper);
-  expect(shader_glsl(whisper).frag).not.toBe(shader_glsl(general).frag);
   first.dispose();
 
   const mixed = await backend.prepare(glyph, ["whisper", "glow"]);
   const quiet = await backend.prepare(glyph, ["whisper"], [{ intensity: 0 }]);
   expect(live.get(mixed.drawable)).toBe(general);
+  expect(shader_glsl(whisper).frag).not.toBe(shader_glsl(general).frag);
   expect(quiet.drawable).toBe(first.drawable);
   expect(quiet.drawable.values.glyph).not.toBe(texture);
   expect(quiet.drawable.values.settings[EFFECT_SLOTS.whisper][0]).toBe(0);
@@ -51,7 +52,7 @@ test("Whisper reuses only compatible draws, including after a mixed atlas and a 
   mixed.dispose();
 
   const transition = await backend.prepare(glyph, [], [], "transition");
-  expect(live.get(transition.drawable)).toBe(general);
+  expect(live.get(transition.drawable)).toBe(transition_shader);
   transition.dispose();
   const again = await backend.prepare(glyph, ["whisper"]);
   expect(live.get(again.drawable)).toBe(whisper);
