@@ -32,6 +32,10 @@ pub enum Material {
     Whisper,
     Rift,
     Drown,
+    #[serde(rename = "drown:baked")]
+    DrownBaked,
+    #[serde(rename = "drown:reactive")]
+    DrownReactive,
 }
 
 #[derive(Debug)]

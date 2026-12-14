@@ -17,6 +17,7 @@ const chapter = await $`cargo run --locked --quiet --release -p folly-compiler -
 
 await $`cargo build --locked --release -p folly-runtime --target ${target} --target-dir ${build}`.cwd(root);
 await mkdir(outdir, { recursive: true });
+await $`cargo run --locked --quiet --release -p folly-compiler --bin folly-water -- ${join(outdir, "water.bin")}`.cwd(root);
 await $`wasm-bindgen --target web --no-typescript --out-dir ${outdir} --out-name folly ${wasm}`;
 
 await Bun.build({

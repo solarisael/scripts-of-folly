@@ -83,6 +83,7 @@ export function install_gpu_effects({
   backend = "auto",
   open_gpu = undefined,
   ignore_mutation = undefined,
+  water,
 } = {}) {
   const document_value = root.nodeType === 9 ? root : root.ownerDocument;
   const view = document_value.defaultView || globalThis;
@@ -443,7 +444,7 @@ export function install_gpu_effects({
     const parameter_sets = parameters_for(target, names, captured);
 
     const kind = panel ? "panel" : "text";
-    const handle = await lifecycle.renderer.prepare(captured, names, parameter_sets, kind);
+    const handle = await lifecycle.renderer.prepare(captured, names, parameter_sets, kind, water?.get(target));
     const item = {
       target, names, kind, layout_key, handle, dpr,
       width: captured.width,

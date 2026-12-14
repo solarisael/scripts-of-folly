@@ -9,10 +9,18 @@ import text_shader from "./wgsl.generated.js";
 import { FRAG, VERT } from "./glsl.generated.js";
 import whisper_shader from "./whisper/wgsl.generated.js";
 import { FRAG as whisper_frag, VERT as whisper_vert } from "./whisper/glsl.generated.js";
+import drown_shader from "./drown/wgsl.generated.js";
+import { FRAG as drown_frag, VERT as drown_vert } from "./drown/glsl.generated.js";
+import water_shader from "./water/wgsl.generated.js";
+import { FRAG as water_frag, VERT as water_vert } from "./water/glsl.generated.js";
+import { water_bank } from "./water_bank.js";
 import { shader_module } from "../webgl2/shader_module.js";
 
 const SHADER = shader_module(text_shader, { frag: FRAG, vert: VERT });
 const WHISPER = shader_module(whisper_shader, { frag: whisper_frag, vert: whisper_vert });
+
+const DROWN = shader_module(drown_shader, { frag: drown_frag, vert: drown_vert });
+const WATER = shader_module(water_shader, { frag: water_frag, vert: water_vert });
 
 const ZERO = Object.freeze([0, 0, 0, 0]);
 
@@ -69,12 +77,27 @@ function pack_effects(effect_names, parameter_sets) {
   return { settings, colors };
 }
 
-function update_values(handle, entry, clock) {
+function update_values(handle, entry, clock, now) {
   const { values, drawable } = handle;
   const { rect, clip } = values;
 
-  // VGPU packs every supplied binding before it compares the bytes. In a
-  // stable atlas the only new value is the clock shared by all its draws.
+  const { ripple } = values;
+  const drop = handle.water?.drop;
+  const update_wave = drop || ripple?.[3];
+
+  if (drop) {
+    const age = Math.max(0, now - drop.started) / 1000;
+    ripple[0] = drop.x;
+    ripple[1] = drop.y;
+    ripple[2] = age;
+    ripple[3] = age < 1.2 && clock.frame[2] > 0 ? 1 : 0;
+    handle.settle_at = ripple[3] ? drop.started + 1200 : undefined;
+
+    if (age >= 1.2) handle.water.drop = null;
+  }
+
+  // VGPU packs every supplied binding. Stable tiles need only a clock
+  // update unless the reader has disturbed this part of the water.
   if (
     !values.transition &&
     rect[0] === entry.rect.left && rect[1] === entry.rect.top &&
@@ -82,7 +105,7 @@ function update_values(handle, entry, clock) {
     clip[0] === entry.clip.left && clip[1] === entry.clip.top &&
     clip[2] === entry.clip.right && clip[3] === entry.clip.bottom
   ) {
-    drawable.set(clock);
+    drawable.set(update_wave ? handle.wave_clock : clock);
     return;
   }
 
@@ -251,7 +274,12 @@ export async function create_gpu_backend(
   const general = { shader: SHADER, idle: [] };
   const whisper = { shader: WHISPER, idle: [] };
   let last_text_pool;
-  const full = () => general.idle.length + whisper.idle.length >= MAX_IDLE_DRAWS;
+  const drown = { shader: DROWN, idle: [] };
+  const baked = { shader: WATER, idle: [] };
+  const pools = [general, whisper, drown, baked];
+  let bank;
+  let spare_count = 0;
+  const full = () => spare_count >= MAX_IDLE_DRAWS;
   const make_draw = (pool, kind) =>
     api.draw(gpu, {
       label: `folly-vgpu.${kind}`,
@@ -262,7 +290,10 @@ export async function create_gpu_backend(
     });
   const give_draw = (pool, drawable) => {
     if (disposed || full()) drawable.dispose?.();
-    else pool.idle.push(drawable);
+    else {
+      pool.idle.push(drawable);
+      spare_count++;
+    }
   };
   // Warm the last text program only. A Whisper page never needs a general draw.
   const warm = async () => {
@@ -328,6 +359,7 @@ export async function create_gpu_backend(
     effect_names = [],
     parameter_sets = [],
     kind = "text",
+    water,
   ) => {
     if (!alive()) throw new Error("vgpu backend is not alive");
     if (!captured?.canvas)
@@ -341,8 +373,22 @@ export async function create_gpu_backend(
     const width = Math.max(1, finite(captured.width, texture_width));
     const height = Math.max(1, finite(captured.height, texture_height));
     const { soft_canvas } = captured;
-    const pool = kind === "text" && effect_names.length === 1 && effect_names[0] === "whisper"
-      ? whisper : general;
+    let pool = general;
+    let field;
+    if (kind === "text" && effect_names.length === 1) {
+      if (effect_names[0] === "whisper") pool = whisper;
+      if (effect_names[0] === "drown" && water) {
+        pool = water.procedural ? drown : baked;
+      }
+    }
+
+    if (pool === baked) {
+      bank ??= water_bank(gpu);
+      field = await bank.load(water.url);
+
+      if (!alive()) throw new Error("Water upload became stale");
+    }
+
     let texture, soft_texture, drawable;
 
     // Compilation needs the draw and target format, not the glyph upload.
@@ -368,7 +414,10 @@ export async function create_gpu_backend(
         });
         const base_color = parameter_sets.find((values) => values?.base_color)
           ?.base_color ?? captured.base_color;
-        drawable = pool.idle.pop() ?? make_draw(pool, kind);
+        if (pool.idle.length) {
+          drawable = pool.idle.pop();
+          spare_count--;
+        } else drawable = make_draw(pool, kind);
         drawable.set({
           glyph: texture,
           soft_glyph: soft_texture,
@@ -382,6 +431,7 @@ export async function create_gpu_backend(
           base: [...color(base_color, [1, 1, 1]), 1],
           ...pack_effects(kind === "transition" ? [] : effect_names, parameter_sets),
           ...(pool === general && { transition: ZERO, travel: ZERO }),
+          ...(field && { water_bank: field, variation: water.variation, ripple: ZERO }),
         });
         copy_capture(gpu, texture, soft_texture, captured, texture_width, texture_height);
       }, webgpu ? compile_and_settle : undefined);
@@ -424,15 +474,21 @@ export async function create_gpu_backend(
         else drawable.dispose?.();
       },
     };
+    if (field) {
+      values.ripple = new Float32Array(4);
+      handle.water = water;
+      handle.wave_clock = { frame, ripple: values.ripple };
+    }
+
     handles.add(handle);
     if (kind === "text") last_text_pool = pool;
 
     return handle;
   };
 
-  function draw_entry(pass, entry) {
+  function draw_entry(pass, entry, now) {
     try {
-      update_values(entry.handle, entry, clock);
+      update_values(entry.handle, entry, clock, now);
       pass.draw(entry.handle.drawable);
     } catch (error) {
       // A transition is one indivisible draw, not an atlas of text items.
@@ -463,7 +519,7 @@ export async function create_gpu_backend(
           for (const entry of entries) {
             if (!handles.has(entry?.handle)) continue;
 
-            draw_entry(pass, entry);
+            draw_entry(pass, entry, frame_time);
           }
         });
         return;
@@ -479,7 +535,7 @@ export async function create_gpu_backend(
             clear: first ? ZERO : false,
             timer: span_of(entry.handle),
           },
-          (pass) => draw_entry(pass, entry),
+          (pass) => draw_entry(pass, entry, frame_time),
         );
         first = false;
       }
@@ -531,7 +587,8 @@ export async function create_gpu_backend(
     disposed = true;
     for (const handle of handles) handle.dispose();
     handles.clear();
-    for (const { idle } of [general, whisper]) {
+    bank?.dispose();
+    for (const { idle } of pools) {
       for (const drawable of idle) drawable.dispose?.();
       idle.length = 0;
     }

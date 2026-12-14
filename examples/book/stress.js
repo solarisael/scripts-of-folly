@@ -38,7 +38,7 @@ function passage(id, title, offset, count) {
     const runs = [];
     for (const text of line.slice(0, Math.min(8, count - row * 8))) {
       if (runs.length) runs.push({ text: " ", material: "plain" });
-      runs.push({ text, material: effect.value });
+      runs.push({ text, material: effect.value === "drown:general" ? "drown" : effect.value });
     }
     paragraphs.push(runs);
   }
@@ -93,6 +93,7 @@ function release() {
   view = reader = null;
   cancel_turns();
   stop.disabled = true;
+  by_id("hint").hidden = true;
   for (const button of loads.querySelectorAll("button")) button.setAttribute("aria-pressed", "false");
 }
 
@@ -108,7 +109,8 @@ function play(Reader, button) {
   reader = new Reader(JSON.stringify({ version: 1, passages }));
   stage.replaceChildren();
   stage.style.setProperty("--voice-size", "clamp(1rem, " + (14 / Math.sqrt(count)) + "vw, 4rem)");
-  view = mount_reader(stage, reader, { gpu });
+  view = mount_reader(stage, reader, { gpu, general_drown: effect.value === "drown:general" });
+  by_id("hint").hidden = !gpu || motion.matches || effect.value !== "drown:reactive";
   button.setAttribute("aria-pressed", "true");
   burst.disabled = stop.disabled = false;
   by_id("backend").textContent = "Opening";

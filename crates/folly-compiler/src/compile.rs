@@ -6,10 +6,12 @@
 use folly_core::{Chapter, Material, Passage, Run, VERSION};
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 
-const EFFECTS: [(&str, Material); 3] = [
+const EFFECTS: [(&str, Material); 5] = [
     ("{{fx:whisper}}", Material::Whisper),
     ("{{fx:rift}}", Material::Rift),
     ("{{fx:drown}}", Material::Drown),
+    ("{{fx:drown:baked}}", Material::DrownBaked),
+    ("{{fx:drown:reactive}}", Material::DrownReactive),
 ];
 const CLOSE: &str = "{{/fx}}";
 
@@ -204,6 +206,19 @@ mod tests {
                 run("open", Material::Rift),
                 run("sink", Material::Drown),
                 run(" out", Plain)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reactive_word_does_not_make_its_neighbour_interactive() {
+        let runs =
+            split_runs("{{fx:drown:reactive}}tap{{/fx}}{{fx:drown:baked}}sea{{/fx}}").unwrap();
+        assert_eq!(
+            runs,
+            vec![
+                run("tap", Material::DrownReactive),
+                run("sea", Material::DrownBaked)
             ]
         );
     }

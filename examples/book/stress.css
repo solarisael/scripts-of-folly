@@ -94,6 +94,8 @@ dd {
 }
 
 #reader { text-align: center; overflow: clip; }
+#hint { text-align: center; font-size: .9rem; color: var(--foam); }
+#effect { max-width: 42vw; }
 h2 { margin: 1.75rem 0; font: normal clamp(2rem, 4vw, 3.8rem)/1 Georgia, serif; }
 h2:focus { outline: none; }
 article {
@@ -138,6 +140,7 @@ article p:has(.sol__text_fx_rift) {
 
 @media (max-width: 520px) {
   header label { font-size: 0; }
+  header { gap: .3rem; font-size: .6rem; letter-spacing: normal; }
   select { font-size: .75rem; }
 }
 nav { justify-content: center; margin: 2rem 0; }

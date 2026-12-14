@@ -45,11 +45,27 @@ If the page already installs GPU effects on that element, use `gpu: false` to av
 Call `dispose()` on the returned view before you call `reader.free()`.
 See [the browser entry](examples/book/main.js) for an example.
 
+### Water in a chapter
+
+- `{{fx:drown}}sink{{/fx}}` computes the water as the text moves.
+- `{{fx:drown:baked}}sea{{/fx}}` plays a loop from the water bank.
+- `{{fx:drown:reactive}}touch{{/fx}}` also starts a wave when the reader taps the word or presses Enter or Space.
+
+The wave crosses nearby baked and reactive words in the passage. The latest tap replaces the previous wave within reach.
+Reduced motion keeps a still picture. With GPU effects off, the text stays readable.
+
+The build writes `water.bin` beside the reader. The browser requests it only for visible or nearby words that need the bank.
+If you embed the reader, pass `water_url` to `mount_reader` when the file is outside the page directory.
+The bank holds eight loops. A passage uses each loop once before it repeats a loop.
+The passage ID and the order of water words keep the selection stable across visits and changes to the layout.
+
 ### Stress the reader
 
 Open `stress.html` in the same build. Choose Whisper, Rift or Drown. Select 1 to 128 voices.
 Each word uses a separate effect span. For example, open `stress.html?effect=rift&voices=128` to start with 128 Rifts.
 The page generates two passages in memory and sends them through the WASM reader.
+Use the Drown menu to compare the general program, the dedicated procedural program, the bank and the reactive bank.
+Open `stress.html?effect=drown:reactive&voices=128` to try the wave at full load.
 Use **Turn 8 times** to replace the passage every 450 ms. Use **Stop** to release the reader and keep the last sample.
 
 **GPU ready** counts words with a successful presentation. **In view** counts the ready words in the viewport below the controls.
@@ -74,9 +90,9 @@ Copy cost increases with the visible effect area.
 The runtime removes each canvas when its effect ends.
 Reduced motion uses a settled frame.
 
-A text run with Whisper alone uses a dedicated WGSL program.
+Whisper alone and the book reader's Drown variants use dedicated WGSL programs.
 Other text stacks, panels and transitions use the general program.
-Both programs share the device, atlas and limit for spare draws.
+All text programs share the device, atlas and limit for spare draws.
 On WebGPU, vgpu runs the WGSL.
 vgpu 0.6 takes only prepared shaders (ShaderSource v2).
 `prepareShader()` from `@vgpu/wgsl/prepare` prepares each shader at build time, so a page never loads the WGSL parser.
@@ -157,7 +173,7 @@ See [Lint checks](docs/lint.md) for the JavaScript rules, the WGSL check, and th
 
 Run `bun run test` for the JavaScript tests.
 Run `cargo test --locked --workspace` for the chapter compiler and runtime tests.
-Run `bun run check:text-shader` to validate both text programs on a WebGPU device.
+Run `bun run check:text-shader` to validate all text programs on a WebGPU device.
 
 Run `bun run gpu:whisper --before archive/pre-next --executable "$CHROME_PATH" --out dist/walks` to compare first use.
 This compares native text, cold and ready general programs, and cold Whisper in separate profiles.

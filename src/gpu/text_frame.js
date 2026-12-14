@@ -61,7 +61,10 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
   for (const item of items) {
     if (!item.presentation) continue;
     // Returning from a hidden state needs a picture even at the still level.
-    if (!budget.due(item, now) && item.target.getAttribute(ready_attribute(item)) === "ready") continue;
+    // A quality step to still must not freeze the last visible ripple.
+    const settle = item.handle.settle_at !== undefined && now >= item.handle.settle_at;
+
+    if (!settle && !budget.due(item, now) && item.target.getAttribute(ready_attribute(item)) === "ready") continue;
     const level = budget.level_of(item);
     const marker = String(LEVELS.indexOf(level));
     if (item.target.getAttribute("data-folly-gpu-level") !== marker)

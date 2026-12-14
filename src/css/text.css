@@ -23,6 +23,10 @@
   display: inline-block;
 }
 
+.sol__text_fx_drown[role="button"] {
+  cursor: pointer;
+}
+
 .sol__text_fx_whisper {
   font-style: italic;
   letter-spacing: calc(

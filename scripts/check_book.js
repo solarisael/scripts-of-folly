@@ -29,6 +29,10 @@ try {
   });
   const page = await browser.newPage();
   const errors = [];
+  let banks = 0;
+  page.on("request", (request) => {
+    if (request.url().endsWith("/water.bin")) banks++;
+  });
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -45,7 +49,18 @@ try {
     await page.click("nav button:last-child");
     await page.waitForSelector('[data-passage-id="landing"]');
     assert.equal(await page.evaluate(() => document.activeElement.textContent), "The landing");
-    assert.equal(await page.$("article canvas"), null);
+    assert.equal(await page.$("article .sol__text_fx_whisper"), null);
+
+    if (query) {
+      assert.equal(await page.$("article canvas"), null);
+      assert.equal(banks, 0);
+    } else {
+      await page.waitForFunction(() =>
+        document.querySelectorAll('.sol__text_fx_drown[data-folly-gpu-text="ready"] canvas').length === 2,
+      );
+      assert.equal(banks, 1);
+    }
+
     await page.click("nav button:first-child");
     await page.waitForSelector('[data-passage-id="shore"]');
 
@@ -64,7 +79,7 @@ try {
       assert.deepEqual(pixels, [true]);
     }
     assert.deepEqual(errors, []);
-    console.log(query ? "Native chapter and navigation OK" : "Whisper pixels and navigation OK");
+    console.log(query ? "Native chapter and navigation OK" : "Shared water, Whisper pixels and navigation OK");
   }
 
   if (process.argv[2]) await page.screenshot({ path: process.argv[2] });

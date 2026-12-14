@@ -9,3 +9,7 @@ From the very last step, a voice said {{fx:whisper}}stay.{{/fx}}
 She put her ear to the opening.
 
 Someone down there was listening, too.
+
+She touched the {{fx:drown:reactive}}water{{/fx}}.
+
+{{fx:drown:baked}}The whole staircase shivered.{{/fx}}

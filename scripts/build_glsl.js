@@ -29,6 +29,18 @@ export const TEXT_SHADERS = [
     shader: "src/gpu/whisper/wgsl.generated.js",
     glsl: "src/gpu/whisper/glsl.generated.js",
   },
+  {
+    source: "src/gpu/wgsl.js",
+    name: "DROWN_WGSL_SOURCE",
+    shader: "src/gpu/drown/wgsl.generated.js",
+    glsl: "src/gpu/drown/glsl.generated.js",
+  },
+  {
+    source: "src/gpu/wgsl.js",
+    name: "WATER_WGSL_SOURCE",
+    shader: "src/gpu/water/wgsl.generated.js",
+    glsl: "src/gpu/water/glsl.generated.js",
+  },
 ];
 
 const SHADERS = [

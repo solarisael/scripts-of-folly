@@ -14,7 +14,10 @@
       <label>Effect <select id="effect" disabled>
         <option value="whisper">Whisper</option>
         <option value="rift">Rift</option>
-        <option value="drown">Drown</option>
+        <option value="drown:general">Drown · general</option>
+        <option value="drown">Drown · procedural</option>
+        <option value="drown:baked">Drown · baked</option>
+        <option value="drown:reactive">Drown · reactive</option>
       </select></label>
       <strong id="backend">Opening</strong>
     </header>
@@ -40,6 +43,7 @@
           <div><dt>Worst gap</dt><dd id="gap">—</dd></div>
         </dl>
       </section>
+      <p id="hint" hidden>Tap a word or focus it and press Enter. Watch the wave cross the next line.</p>
       <div id="reader"><p role="status">Listening for the first voice…</p></div>
       <footer>Each voice is a separate text effect. The page clock measures browser frames, not shader updates. Choose a load to reset the peak.</footer>
     </main>

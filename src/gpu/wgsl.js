@@ -20,7 +20,7 @@ import { WHISPER_WGSL } from "./effects/whisper.wgsl.js";
 import { SIGIL_PULSE_WGSL } from "./effects/sigil_pulse.wgsl.js";
 import { VEIL_WGSL } from "./effects/veil.wgsl.js";
 import { CADENCE_ORACULAR_WGSL } from "./effects/cadence_oracular.wgsl.js";
-import { DROWN_WGSL } from "./effects/drown.wgsl.js";
+import { DROWN_WGSL, WATER_WGSL } from "./effects/drown.wgsl.js";
 
 // The text programs. A program is its parts end to end. Each part starts and
 // ends with a line break, so two parts stand one blank line apart. The parts
@@ -57,13 +57,15 @@ const BINDINGS = {
 const bindings = (...names) =>
   `\n${names.map((name) => BINDINGS[name]).join("\n")}\n`;
 
-// The universal program: every effect, motion and transition. It draws any
-// valid stack.
-export const WGSL_SOURCE = [
-  VERTEX_OUT,
-  bindings(...Object.keys(BINDINGS)),
-  EFFECT_ACTIVE_WGSL,
-  String.raw`
+const WATER_BINDINGS = String.raw`
+@group(0) @binding(12) var water_bank: texture_2d<f32>;
+// Column, offset in cycles, speed multiplier, horizontal mirror sign.
+@group(0) @binding(13) var<uniform> variation: vec4f;
+// Origin from the capture center in CSS px, elapsed seconds, strength.
+@group(0) @binding(14) var<uniform> ripple: vec4f;
+`;
+
+const HASH21_WGSL = String.raw`
 // A value in [0, 1) for a point. The point is rounded to 1/64 and hashed as
 // integers, so WebGPU and the WebGL2 leg give the same value. The old
 // fract(sin(dot(p, k)) * 43758.5) form diverged: at p = an effect size the dot
@@ -74,7 +76,15 @@ fn hash21(point: vec2f) -> f32 {
   let hashed = ink_pcg3(vec3u(bitcast<vec2u>(cell), 2654435769u));
   return f32(hashed.x >> 8u) * (1.0 / 16777216.0);
 }
-`,
+`;
+
+// The universal program: every effect, motion and transition. It draws any
+// valid stack.
+export const WGSL_SOURCE = [
+  VERTEX_OUT,
+  bindings(...Object.keys(BINDINGS)),
+  EFFECT_ACTIVE_WGSL,
+  HASH21_WGSL,
   INK_NOISE_WGSL,
   String.raw`
 
@@ -428,27 +438,21 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
 `,
 ].join("");
 
-// Whisper alone. For a stack that holds only Whisper, and no transition, it
-// draws what the universal program draws from the same values: the same clip,
-// the same shade hook, and the captured glyph at zero intensity. It holds no
-// other effect, no motion and no transition, so it declares neither
-// `transition` nor `travel`, and it reads no slot but its own.
-export const WHISPER_WGSL_SOURCE = [
-  VERTEX_OUT,
-  bindings(
-    "frame", "rect", "clip", "surface", "base",
-    "settings", "colors", "glyph", "glyph_sampler", "soft_glyph",
-  ),
-  EFFECT_ACTIVE_WGSL,
-  INK_NOISE_WGSL,
+const ALONE_BINDINGS = bindings(
+  "frame", "rect", "clip", "surface", "base",
+  "settings", "colors", "glyph", "glyph_sampler", "soft_glyph",
+);
+
+const ALONE_INK_WGSL = [
   EFFECT_COLOR_WGSL,
   SAMPLE_RGBA_WGSL,
   SOFT_MASK_WGSL,
   OVER_WGSL,
   CSS_TO_UV_WGSL,
   INK_STRUCT_WGSL,
-  WHISPER_WGSL,
-  String.raw`
+];
+
+const ALONE_VERTEX_WGSL = String.raw`
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
   var points = array<vec2f, 6>(
@@ -468,7 +472,22 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
 
   return output;
 }
+`;
 
+// Whisper alone. For a stack that holds only Whisper, and no transition, it
+// draws what the universal program draws from the same values: the same clip,
+// the same shade hook, and the captured glyph at zero intensity. It holds no
+// other effect, no motion and no transition, so it declares neither
+// `transition` nor `travel`, and it reads no slot but its own.
+export const WHISPER_WGSL_SOURCE = [
+  VERTEX_OUT,
+  ALONE_BINDINGS,
+  EFFECT_ACTIVE_WGSL,
+  INK_NOISE_WGSL,
+  ...ALONE_INK_WGSL,
+  WHISPER_WGSL,
+  ALONE_VERTEX_WGSL,
+  String.raw`
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4f {
   if (input.css.x < clip.x || input.css.y < clip.y
@@ -487,4 +506,62 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
   return over(ink.behind, ink.core_color, pixel.a * ink.core_alpha);
 }
 `,
+].join("");
+
+const DROWN_ALONE_FRAGMENT_WGSL = String.raw`
+fn drown_sample(uv: vec2f) -> Ink {
+  let pixel = sample_rgba(uv);
+
+  return Ink(vec4f(0.0), pixel.rgb, 1.0, pixel.a);
+}
+
+@fragment
+fn fs_main(input: VertexOut) -> @location(0) vec4f {
+  if (input.css.x < clip.x || input.css.y < clip.y
+      || input.css.x > clip.z || input.css.y > clip.w) {
+    return vec4f(0.0);
+  }
+
+  var ink: Ink;
+
+  if (effect_active(drown_slot)) {
+    ink = drown_single(input.uv, frame.z);
+  } else {
+    ink = drown_sample(input.uv);
+  }
+
+  return over(ink.behind, ink.core_color, ink.glyph_alpha * ink.core_alpha);
+}
+`;
+
+// Drown alone uses the universal program's procedural water and ink hooks.
+export const DROWN_WGSL_SOURCE = [
+  VERTEX_OUT,
+  ALONE_BINDINGS,
+  EFFECT_ACTIVE_WGSL,
+  HASH21_WGSL,
+  INK_NOISE_WGSL,
+  ...ALONE_INK_WGSL,
+  DROWN_WGSL,
+  ALONE_VERTEX_WGSL,
+  String.raw`
+fn drown_single(uv: vec2f, time: f32) -> Ink {
+  let moved = drown_motion(uv, time);
+
+  return drown_shade(moved, time, drown_sample(moved));
+}
+`,
+  DROWN_ALONE_FRAGMENT_WGSL,
+].join("");
+
+// The bank replaces only the procedural field; the ink and sink stay live.
+export const WATER_WGSL_SOURCE = [
+  VERTEX_OUT,
+  ALONE_BINDINGS,
+  WATER_BINDINGS,
+  EFFECT_ACTIVE_WGSL,
+  ...ALONE_INK_WGSL,
+  WATER_WGSL,
+  ALONE_VERTEX_WGSL,
+  DROWN_ALONE_FRAGMENT_WGSL,
 ].join("");
