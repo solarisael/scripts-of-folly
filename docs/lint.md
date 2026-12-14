@@ -19,8 +19,8 @@ The last command needs naga-cli 30.0.1 on `PATH`. CI runs the same checks.
 - JavaScript shader sources cannot use the `document` and `window` globals. The shader build runs without a DOM.
 
 The JavaScript rules check dot access, including optional chains. They do not resolve aliases or computed properties.
-The page loop owns text effects and scene compositions. Independent features still request frames, and the terminal opens its own GPU.
-See the [owner list](../README.md) for their roles. The lint does not enforce a repository-wide frame rule or check plane callbacks.
+The page loop owns text effects and scene compositions. The terminal schedules its own work and needs a WebGPU lease.
+See the [owner list](lifecycle.md) for their roles. The lint does not enforce a repository-wide frame rule or check plane callbacks.
 
 ## WGSL modules
 

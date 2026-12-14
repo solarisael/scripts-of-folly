@@ -1,5 +1,7 @@
 # Scene layers
 
+[Manual](README.md) · [Frame budget](rendering.md) · [Resource lifetime](lifecycle.md)
+
 Import `scene_for` from `scripts-of-folly/scene`.
 The utility uses the DOM as its scene graph.
 Layer registration creates no canvas, GPU device, or animation loop.
@@ -141,7 +143,8 @@ Keep accessible source content available when rendering fails.
 
 Call `input.dispose()` to remove an input and release its uploaded image.
 Layer disposal removes its registered inputs.
-Call `compositor.dispose()` to release its resources. The last client releases the page device.
+Call `compositor.dispose()` to release its resources.
+The last client releases the page renderer. The document can reuse the physical device on the next route.
 Output layer disposal also releases the compositor.
 Disposal does not remove or hide the source DOM.
 

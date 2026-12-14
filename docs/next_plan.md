@@ -1,6 +1,7 @@
 # Folly next: interactive books and responsive text
 
-Status: design for the `next` branch. No runtime change ships with this plan.
+Historical proposal for the `next` branch. The examples below include features and file names that differ from the release.
+Use the [manual](README.md) for current behavior and the [measurement report](performance.md) for results.
 
 The [book engine](#book-engine) lets an author give a passage different behaviour on a later visit.
 The [first renderer experiment](#which-version-to-compare) measures the first cold scroll to Whisper.
@@ -235,7 +236,7 @@ Measure WebGPU separately. A similar frame gap does not identify the same cause.
 Write a new material planner and program selector. Use the tagged implementation as the reference for pictures and behaviour.
 Keep the [public exports](../package.json), markup, CSS, hydration, capture and presentation contracts.
 Preserve the shared clock, admission, budget and per-scale atlas for text and registered scenes.
-Independent features keep their [existing owners](../README.md). Do not add a device, loop or canvas per variant.
+Independent features keep their [existing owners](lifecycle.md). Do not add a device, loop or canvas per variant.
 
 Today [the backend](../src/gpu/backend.js) selects one shader and pools draws by kind.
 [The entry shader](../src/gpu/wgsl.js) branches on slot settings. The compiler sees all reachable paths even for one phrase.
@@ -299,7 +300,7 @@ Keep readiness of a program separate from successful presentation of a particula
 
 Keep failure local to the key unless the device is lost. Allow another attempt only on explicit retry or a new generation.
 A route swap cancels route clients. Persistent clients survive. A stopped document cannot open another device.
-Respect [the host contract](../README.md): distinguish refusal during admission from loss after admission.
+Respect [the host contract](lifecycle.md). Distinguish refusal during admission from loss after admission.
 
 ### Where a wait is allowed
 
@@ -417,7 +418,7 @@ Run the [repository checks](lint.md). Extend `bun run check:text-shader` to vali
 Require that check before merging the first variant.
 The [current workflow](../.github/workflows/glsl.yml) checks pull requests and selected branches. Add `next` to push checks before runtime work.
 Use `bun run gpu:compare --before archive/pre-next --executable "$CHROME_PATH"` for the software WebGL2 comparison.
-Use the [hardware checks](../README.md#checks-for-a-change-to-the-gpu-text-runtime) for shared scenes, loss, disposal and both motion modes.
+Use the [hardware checks](performance.md) for shared scenes, loss, disposal and both motion modes.
 
 In a separate site checkout, pin the candidate commit and update its lockfile together.
 Check all imports, including tests that bypass the package exports. Move those tests to public behaviour before removing internal paths.
