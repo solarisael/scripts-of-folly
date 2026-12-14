@@ -43,40 +43,51 @@ const drawables = new WeakMap();
 
 const wgsl_bindings = (wgsl, label) => {
   const names = new Map();
+
   for (const [, first, a, b, name] of wgsl.matchAll(WGSL_BINDING)) {
     const [group, binding] = first === "group" ? [a, b] : [b, a];
     names.set(`${group}_${binding}`, name);
   }
+
   const samplers = new Map();
+
   for (const [, texture, paired] of wgsl.matchAll(WGSL_SAMPLED)) {
     const known = samplers.get(texture);
+
     if (known && known !== paired) {
       throw new Error(
         `${label}: ${texture} is sampled with ${known} and ${paired}; GLSL binds one sampler per texture.`,
       );
     }
+
     samplers.set(texture, paired);
   }
+
   return { names, samplers };
 };
 
 const binding_name = (bindings, glsl_name, label) => {
   const match = GLSL_BINDING.exec(glsl_name);
   const name = match && bindings.names.get(`${match[1]}_${match[2]}`);
+
   if (!name) {
     throw new Error(`${label}: no WGSL binding behind GLSL "${glsl_name}".`);
   }
+
   return name;
 };
 
 const reflect_program = (gl, handle, bindings, label) => {
   const blocks = new Map();
   const block_count = gl.getProgramParameter(handle, gl.ACTIVE_UNIFORM_BLOCKS);
+
   for (let block = 0; block < block_count; block += 1) {
     const layout = block_layout(gl, handle, block, label);
     const name = binding_name(bindings, layout.first_member, label);
+
     if (!blocks.has(name))
       blocks.set(name, { name, point: blocks.size, layout });
+
     gl.uniformBlockBinding(handle, block, blocks.get(name).point);
   }
 
@@ -89,14 +100,19 @@ const reflect_program = (gl, handle, bindings, label) => {
     uniforms,
     gl.UNIFORM_BLOCK_INDEX,
   );
+
   for (const uniform of uniforms) {
     const { name: glsl_name } = gl.getActiveUniform(handle, uniform);
+
     if (block_of[uniform] !== -1 || !GLSL_BINDING.test(glsl_name)) continue;
+
     const name = binding_name(bindings, glsl_name, label);
+
     if (!textures.has(name)) {
       const paired = bindings.samplers.get(name);
       textures.set(name, { name, sampler: paired, unit: textures.size });
     }
+
     const location = gl.getUniformLocation(handle, glsl_name);
     gl.uniform1i(location, textures.get(name).unit);
   }
@@ -109,12 +125,23 @@ const reflect_program = (gl, handle, bindings, label) => {
   };
 };
 
+// Loss can precede webglcontextlost. Unlike disposal of one draw or lease,
+// it invalidates every program sharing this context.
+const check_draw = ({ gpu, label, disposed }) => {
+  if (gpu.context_lost || gpu.gl.isContextLost()) {
+    gpu.programs.clear();
+    throw new Error(`${label}: WebGL2 context lost.`);
+  }
+  if (disposed) throw new Error(`${label}: the draw is disposed.`);
+  if (gpu.disposed) throw new Error(`${label}: the WebGL2 gpu is disposed.`);
+};
+
 // A status query waits until the driver has compiled and linked, so a link
 // reads no status until its program is needed: both stages compile and the
 // program links in one go, and the shader logs are read only on failure.
 // gpu.programs holds one link for each GLSL pair, shared by every effect and
 // draw of that shader, from its start.
-const start_link = (gpu, source, glsl) => {
+const start_link = ({ gpu, source, glsl }) => {
   const { gl } = gpu;
   const vertex = glsl.vert ?? FULLSCREEN_VERTEX;
   const key = `${vertex}\n${glsl.frag}`;
@@ -131,9 +158,11 @@ const start_link = (gpu, source, glsl) => {
     gl.shaderSource(shader, text);
     gl.compileShader(shader);
     gl.attachShader(handle, shader);
+
     return shader;
   });
   gl.linkProgram(handle);
+
   const link = {
     key,
     handle,
@@ -145,17 +174,23 @@ const start_link = (gpu, source, glsl) => {
     done: null,
   };
   gpu.programs.set(key, link);
+
   return link;
 };
 
 // The one status query of a link; it waits while the driver still links. A
 // failed link keeps its reason for the effects that share it and leaves the
 // cache, so a later compile of the source starts again.
-const settle_link = (gpu, link) => {
+const settle_link = (state, link) => {
+  const { gpu } = state;
   const { gl } = gpu;
   const { handle, shaders } = link;
+  const linked = gl.getProgramParameter(handle, gl.LINK_STATUS);
 
-  if (gl.getProgramParameter(handle, gl.LINK_STATUS)) {
+  // LINK_STATUS can block until the context is already gone.
+  check_draw(state);
+
+  if (linked) {
     link.state = "linked";
     for (const shader of shaders) gl.detachShader(handle, shader);
   } else {
@@ -170,27 +205,48 @@ const settle_link = (gpu, link) => {
     gpu.programs.delete(link.key);
     gl.deleteProgram(handle);
   }
+
   for (const shader of shaders) gl.deleteShader(shader);
+
   link.shaders = [];
 };
 
-const finish_link = (gpu, link, label) => {
-  if (link.state === "linking") settle_link(gpu, link);
+const finish_link = (state, link) => {
+  const { gpu, label } = state;
+
+  check_draw(state);
+
+  // A synchronous draw may already have settled this waiter's link.
+  if (link.state !== "failed" && gpu.programs.get(link.key) !== link)
+    throw new Error(`${label}: the WebGL2 program is stale.`);
+
+  if (link.state === "linking") settle_link(state, link);
 
   if (link.state === "failed") throw new Error(`${label}: ${link.failure}`);
 
-  link.program ??= reflect_program(
-    gpu.gl,
-    link.handle,
-    wgsl_bindings(link.wgsl, label),
-    label,
-  );
+  if (!link.program) {
+    const program = reflect_program(
+      gpu.gl,
+      link.handle,
+      wgsl_bindings(link.wgsl, label),
+      label,
+    );
 
-  return link.program;
+    check_draw(state);
+
+    link.program = program;
+  }
+
+  state.program = link.program;
 };
 
-const link_program = (gpu, source, glsl, label) =>
-  finish_link(gpu, start_link(gpu, source, glsl), label);
+const compile_sync = (state) => {
+  check_draw(state);
+
+  if (!state.program) finish_link(state, start_link(state));
+
+  return state.program;
+};
 
 // Resolves once the driver has finished `link`, without waiting on the main
 // thread: KHR_parallel_shader_compile answers COMPLETION_STATUS_KHR at once.
@@ -198,11 +254,14 @@ const link_program = (gpu, source, glsl, label) =>
 // comes one task later, so the other links of the caller start first.
 const link_done = (gpu, link) => {
   link.done ??= new Promise((resolve) => {
-    const { gl, parallel_compile } = gpu;
+    // The lease that started the link may retire before another waiter.
+    const { gl, parallel_compile, programs } = gpu;
+
     const poll = () => {
       if (
         !parallel_compile ||
         link.state !== "linking" ||
+        programs.get(link.key) !== link ||
         gl.isContextLost() ||
         gl.getProgramParameter(
           link.handle,
@@ -223,6 +282,7 @@ const link_done = (gpu, link) => {
 
 const apply_output = (gl, state) => {
   const blend = state.blend;
+
   if (blend) {
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.FUNC_ADD);
@@ -234,32 +294,30 @@ const apply_output = (gl, state) => {
 };
 
 const use_program = (state) => {
-  if (state.disposed) throw new Error(`${state.label}: the draw is disposed.`);
-
   const { gl } = state.gpu;
-  state.program ??= link_program(
-    state.gpu,
-    state.source,
-    state.glsl,
-    state.label,
-  );
-  const program = state.program;
+  const program = compile_sync(state);
+
   gl.useProgram(program.handle);
+
   for (const block of program.blocks) bind_block(state, block);
   for (const binding of program.textures) bind_texture(state, binding);
+
   state.dirty = false;
   apply_output(gl, state);
+
   return program;
 };
 
 const draw_arrays = (state, program, call) => {
   const { gl } = state.gpu;
   const counts = { ...state.counts, ...call };
+
   if (program.first_instance) {
     gl.uniform1ui(program.first_instance, counts.firstInstance ?? 0);
   } else if (counts.firstInstance) {
     throw new Error(`${state.label}: firstInstance needs instance_index.`);
   }
+
   gl.drawArraysInstanced(
     state.mode,
     counts.firstVertex ?? 0,
@@ -270,19 +328,26 @@ const draw_arrays = (state, program, call) => {
 
 export const encode = (drawable, call = {}) => {
   const state = drawables.get(drawable);
+
   if (!state) throw new Error("frame.pass takes a WebGL2 effect or draw.");
+
   draw_arrays(state, use_program(state), call);
 };
 
 const output_state = (gl, options, label) => {
   const blend = options.blend && BLEND_PRESETS[options.blend];
+
   if (options.blend && !blend) {
     throw new Error(`${label}: the WebGL2 leg mirrors blend presets only.`);
   }
+
   const topology = TOPOLOGIES[options.topology ?? "triangle-list"];
+
   if (!topology)
     throw new Error(`${label}: no "${options.topology}" topology.`);
+
   const mask = options.writeMask ?? ["r", "g", "b", "a"];
+
   return {
     blend,
     write_mask: ["r", "g", "b", "a"].map((channel) => mask.includes(channel)),
@@ -293,11 +358,13 @@ const output_state = (gl, options, label) => {
 const create_drawable = (gpu, source, options, counts) => {
   const label = options.label ?? "effect";
   const glsl = shader_glsl(source);
+
   if (!glsl) {
     throw new Error(
       `${label}: the WebGL2 leg needs shader_module(shader, { frag }) from scripts-of-folly/webgl2.`,
     );
   }
+
   const state = {
     gpu,
     source,
@@ -311,32 +378,42 @@ const create_drawable = (gpu, source, options, counts) => {
     ...output_state(gpu.gl, options, label),
     counts,
   };
+
   const drawable = {
     set(values) {
       Object.assign(state.bag, values);
       // Omitted bindings can still hold objects that the caller mutated.
       state.dirty = true;
-      return drawable;
-    },
-    compileSync() {
-      state.program ??= link_program(gpu, source, glsl, label);
-      return drawable;
-    },
-    async compile() {
-      if (!state.program) {
-        const link = start_link(gpu, source, glsl);
-        await link_done(gpu, link);
-        state.program ??= finish_link(gpu, link, label);
-      }
 
       return drawable;
     },
+
+    compileSync() {
+      compile_sync(state);
+
+      return drawable;
+    },
+
+    async compile() {
+      check_draw(state);
+
+      if (state.program) return drawable;
+
+      const link = start_link(state);
+      await link_done(gpu, link);
+
+      finish_link(state, link);
+
+      return drawable;
+    },
+
     // The program stays with the gpu for other draws of the shader. The
     // uniform buffers and the bound resources belong to this drawable.
     dispose() {
       if (state.disposed) return;
 
       state.disposed = true;
+
       for (const buffer of state.buffers.values()) {
         gpu.gl.deleteBuffer(buffer.handle);
       }
@@ -346,6 +423,7 @@ const create_drawable = (gpu, source, options, counts) => {
     },
   };
   drawables.set(drawable, state);
+
   return drawable;
 };
 
@@ -354,19 +432,23 @@ export const effect = (gpu, source, options = {}) =>
 
 const refused_draw_options = (options) => {
   const refused = REFUSED_DRAW_OPTIONS.filter((key) => key in options);
+
   if (options.cull && options.cull !== "none") refused.push("cull");
+
   return refused;
 };
 
 export const draw = (gpu, options) => {
   const label = options.label ?? "draw";
   const refused = refused_draw_options(options);
+
   if (refused.length) {
     throw new Error(`${label}: the WebGL2 leg does not mirror ${refused}.`);
   }
   if (typeof shader_glsl(options.shader)?.vert !== "string") {
     throw new Error(`${label}: a WebGL2 draw needs a generated .vert.`);
   }
+
   return create_drawable(gpu, options.shader, options, {
     vertices: options.vertices ?? 3,
     instances: options.instances ?? 1,
