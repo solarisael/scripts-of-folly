@@ -10,7 +10,7 @@ The reader remembers the discovery. The renderer only receives the text and its 
 | --- | --- |
 | Write a discovery, reveal text or make water respond to touch | [Write a book](writing.md) |
 | Choose a treatment, combine effects or mark a block | [Effect catalogue](effects.md) |
-| Connect a site, an editor or a Markdown publisher | [Web integration, the Loom and Solarisael](integration.md) |
+| Connect a site, an editor or a Markdown publisher | [Web integration](integration.md) |
 | Compile chapters, embed a reader or keep a bookmark | [Book runtime](reader.md) |
 | Follow a phrase from browser layout to the display | [Rendering and frame budget](rendering.md) |
 | Understand the math or change a program | [Shaders](shaders.md) |
@@ -48,6 +48,10 @@ A discovery changes the book state. A ripple changes the image for a short time.
 These events have different owners. For example, a GPU failure must not erase a discovery.
 
 ## Proposed extensions
+
+**Tear** (Portuguese for *loom*) is the planned independent authoring workstation.
+The [editor boundary](integration.md#tear-and-the-engine) explains how a draft and its published version should use the same engine.
+The diagram above shows the current Loom. Folly works without either editor.
 
 These designs are separate from the release guides. The current parser does not accept the proposed syntax.
 

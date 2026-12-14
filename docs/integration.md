@@ -1,4 +1,4 @@
-# Web integration, the Loom and Solarisael
+# Web integration and authoring tools
 
 [Manual](README.md) · [Effects](effects.md) · [Lifecycle](lifecycle.md)
 
@@ -76,6 +76,43 @@ The following example describes Solarisael release `c420d98`, which pins Folly `
 
 A library commit alone does not update the Loom. The host must update its pin and publish a new build.
 The desk supports web effects. It does not build interactive books or interpret the book's `!letter` and `?letter` rules.
+
+## Tear and the engine
+
+**Proposed integration.** Tear is the planned independent successor to the Loom. The Portuguese noun *tear* means *loom*.
+The existing editor still runs inside Solarisael. The examples below describe the target behavior, not new package exports.
+
+| Owner | Decisions |
+| --- | --- |
+| Tear | Edit the manuscript. Link passages to events. Let the author compare drafts and simulated readers. |
+| Scripts of Folly | Parse supported markers, validate the book, resolve the passage and render the selected effects. |
+| Publishing host | Keep revisions, authorize access, store progress and decide what a reader can share. |
+
+A writer should be able to start with plain prose. A developer should be able to use Folly without the workstation or a service account.
+Keep editor panels, account credentials and host-specific policies outside the engine.
+
+### Preview the same passage twice
+
+Use the [sample question](../examples/book/shore.md) as a comparison. Hold the manuscript revision and passage fixed.
+Give one preview a fresh reader. Give a second reader the `letter` fact through the discovery in [The letter](../examples/book/letter.md).
+Return to the shore. The first question stays plain. The second uses Whisper.
+
+Use separate reader instances and roots. Give each root one controller owner. Follow the [embedding guide](reader.md) for mounting and disposal.
+Keep preview saves separate from real progress. Discard late results when the author changes the draft or reader.
+An editor must never publish an unsaved preview or grant access through a simulated discovery.
+
+The [narrative proposal](narrative-model.md) adds a harder comparison. A reader heard about the letter. Another reader broke the seal.
+Only the second reader meets a personal witness condition. The current fact set cannot express this distinction.
+The editor should explain the difference using the same decision that selected the text. Keep private explanations out of public output.
+
+### Keep the preview compatible
+
+Pin compatible engine versions in the editor and publisher. Check a round trip from the draft through export, compilation and the published view.
+Compare text, links, actions and effect settings. Repeat with graphics off. A difference in graphics must not change the story.
+
+Use the current [material rules](effects.md) for simultaneous effects. The [ordered effects proposal](ordered-effects.md) describes a separate sequence of image operations.
+A list reorder alone cannot implement that sequence. If the publisher lacks a required feature, keep the draft and identify the unsupported operation.
+Do not discard a condition or change the order to make publication succeed.
 
 ## What goes into a release
 
