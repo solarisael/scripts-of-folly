@@ -62,13 +62,16 @@ const asset = name => new URL(name, manifest).href;
 
 async function json(url) {
   const response = await fetch(url);
+
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
+
   return response.json();
 }
 
 async function loadBook() {
   const book = await json(manifest);
   book.chapters = await Promise.all(book.chapters.map(name => json(asset(name))));
+
   return book;
 }
 
@@ -78,23 +81,24 @@ async function openReader() {
   const reader = Reader.from_book(JSON.stringify(book));
   const key = `folly:book:${book.id}`;
   let saved;
-  let canSave = false;
+
   try {
     saved = localStorage.getItem(key);
-    if (saved !== null) reader.restore(saved);
-    canSave = true;
   } catch {
-    status.textContent = "Cannot use this bookmark. Reading without saving.";
+    status.textContent = "Cannot read storage. Reading without saving.";
   }
 
   function on_change(view) {
-    if (!canSave) return;
+    if (saved === undefined) return;
+
     try {
       const next = reader.save();
+
       if (localStorage.getItem(key) !== saved) {
         status.textContent = "Another tab changed your bookmark. Reload to use it.";
         return;
       }
+
       localStorage.setItem(key, next);
       saved = next;
       status.textContent = `Saved: ${view.passage.title}`;
@@ -104,10 +108,16 @@ async function openReader() {
   }
 
   let mounted;
+
   try {
     mounted = mount_reader(root, reader, {
       gpu: true,
       water_url: asset("water.bin"),
+      bookmark: saved,
+      on_restore_error() {
+        saved = undefined;
+        status.textContent = "Cannot use this bookmark. Reading without saving.";
+      },
       on_change,
     });
   } catch (error) {
@@ -117,6 +127,7 @@ async function openReader() {
 
   window.addEventListener("pagehide", event => {
     if (event.persisted) return;
+
     mounted.dispose();
     reader.free();
   });
@@ -128,7 +139,7 @@ openReader().catch(error => {
 });
 ```
 
-The [sample entry](../examples/book/main.js) also displays the passage number. The [sample CSS](../examples/book/book.css) styles the page, focus indicators and discovery buttons. The package stylesheet supplies the Folly effects, not that page design.
+The [sample entry](../examples/book/main.js) uses `mounted.initial_index + 1` for the opening passage number and `view.index + 1` on subsequent changes. The [sample CSS](../examples/book/book.css) styles the page, focus indicators and discovery buttons. The package stylesheet supplies the Folly effects, not that page design.
 
 ### Mount options
 
@@ -137,7 +148,9 @@ The [sample entry](../examples/book/main.js) also displays the passage number. T
 | `gpu` | `true` | Installs the GPU text controller and water input. Use `false` for native text or if the host already manages GPU effects on the root. |
 | `water_url` | `"water.bin"` | URL of the water bank. The browser resolves a relative URL against the document base, not the manifest. |
 | `general_drown` | `false` | Use `true` to compare the general program with the dedicated program for a single `drown` effect. This does not select the water bank. |
-| `on_change` | None | Receives the parsed view after a turn or discovery through the mounted controls. It does not run on initial display or a water tap. |
+| `bookmark` | None | A saved JSON string for `reader.restore()`. Omit it or pass `null` or `undefined` to open the current passage. |
+| `on_restore_error` | None | Receives the restore error. Return normally to open the reader's unchanged state. Without a handler, a rejected bookmark throws and nothing mounts. |
+| `on_change` | None | Receives the parsed view after a turn or discovery through the mounted controls. It does not run on initial display, bookmark restoration or a water tap. |
 
 With `gpu: false`, the mount still creates effect spans and discovery buttons. It does not provide water fields or wave input to a separate controller. Use the reader's own controller for the bank treatments.
 
@@ -149,7 +162,7 @@ flowchart TD
     B[Initialize WebAssembly] --> C
     C --> D{Bookmark available?}
     D -->|No| M[Mount current passage]
-    D -->|Yes| R[Restore before mounting]
+    D -->|Yes| R[Restore on mount]
     R -->|Valid| M
     R -->|Invalid| P[Keep original bookmark and disable writes]
     P --> M
@@ -161,9 +174,11 @@ flowchart TD
     X --> F[Free Reader]
 ```
 
-The [DOM adapter](../src/book/reader.js) reads `reader.current()` on mount. It appends an article and navigation buttons. It writes the passage ID to `root.dataset.passageId`. It inserts text as text nodes, not HTML. Mounting does not move focus.
+The [DOM adapter](../src/book/reader.js) uses the view returned by `reader.restore(bookmark)` or, without a bookmark, `reader.current()`. The mount's `initial_index` is the zero-based index of that first view. You do not need another `current()` call to number the page.
 
-A turn or discovery replaces the passage contents with new nodes. The adapter updates the navigation buttons and focuses the new heading. A late GPU result for an old node cannot replace the new text. The adapter ignores clicks from detached discovery buttons.
+The adapter appends an article and navigation buttons. It writes the passage ID to `root.dataset.passageId`. It inserts text as text nodes, not HTML. Mounting does not move focus.
+
+A turn or discovery replaces the passage contents with new nodes. The adapter updates the navigation buttons and focuses the new heading. If a focus handler turns again, makes a discovery or disposes the mount, `on_change` skips the superseded view. A late GPU result for an old node cannot replace the new text. The adapter ignores clicks from detached discovery buttons.
 
 On route exit, call `mounted.dispose()` before `reader.free()`. Disposal removes the reader elements and `data-passage-id`. It releases the controller and water input. It leaves other children of the root in place. You can call `dispose()` again. Free the WebAssembly reader only once. On `pagehide` with `event.persisted`, keep both objects alive for the browser's back/forward cache.
 
@@ -196,7 +211,7 @@ A standalone chapter uses `chapter:` followed by its first passage ID as its sav
 
 `restore()` checks the entire save before it changes state. It rejects malformed data, unknown fields, a different version or book, a missing passage, unknown facts and duplicate facts. Success replaces the old facts rather than merging them. Failure leaves the current passage and facts intact. See the [Rust validation cases](../crates/folly-runtime/src/tests.rs).
 
-- Restore before mounting. If the initial storage read or restore fails, the sample opens at the beginning without writing over the bookmark.
+- Pass the saved string to `mount_reader` as `bookmark` rather than restoring it separately. If the initial storage read or restore fails, the sample opens at the beginning without writing over the bookmark.
 - Save after each turn or discovery. A failed write does not stop reading.
 - Compare the stored string with the last value read or written by this tab. If another tab changed or removed it, the sample skips the write. Reload to use the stored progress.
 

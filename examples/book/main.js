@@ -20,27 +20,26 @@ async function load_book() {
   return book;
 }
 
-function bookmark(reader, id) {
-  const key = `folly:book:${id}`;
+async function open_book() {
+  const { default: init, Reader } = await import(new URL("./folly.js", import.meta.url).href);
+  const [book] = await Promise.all([load_book(), init()]);
+  const total = book.chapters.reduce((count, chapter) => count + chapter.passages.length, 0);
+  const key = `folly:book:${book.id}`;
+  const reader = Reader.from_book(JSON.stringify(book));
+  let mounted;
+
+  // null means no bookmark yet; undefined means we must not write.
   let saved;
 
-  try {
-    saved = localStorage.getItem(key);
-  } catch {
-    status.textContent = "This browser cannot save your place. You can still read here.";
-    return;
+  function number(index) {
+    folio.textContent = `${index + 1} / ${total}`;
   }
 
-  if (saved !== null) {
-    try {
-      reader.restore(saved);
-    } catch {
-      status.textContent = "This bookmark does not fit the book. Your original bookmark is unchanged.";
-      return;
-    }
-  }
+  function on_change({ index }) {
+    number(index);
 
-  return () => {
+    if (saved === undefined) return;
+
     const next = reader.save();
 
     try {
@@ -54,34 +53,44 @@ function bookmark(reader, id) {
     } catch {
       status.textContent = "This browser could not save your place. You can still read here.";
     }
-  };
+  }
+
+  function close(event) {
+    if (event?.persisted) return;
+
+    window.removeEventListener("pagehide", close);
+    mounted?.dispose();
+    reader.free();
+  }
+
+  try {
+    saved = localStorage.getItem(key);
+  } catch {
+    status.textContent = "This browser cannot save your place. You can still read here.";
+  }
+
+  try {
+    root.replaceChildren();
+    mounted = mount_reader(root, reader, {
+      gpu: graphics_enabled(),
+      bookmark: saved,
+      on_restore_error() {
+        saved = undefined;
+        status.textContent = "This bookmark does not fit the book. Your original bookmark is unchanged.";
+      },
+      on_change,
+    });
+
+    number(mounted.initial_index);
+    window.addEventListener("pagehide", close);
+  } catch (error) {
+    close();
+    throw error;
+  }
 }
 
 try {
-  const { default: init, Reader } = await import(new URL("./folly.js", import.meta.url).href);
-  const [book] = await Promise.all([load_book(), init()]);
-  const reader = Reader.from_book(JSON.stringify(book));
-  const save = bookmark(reader, book.id);
-  const total = book.chapters.reduce((count, chapter) => count + chapter.passages.length, 0);
-  const number = (index) => { folio.textContent = `${index + 1} / ${total}`; };
-  const gpu = graphics_enabled();
-
-  root.replaceChildren();
-  number(JSON.parse(reader.current()).index);
-  const view = mount_reader(root, reader, {
-    gpu,
-    on_change({ index }) {
-      number(index);
-      save?.();
-    },
-  });
-
-  window.addEventListener("pagehide", (event) => {
-    if (event.persisted) return;
-
-    view.dispose();
-    reader.free();
-  });
+  await open_book();
 } catch (error) {
   root.textContent = "The book could not open. Reload the page to try again.";
   console.error(error);

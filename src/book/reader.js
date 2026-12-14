@@ -7,22 +7,45 @@ import { apply_text_fx_classes } from "../js/text_effects.js";
 import { install_gpu_effects } from "../gpu/runtime.js";
 import { bind_water_input, water_variants } from "./water.js";
 
+function opening_json(reader, bookmark, on_restore_error) {
+  if (bookmark == null) return reader.current();
+
+  try {
+    return reader.restore(bookmark);
+  } catch (error) {
+    if (!on_restore_error) throw error;
+
+    on_restore_error(error);
+
+    return reader.current();
+  }
+}
+
 export function mount_reader(root, reader, {
-  gpu = true, water_url = "water.bin", general_drown = false, on_change,
+  gpu = true, water_url = "water.bin", general_drown = false,
+  bookmark, on_restore_error, on_change,
 } = {}) {
+  const initial = JSON.parse(opening_json(reader, bookmark, on_restore_error));
   const document_value = root.ownerDocument;
   const passage = document_value.createElement("article");
   passage.className = "folly-reader-passage";
+
   const controls = document_value.createElement("nav");
   controls.className = "folly-reader-controls";
   controls.setAttribute("aria-label", "Passages");
-  let disposed = false;
+
   const water = new Map();
-  const unbind = gpu ? bind_water_input(passage, water) : null;
+  let disposed = false;
 
   function advance(json) {
     const view = JSON.parse(json);
-    show(view, true);
+    const title = show(view);
+
+    // Focus handlers can turn again, discover on this same passage, or dispose.
+    title.focus();
+
+    if (disposed || title.parentElement !== passage) return;
+
     on_change?.(view);
   }
 
@@ -34,6 +57,7 @@ export function mount_reader(root, reader, {
       if (!disposed) advance(turn());
     });
     controls.append(button);
+
     return button;
   }
 
@@ -42,7 +66,7 @@ export function mount_reader(root, reader, {
 
   // The passage text only ever enters the page as text nodes. Each turn makes
   // new elements, so a late GPU capture of an earlier passage has no target.
-  function show(view, focus) {
+  function show(view) {
     const title = document_value.createElement("h2");
     title.tabIndex = -1;
     title.textContent = view.passage.title;
@@ -60,7 +84,8 @@ export function mount_reader(root, reader, {
           button.className = "folly-reader-discover";
           button.type = "button";
           button.addEventListener("click", () => {
-            if (disposed || !passage.contains(button)) return;
+            if (disposed || paragraph.parentElement !== passage) return;
+            if (button.parentElement !== paragraph) return;
 
             advance(reader.discover(run.discover));
           });
@@ -101,31 +126,39 @@ export function mount_reader(root, reader, {
 
     water.clear();
     for (const [word, field] of fields) water.set(word, field);
+
     passage.replaceChildren(title, ...paragraphs);
     root.dataset.passageId = view.passage.id;
     previous.disabled = !view.has_previous;
     next.disabled = !view.has_next;
 
-    // A turn can disable the button that had focus. The new title takes it.
-    if (focus) title.focus();
+    return title;
   }
 
-  show(JSON.parse(reader.current()), false);
-  root.append(passage, controls);
+  let effects;
+  const unbind = gpu ? bind_water_input(passage, water) : null;
 
-  const effects = gpu ? install_gpu_effects({ root, water }) : null;
+  function dispose() {
+    if (disposed) return;
 
-  return {
-    dispose() {
-      if (disposed) return;
-      disposed = true;
+    disposed = true;
+    unbind?.();
+    water.clear();
+    effects?.dispose();
+    passage.remove();
+    controls.remove();
+    delete root.dataset.passageId;
+  }
 
-      unbind?.();
-      water.clear();
-      effects?.dispose();
-      passage.remove();
-      controls.remove();
-      delete root.dataset.passageId;
-    },
-  };
+  try {
+    show(initial);
+    root.append(passage, controls);
+
+    if (gpu) effects = install_gpu_effects({ root, water });
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+
+  return { initial_index: initial.index, dispose };
 }
