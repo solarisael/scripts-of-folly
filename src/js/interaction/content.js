@@ -11,13 +11,13 @@ const is_real_navigation_link = (node_value) => {
 };
 
 const create_explanation_body = (slot_el, anchor_el) => {
-  slot_el.innerHTML = "";
   const term_el = document.createElement("strong");
   term_el.className = `${IX_BASE_CLASS}_popup_term`;
   term_el.textContent = anchor_el.textContent ?? "";
   const body_el = document.createElement("div");
   body_el.className = `${IX_BASE_CLASS}_popup_explanation_body`;
-  slot_el.append(term_el, body_el);
+  slot_el.replaceChildren(term_el, body_el);
+
   return body_el;
 };
 
@@ -35,11 +35,13 @@ const apply_popup_profile = (popup_el, slot_el, anchor_el) => {
   if (profile === "explanation") {
     return create_explanation_body(slot_el, anchor_el);
   }
+
   return slot_el;
 };
 
 const reveal_content = (payload) => {
   const reveal_target_el = payload ? document.querySelector(payload) : null;
+
   return reveal_target_el instanceof HTMLElement
     ? reveal_target_el.innerHTML
     : "";

@@ -3,7 +3,9 @@ const resolve_ix_base_path = () => {
   if (typeof document === "undefined") {
     return "";
   }
+
   const raw_base = document.documentElement?.dataset?.basePath ?? "";
+
   return raw_base.replace(/\/+$/, "");
 };
 
@@ -29,76 +31,67 @@ const resolve_ix_url = (raw_url) => {
 
 const ix_fetch_cache = new Map();
 
-const extract_selected_fragment = (html_text, select_value) => {
-  if (!select_value) {
-    return html_text;
-  }
+const fetch_fragment = async (url, selector) => {
+  const response = await fetch(url);
 
-  const parsed_document = new DOMParser().parseFromString(
-    html_text,
-    "text/html",
-  );
-  const selected_el = parsed_document.querySelector(select_value);
+  if (!response.ok) throw new Error(`Popup request failed: HTTP ${response.status}`);
 
-  return selected_el instanceof HTMLElement ? selected_el.innerHTML : html_text;
+  const html = await response.text();
+
+  if (!selector) return html;
+
+  const parsed = new DOMParser().parseFromString(html, "text/html");
+  const selected = parsed.querySelector(selector);
+
+  return selected instanceof HTMLElement ? selected.innerHTML : html;
 };
 
-const ix_fetch_fragment = async (raw_url_value, select_value) => {
-  const url_value = resolve_ix_url(raw_url_value);
-  const cache_key = `${url_value}\u0000${select_value ?? ""}`;
+const ix_fetch_fragment = (raw_url, selector) => {
+  const url = resolve_ix_url(raw_url);
+  const key = `${url}\u0000${selector ?? ""}`;
+  const cached = ix_fetch_cache.get(key);
 
-  if (ix_fetch_cache.has(cache_key)) {
-    return ix_fetch_cache.get(cache_key);
-  }
+  if (cached) return cached;
 
-  const fetch_promise = fetch(url_value)
-    .then((response_value) => response_value.text())
-    .then((html_text) => extract_selected_fragment(html_text, select_value));
+  // A hover can join an idle prefetch before its response arrives.
+  const pending = fetch_fragment(url, selector).catch((error) => {
+    ix_fetch_cache.delete(key);
+    throw error;
+  });
+  ix_fetch_cache.set(key, pending);
 
-  // Cache the in-flight promise, not just the eventual value — two triggers
-  // racing for the same URL (hover + idle-prefetch, or two triggers sharing
-  // a target) share one network request instead of firing two.
-  ix_fetch_cache.set(cache_key, fetch_promise);
-
-  try {
-    return await fetch_promise;
-  } catch (fetch_error) {
-    ix_fetch_cache.delete(cache_key);
-    throw fetch_error;
-  }
+  return pending;
 };
 
-const ix_fetch_prefetch = (url_value, select_value) => {
-  ix_fetch_fragment(url_value, select_value).catch(() => {
-    // Idle prefetch is a courtesy, not a promise — a real hover will retry
-    // and surface the failure state normally.
+const ix_fetch_prefetch = (url, selector) => {
+  ix_fetch_fragment(url, selector).catch(() => {
+    // A real hover retries the failed prefetch and can show the error.
   });
 };
 
-const load_ix_fetch_content = (slot_el, url_value, select_value) => {
-  slot_el.dataset.ixFetchUrl = url_value;
-  slot_el.dataset.ixFetchPending = "true";
+const load_ix_fetch_content = async (slot, url, selector) => {
+  // Each fill replaces the marker, even if the next trigger uses the same URL.
+  // A comment leaves the slot empty for the CSS loading indicator.
+  const marker = slot.ownerDocument.createComment("pending");
+  slot.replaceChildren(marker);
+  slot.dataset.ixFetchPending = "true";
 
-  ix_fetch_fragment(url_value, select_value)
-    .then((fragment_html) => {
-      // The user may have moved to a different trigger while this was in
-      // flight — only paint if this slot is still showing the request we
-      // started (the shared popup slot has no other way to know).
-      if (slot_el.dataset.ixFetchUrl !== url_value) {
-        return;
-      }
+  let fragment;
 
-      slot_el.innerHTML = fragment_html;
-      delete slot_el.dataset.ixFetchPending;
-    })
-    .catch(() => {
-      if (slot_el.dataset.ixFetchUrl !== url_value) {
-        return;
-      }
+  try {
+    fragment = await ix_fetch_fragment(url, selector);
+  } catch {
+    if (marker.parentNode !== slot) return;
 
-      slot_el.textContent = "couldn't load this.";
-      delete slot_el.dataset.ixFetchPending;
-    });
+    delete slot.dataset.ixFetchPending;
+    slot.textContent = "couldn't load this.";
+    return;
+  }
+
+  if (marker.parentNode !== slot) return;
+
+  delete slot.dataset.ixFetchPending;
+  slot.innerHTML = fragment;
 };
 
 export { ix_fetch_prefetch, load_ix_fetch_content, resolve_ix_url };
