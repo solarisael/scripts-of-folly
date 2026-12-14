@@ -13,13 +13,15 @@ const VISIBLE_STYLE = {
 
 function make_item(parent = null) {
   const attributes = new Map();
+  const target = {
+    getAttribute: (name) => attributes.get(name) ?? null,
+    setAttribute: (name, value) => attributes.set(name, value),
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20 }),
+    parentElement: parent,
+  };
+
   return {
-    target: {
-      getAttribute: (name) => attributes.get(name) ?? null,
-      setAttribute: (name, value) => attributes.set(name, value),
-      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20 }),
-      parentElement: parent,
-    },
+    target,
     names: ["glow"],
     kind: "text",
     animated: true,
@@ -28,7 +30,7 @@ function make_item(parent = null) {
     height: 20,
     dpr: 1,
     presentation: {
-      canvas: { width: 0, height: 0, style: {} },
+      canvas: { parentNode: target, width: 0, height: 0, style: {} },
       context: { clearRect() {}, drawImage() {} },
     },
   };

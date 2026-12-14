@@ -10,7 +10,7 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
   let requested = false;
   let text_request = "draw"; // draw | visibility | null
   let previous = null, seconds = 0, probe = null, continuous = false;
-  let generation = 0;
+  let generation = 0, motion_generation = 0;
   const display_gaps = [];
   const captures = new Set();
   const scheduler = gpu_lifecycle(document_value);
@@ -148,7 +148,9 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
   async function draw_frame(now, fps) {
     const renderer = lifecycle.renderer;
     const token = generation;
+    const motion_token = motion_generation;
     const live = () => token === generation && renderer === lifecycle.renderer && !lifecycle.dead;
+    const text_live = () => live() && motion_token === motion_generation;
 
     if (!renderer) { stop(); return; }
 
@@ -237,9 +239,9 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
         if (!live()) return;
       }
 
-      if (text_items.length) await draw_text(
-        text_items, renderer, budget, view, now, frame_ms, seconds, live,
-      );
+      if (text_items.length && text_live()) {
+        await draw_text(text_items, renderer, budget, view, now, frame_ms, seconds, text_live);
+      }
 
       if (!again && live() && budget.source === "timestamps")
         budget.finish_timestamps(view.performance.now() - now);
@@ -262,15 +264,25 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
   return {
     schedule, stop, reset_clock, motion, request_capture,
     cancel_capture(capture) { captures.delete(capture); },
+
+    reset_motion() {
+      // Revoke the old atlas, not the scenes or the submission still settling.
+      motion_generation++;
+      seconds = 0;
+      reset_clock();
+    },
+
     check_visibility() {
       text_request ??= "visibility";
       schedule();
     },
+
     invalidate() {
       text_request = "draw";
 
       if (phase === "drawing") requested = true;
     },
+
     get drawing() { return drawing; },
   };
 }

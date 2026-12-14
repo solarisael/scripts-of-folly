@@ -1,8 +1,5 @@
 import { BLUR_RADII } from "./blur_levels.js";
-import {
-  CAPTURE_ATTRIBUTE,
-  TEXT_READY_ATTRIBUTE as READY_ATTRIBUTE,
-} from "./markers.js";
+import { CAPTURE_ATTRIBUTE, TEXT_READY_ATTRIBUTE } from "./markers.js";
 
 const PRETEXT_FRAGMENT_SELECTOR = ".sol__pretext_fragment";
 let graphemes;
@@ -83,9 +80,28 @@ function font_string(style) {
 
 function visible_color(style) {
   const fill = style.webkitTextFillColor || style.color;
+
   if (!fill || fill === "transparent") return null;
   if (/^rgba\([^)]*,\s*0\s*\)$/u.test(fill)) return null;
+
   return fill;
+}
+
+// A Range can have bounds even when it paints nothing. Visibility is
+// inherited, but the canvas bypasses the opacity of intervening wrappers.
+function run_style(element, owner, view) {
+  const style = view.getComputedStyle(owner);
+
+  if (style.visibility === "hidden" || style.visibility === "collapse") return null;
+
+  for (let current = owner; current !== element; current = current.parentElement) {
+    const wrapper = current === owner ? style : view.getComputedStyle(current);
+
+    if (wrapper.display === "none" || wrapper.contentVisibility === "hidden" ||
+        Number(wrapper.opacity) === 0) return null;
+  }
+
+  return style;
 }
 
 // Pretext copies the source colour into each fragment when it lays out. A host
@@ -119,30 +135,44 @@ function display_text(value, style) {
 
 function text_fragments(element) {
   if (element.matches(PRETEXT_FRAGMENT_SELECTOR)) return [element];
-  return Array.from(element.querySelectorAll(PRETEXT_FRAGMENT_SELECTOR));
+
+  return element.querySelectorAll(PRETEXT_FRAGMENT_SELECTOR);
 }
 
 function draw_pretext_fragments({
+  element,
   fragments,
   context,
   bounds,
   inset,
   doc,
   view,
+  owns,
 }) {
+  let first_owner = null;
+
   for (const fragment of fragments) {
+    if (owns && !owns(fragment)) continue;
+
     const raw_text = fragment.textContent || "";
+
     if (!raw_text.trim()) continue;
+
+    const style = run_style(element, fragment, view);
+
+    if (!style) continue;
 
     const range = doc.createRange();
     range.selectNodeContents(fragment);
     const fragment_rect = range.getBoundingClientRect();
+
     if (!fragment_rect.width && !fragment_rect.height) continue;
 
-    const style = view.getComputedStyle(fragment);
+    first_owner ??= fragment;
     const text = display_text(raw_text, style);
     context.font = font_string(style);
     context.fillStyle = ink_color(fragment, view, style);
+
     if ("letterSpacing" in context) {
       const letter_spacing = Number.parseFloat(style.letterSpacing);
       context.letterSpacing = Number.isFinite(letter_spacing)
@@ -159,6 +189,8 @@ function draw_pretext_fragments({
       fragment_rect.top - bounds.top + inset + ascent,
     );
   }
+
+  return first_owner;
 }
 
 function draw_native_text({
@@ -170,15 +202,20 @@ function draw_native_text({
   view,
   owns,
 }) {
-  const all_nodes = text_nodes(element, view);
-  const nodes = owns ? all_nodes.filter(owns) : all_nodes;
   let first_owner = null;
-  for (const node of nodes) {
+
+  for (const node of text_nodes(element, view)) {
+    if (owns && !owns(node)) continue;
+
     const owner = node.parentElement || element;
-    const style = view.getComputedStyle(owner);
-    if (!first_owner) first_owner = owner;
+    const style = run_style(element, owner, view);
+    const fill = style && visible_color(style);
+
+    if (!fill) continue;
+
     context.font = font_string(style);
-    context.fillStyle = ink_color(owner, view, style);
+    context.fillStyle = fill;
+
     if ("letterSpacing" in context) {
       const letter_spacing = Number.parseFloat(style.letterSpacing);
       context.letterSpacing = Number.isFinite(letter_spacing)
@@ -191,8 +228,10 @@ function draw_native_text({
         node.nodeValue.slice(run.start, run.end),
         style,
       );
+
       if (!value.trim()) continue;
 
+      first_owner ??= owner;
       const metrics = context.measureText(value);
       const ascent =
         metrics.fontBoundingBoxAscent || Number.parseFloat(style.fontSize) || 0;
@@ -203,6 +242,7 @@ function draw_native_text({
       );
     }
   }
+
   return first_owner;
 }
 
@@ -221,23 +261,26 @@ export function resize_key(element, dpr, names) {
       }
       key.push(style.getPropertyValue(`--site_fx_${name}_max_intensity`));
     }
-      for (const channel of ["intensity", "motion", "speed", "color"]) {
-        key.push(style.getPropertyValue(`--text_fx_marker_${channel}`),
-          style.getPropertyValue(`--block_fx_marker_${channel}`));
-      }
+    for (const channel of ["intensity", "motion", "speed", "color"]) {
+      key.push(style.getPropertyValue(`--text_fx_marker_${channel}`),
+        style.getPropertyValue(`--block_fx_marker_${channel}`));
+    }
     for (const property of ["--site_fx_color", "--site_style_accent", "--site_fx_glow_mult",
       "--site_fx_motion_mult", "--site_fx_max_intensity"]) key.push(style.getPropertyValue(property));
     key.push(style.color, style.fontSize);
     const range = doc.createRange();
     for (const node of text_nodes(element, view)) {
       const owner = node.parentElement;
-      const ink = view.getComputedStyle(owner);
+      const ink = run_style(element, owner, view);
+
+      if (!ink) continue;
+
       key.push(
         font_string(ink),
         ink.letterSpacing,
         ink.textTransform,
         ink.whiteSpace,
-        ink_color(owner, view, ink),
+        owner.matches(PRETEXT_FRAGMENT_SELECTOR) ? ink_color(owner, view, ink) : visible_color(ink),
       );
       range.selectNodeContents(node);
       for (const rect of range.getClientRects())
@@ -272,28 +315,22 @@ export function capture_text(
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
     const context = canvas.getContext("2d");
+
     if (!context) return null;
 
     context.scale(requestedDpr, requestedDpr);
     context.textBaseline = "alphabetic";
-    const all_fragments = text_fragments(element);
-    const fragments = owns ? all_fragments.filter(owns) : all_fragments;
-    const first_owner = all_fragments.length
-      ? (draw_pretext_fragments({
-          fragments,
-          context,
-          bounds,
-          inset,
-          doc,
-          view,
-        }),
-        fragments[0] ?? null)
+
+    const fragments = text_fragments(element);
+    const first_owner = fragments.length
+      ? draw_pretext_fragments({ element, fragments, context, bounds, inset, doc, view, owns })
       : draw_native_text({ element, context, bounds, inset, doc, view, owns });
 
     if (owns && !first_owner) return null;
 
     const first_style = first_owner ? view.getComputedStyle(first_owner) : null;
     let soft_canvas = null;
+
     if (soft) {
       soft_canvas = doc.createElement("canvas");
       // The sharp layer already lives in glyph. The other masks have at
@@ -344,18 +381,23 @@ export function capture_text(
 
 function with_native_ink(element, read) {
   const ready_values = new Map();
+
   for (let current = element; current; current = current.parentElement) {
-    if (current.hasAttribute(READY_ATTRIBUTE))
-      ready_values.set(current, current.getAttribute(READY_ATTRIBUTE));
+    if (current.hasAttribute(TEXT_READY_ATTRIBUTE))
+      ready_values.set(current, current.getAttribute(TEXT_READY_ATTRIBUTE));
   }
+
   const captureValue = element.getAttribute(CAPTURE_ATTRIBUTE);
-  for (const ready of ready_values.keys()) ready.removeAttribute(READY_ATTRIBUTE);
+
+  for (const ready of ready_values.keys()) ready.removeAttribute(TEXT_READY_ATTRIBUTE);
   element.setAttribute(CAPTURE_ATTRIBUTE, "");
+
   try {
     return read();
   } finally {
     for (const [ready, value] of ready_values)
-      ready.setAttribute(READY_ATTRIBUTE, value);
+      ready.setAttribute(TEXT_READY_ATTRIBUTE, value);
+
     if (captureValue !== null) element.setAttribute(CAPTURE_ATTRIBUTE, captureValue);
     else element.removeAttribute(CAPTURE_ATTRIBUTE);
   }

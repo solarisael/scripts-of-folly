@@ -1,6 +1,6 @@
 import { LEVELS } from "./budget.js";
 import { PANEL_READY_ATTRIBUTE, TEXT_READY_ATTRIBUTE } from "./markers.js";
-import { effect_dpr, present_tile } from "./presentation.js";
+import { effect_dpr, presentation_is_attached, present_tile } from "./presentation.js";
 
 // One atlas per scale. Keep rows inside the WebGL2 texture limit; an
 // oversized tile gets its own batch, just as a single capture did.
@@ -45,7 +45,7 @@ export function present_batch(tiles, image) {
   for (const tile of tiles) {
     const { item } = tile;
 
-    if (!item.presentation) continue;
+    if (!presentation_is_attached(item)) continue;
 
     try {
       present_tile(item, image, tile);
@@ -58,20 +58,27 @@ export function present_batch(tiles, image) {
 export async function draw_text(items, renderer, budget, view, now, frame_ms, seconds, live) {
   const dpr = effect_dpr(view);
   const by_scale = new Map();
+
   for (const item of items) {
     if (!item.presentation) continue;
-    // Returning from a hidden state needs a picture even at the still level.
-    // A quality step to still must not freeze the last visible ripple.
+
+    // Even a zero-rate effect needs a replacement after native ink returns
+    // or the last visible ripple expires.
     const settle = item.handle.settle_at !== undefined && now >= item.handle.settle_at;
 
-    if (!settle && !budget.due(item, now) && item.target.getAttribute(ready_attribute(item)) === "ready") continue;
+    if (item.presented && !settle && !budget.due(item, now)) continue;
+
     const level = budget.level_of(item);
     const marker = String(LEVELS.indexOf(level));
+
     if (item.target.getAttribute("data-folly-gpu-level") !== marker)
       item.target.setAttribute("data-folly-gpu-level", marker);
+
     if (!by_scale.has(level.scale)) by_scale.set(level.scale, []);
+
     by_scale.get(level.scale).push(item);
   }
+
   async function draw_group(group, scale) {
     const density = dpr * scale;
 
@@ -103,7 +110,7 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
       // WebGL2 copies its short-lived bitmap during submission. In either
       // backend, native ink stays visible until the submission has settled.
       for (const { item } of batch.tiles) {
-        if (!item.presentation || item.presented) continue;
+        if (item.presented || !presentation_is_attached(item)) continue;
 
         item.presentation.canvas.style.visibility = "visible";
         item.target.setAttribute(ready_attribute(item), "ready");
@@ -113,6 +120,8 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
   }
 
   for (const [scale, group] of by_scale) {
+    if (!live()) return;
+
     // A timestamp can come back before render resolves.
     for (const item of group)
       budget.drawn(item, now, frame_ms, item.width * item.height * dpr * dpr, scale);

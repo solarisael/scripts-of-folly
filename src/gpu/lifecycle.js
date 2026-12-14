@@ -114,12 +114,16 @@ export function join_gpu_page(document_value, options, client, kind) {
         frame.schedule();
       }
     };
+
     const motion_changed = () => {
-      frame.reset_clock();
+      frame.reset_motion();
       frame.invalidate();
+
       for (const text of texts) text.restore_all_targets();
+
       frame.schedule();
     };
+
     document_value.addEventListener("visibilitychange", visibility);
     frame.motion?.addEventListener?.("change", motion_changed);
     page = { texts, compositions, frame, lifecycle, budget, visibility, motion_changed };

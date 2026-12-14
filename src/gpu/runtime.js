@@ -164,15 +164,18 @@ export function install_gpu_effects({
 
     fail_target(this.target, error);
 
-    // An owner's atlas tile omits the child's ink. Retire such tiles before
-    // this batch can publish them, then recapture the missing runs.
     if (this.kind !== "text") return;
 
-    for (let owner = this.target.parentElement; owner; owner = owner.parentElement) {
+    retire_text_owners(this.target.parentElement);
+    request_capture(false);
+  }
+
+  // A ready ancestor hides even the runs it left to a child. Revoke its
+  // pending copy as well as its current picture when those runs change.
+  function retire_text_owners(start) {
+    for (let owner = start; owner; owner = owner.parentElement) {
       if (items.get(owner)?.kind === "text") dispose_item(owner);
     }
-
-    request_capture(false);
   }
 
   // A ready owner hides all of its descendants. It captures every run that a
@@ -431,9 +434,10 @@ export function install_gpu_effects({
 
     if (!panel && !captured) {
       dispose_item(target);
-      restore_target(target);
+
       return true;
     }
+
     if (
       !alive(token) ||
       !lifecycle.renderer ||
@@ -458,12 +462,12 @@ export function install_gpu_effects({
       if (!alive(token) || dirty_targets.has(target) || items.get(target) !== previous ||
           !element_is_in_root(target, root)) return false;
 
-      // Keep the last good picture until its replacement can be drawn.
-      if (previous?.kind === kind && presentation_is_attached(previous)) {
+      // The host can remove the presenter during either upload or draw.
+      if (previous?.kind === kind) {
         if (frame.drawing) await frame.drawing;
 
         if (!alive(token) || dirty_targets.has(target) || items.get(target) !== previous ||
-            !element_is_in_root(target, root))
+            !element_is_in_root(target, root) || !presentation_is_attached(previous))
           return false;
 
         previous.handle.dispose();
@@ -679,8 +683,23 @@ export function install_gpu_effects({
   function handle_mutations(records) {
     let changed = false;
     let discover = false;
+
     for (const record of records) {
       const attribute = record.attributeName;
+
+      // Our own removals have already left the map. A host removal needs
+      // native ink now, even if the only changed node is an internal canvas.
+      if (record.type === "childList") {
+        const item = items.get(record.target);
+
+        if (item && !presentation_is_attached(item)) {
+          if (item.kind === "text") retire_text_owners(item.target);
+          else dispose_item(item.target);
+
+          dirty_targets.add(item.target);
+          changed = true;
+        }
+      }
 
       if (attribute === "open" && record.target.localName === "details") {
         mark_dirty(record.target);
@@ -690,7 +709,8 @@ export function install_gpu_effects({
 
       if (record.type === "attributes" && (
         attribute === "data-text-fx-hydrated" ||
-        !(attribute === "class" || attribute === "style" || attribute === "data-text-fx" ||
+        !(attribute === "class" || attribute === "style" || attribute === "hidden" ||
+          attribute === "data-text-fx" ||
           attribute.startsWith("data-text-fx-") || attribute.startsWith("data-block-fx-") ||
           attribute.startsWith("data-site-")) ||
         record.target === lifecycle.canvas || is_internal_node(record.target) ||
@@ -701,34 +721,28 @@ export function install_gpu_effects({
       if (record.type === "attributes") {
         if (attribute === "data-site-fps") {
           frame.reset_clock();
+
           continue;
         }
 
         discover ||= attribute === "class" || attribute === "data-text-fx";
         const effect_target = find_effect_target(record.target, query_root);
 
-        if (effect_target) mark_dirty(effect_target);
-        else mark_affected(record.target, true);
+        if (effect_target) {
+          if (record.target !== effect_target || attribute === "hidden")
+            retire_text_owners(effect_target);
+
+          mark_dirty(effect_target);
+        } else mark_affected(record.target, true);
 
         changed = true;
-      } else if (record.type === "characterData") {
-        const effect_target = find_effect_target(record.target, query_root);
+        continue;
+      }
 
-        if (effect_target) {
-          mark_dirty(effect_target);
-          changed = true;
-        }
-      } else if (record.type === "childList") {
+      if (record.type === "childList") {
         const nodes = [...record.addedNodes, ...record.removedNodes];
 
         if (is_internal_node(record.target) || nodes.every(is_internal_node)) continue;
-
-        const effect_target = find_effect_target(record.target, query_root);
-
-        if (effect_target) {
-          mark_dirty(effect_target);
-          changed = true;
-        }
 
         // Replacing textContent emits childList, but cannot add an effect.
         for (const node of nodes) {
@@ -737,6 +751,14 @@ export function install_gpu_effects({
           mark_dirty(node);
           discover = changed = true;
         }
+      }
+
+      const effect_target = find_effect_target(record.target, query_root);
+
+      if (effect_target) {
+        retire_text_owners(effect_target);
+        mark_dirty(effect_target);
+        changed = true;
       }
     }
 

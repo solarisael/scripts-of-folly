@@ -51,18 +51,20 @@ async function make_page(count, width = WIDTH, height = HEIGHT) {
   for (let index = 0; index < count; index += 1) {
     const effect = { top: 0, copy: null };
     const attributes = new Map();
+    const target = {
+      getAttribute: (name) => attributes.get(name) ?? null,
+      setAttribute: (name, value) => attributes.set(name, value),
+      getBoundingClientRect: () => ({
+        left: 0,
+        top: effect.top,
+        width,
+        height,
+      }),
+      parentElement: null,
+    };
+
     effect.item = {
-      target: {
-        getAttribute: (name) => attributes.get(name) ?? null,
-        setAttribute: (name, value) => attributes.set(name, value),
-        getBoundingClientRect: () => ({
-          left: 0,
-          top: effect.top,
-          width,
-          height,
-        }),
-        parentElement: null,
-      },
+      target,
       names: ["glow"],
       kind: "text",
       animated: true,
@@ -79,7 +81,7 @@ async function make_page(count, width = WIDTH, height = HEIGHT) {
       height,
       dpr: 1,
       presentation: {
-        canvas: { width: 0, height: 0, style: {} },
+        canvas: { parentNode: target, width: 0, height: 0, style: {} },
         context: {
           clearRect() {},
           drawImage: (...copy) => {
