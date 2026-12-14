@@ -3,14 +3,23 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Scripts of Folly · Chapter reader</title>
+    <title>Scripts of Folly · A book of tides</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="./book.css">
     <script type="module" src="./main.js"></script>
   </head>
   <body>
-    <header>Scripts of Folly</header>
-    <main><p role="status">Opening the chapter…</p></main>
+    <header>
+      <span>Scripts of Folly</span>
+      <svg viewBox="0 0 120 86" width="120" height="86" fill="none" stroke="currentColor" aria-hidden="true">
+        <path d="M63 43c-5 5-11-3-6-8 8-8 21 4 13 14-12 16-35 2-29-18 8-25 47-20 51 7 5 34-34 46-56 31C6 49 25 5 59 4c21 0 36 10 44 26C88 28 83 36 86 47c2 8 7 11 14 14-10 9-32 15-40 14"/>
+        <path d="M36 69q13 0 15-14M27 60q13 0 17-10M22 49q8 4 18-6M22 37q10 7 18-2M26 26q6 8 17 1M33 16q3 9 16 5M44 9q1 8 13 8M56 4q-1 8 10 12M70 5q-5 5 5 13M83 9q-10 4-1 14M95 18q-13-1-8 10M47 74q14-5 13-17M61 75q9-7 8-22M73 73q8-10 4-22" opacity=".7"/>
+        <path d="M1 68h19m-9 6h23m-9 6h30m24-3h28m-10-5h22M12 42h4m-2-2v4m86 2h12m-6-6v12"/>
+      </svg>
+      <span id="folio"></span>
+    </header>
+    <main><p role="status">Opening the book…</p></main>
+    <p role="status" id="status"></p>
     <noscript>This reader needs JavaScript and WebAssembly.</noscript>
   </body>
 </html>

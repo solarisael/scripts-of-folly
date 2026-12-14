@@ -3,16 +3,9 @@
 //! Accepted: level 2 headings ending in `{#id}`, paragraphs, soft breaks, plain text
 //! and unnested effect markers. Everything else is rejected with its line.
 
-use folly_core::{Chapter, Material, Passage, Run, VERSION};
+use folly_core::{Chapter, Material, Passage, Run, VERSION, valid_id};
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 
-const EFFECTS: [(&str, Material); 5] = [
-    ("{{fx:whisper}}", Material::Whisper),
-    ("{{fx:rift}}", Material::Rift),
-    ("{{fx:drown}}", Material::Drown),
-    ("{{fx:drown:baked}}", Material::DrownBaked),
-    ("{{fx:drown:reactive}}", Material::DrownReactive),
-];
 const CLOSE: &str = "{{/fx}}";
 
 #[derive(Debug)]
@@ -107,71 +100,100 @@ fn line_at(source: &str, offset: usize) -> usize {
     1 + source[..offset].matches('\n').count()
 }
 
+fn next_marker(text: &str, pos: usize) -> Result<(usize, &str), (usize, String)> {
+    let at = text[pos..]
+        .find("{{")
+        .map_or(text.len(), |offset| pos + offset);
+
+    if let Some(stray) = text[pos..at].find("}}") {
+        return Err((pos + stray, "stray `}}` outside a marker".into()));
+    }
+
+    let rest = &text[at..];
+    let marker = rest.find("}}").map_or(rest, |end| &rest[..end + 2]);
+
+    Ok((at, marker))
+}
+
 /// Splits paragraph text into runs. An error carries the byte offset of its cause in `text`.
 fn split_runs(text: &str) -> Result<Vec<Run>, (usize, String)> {
     let mut runs = Vec::new();
-    let mut open: Option<(usize, &str, Material)> = None;
     let mut pos = 0;
 
-    loop {
-        let marker = text[pos..].find("{{").map(|found| pos + found);
-        let end = marker.unwrap_or(text.len());
+    while pos < text.len() {
+        let (at, marker) = next_marker(text, pos)?;
 
-        if let Some(stray) = text[pos..end].find("}}") {
-            return Err((pos + stray, "stray `}}` outside a marker".into()));
-        }
-
-        if end > pos {
+        if at > pos {
             runs.push(Run {
-                text: text[pos..end].to_owned(),
-                material: open
-                    .as_ref()
-                    .map_or(Material::Plain, |(_, _, fx)| fx.clone()),
+                text: text[pos..at].to_owned(),
+                material: Material::PLAIN,
+                when: None,
+                discover: None,
             });
         }
-
-        let Some(at) = marker else { break };
-        let rest = &text[at..];
-
-        if open.is_some() && rest.starts_with(CLOSE) {
-            if at == pos {
-                return Err((at, "empty effect marker".into()));
-            }
-
-            open = None;
-            pos = at + CLOSE.len();
-            continue;
+        if marker.is_empty() {
+            break;
         }
 
-        if open.is_none()
-            && let Some((marker, material)) =
-                EFFECTS.into_iter().find(|(name, _)| rest.starts_with(name))
+        let spec = marker
+            .strip_prefix("{{fx:")
+            .and_then(|rest| rest.strip_suffix("}}"))
+            .ok_or_else(|| (at, format!("unsupported marker `{marker}`")))?;
+        let (name, when, discover) = if let Some((name, fact)) = spec.split_once('?') {
+            (name, Some(fact), None)
+        } else if let Some((name, fact)) = spec.split_once('!') {
+            (name, None, Some(fact))
+        } else {
+            (spec, None, None)
+        };
+
+        if let Some(fact) = when.or(discover)
+            && !valid_id(fact)
         {
-            open = Some((at, marker, material));
-            pos = at + marker.len();
-            continue;
+            return Err((at, format!("invalid fact ID in `{marker}`")));
         }
 
-        let marker = rest.find("}}").map_or(rest, |end| &rest[..end + 2]);
+        let material = Material::try_from(name.to_owned())
+            .map_err(|error| (at, format!("{error} in `{marker}`")))?;
 
-        return Err((at, format!("unsupported marker `{marker}`")));
+        let start = at + marker.len();
+        let (end, close) = next_marker(text, start)?;
+
+        if close.is_empty() {
+            return Err((at, format!("unclosed {marker}")));
+        }
+        if close != CLOSE {
+            return Err((
+                end,
+                format!("unsupported marker `{close}` inside `{marker}`"),
+            ));
+        }
+        if end == start {
+            return Err((end, "empty effect marker".into()));
+        }
+
+        runs.push(Run {
+            text: text[start..end].to_owned(),
+            material,
+            when: when.map(str::to_owned),
+            discover: discover.map(str::to_owned),
+        });
+        pos = end + CLOSE.len();
     }
 
-    match open {
-        Some((at, marker, _)) => Err((at, format!("unclosed {marker}"))),
-        None => Ok(runs),
-    }
+    Ok(runs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use folly_core::Material::{Plain, Whisper};
 
-    fn run(text: &str, material: Material) -> Run {
+    fn run(text: &str, material: &str) -> Run {
         Run {
             text: text.into(),
-            material,
+            material: Material::try_from(material.to_owned()).unwrap(),
+            when: None,
+            discover: None,
         }
     }
 
@@ -184,12 +206,12 @@ mod tests {
                 Passage {
                     id: "shore".into(),
                     title: "Shore".into(),
-                    paragraphs: vec![vec![run("She said ", Plain), run("stay.", Whisper)]],
+                    paragraphs: vec![vec![run("She said ", "plain"), run("stay.", "whisper")]],
                 },
                 Passage {
                     id: "home".into(),
                     title: "Home".into(),
-                    paragraphs: vec![vec![run("At last.", Plain)]],
+                    paragraphs: vec![vec![run("At last.", "plain")]],
                 },
             ],
         };
@@ -203,9 +225,9 @@ mod tests {
         assert_eq!(
             runs,
             vec![
-                run("open", Material::Rift),
-                run("sink", Material::Drown),
-                run(" out", Plain)
+                run("open", "rift"),
+                run("sink", "drown"),
+                run(" out", "plain")
             ]
         );
     }
@@ -216,10 +238,7 @@ mod tests {
             split_runs("{{fx:drown:reactive}}tap{{/fx}}{{fx:drown:baked}}sea{{/fx}}").unwrap();
         assert_eq!(
             runs,
-            vec![
-                run("tap", Material::DrownReactive),
-                run("sea", Material::DrownBaked)
-            ]
+            vec![run("tap", "drown:reactive"), run("sea", "drown:baked")]
         );
     }
 
@@ -234,11 +253,11 @@ mod tests {
             chapter.passages[0].paragraphs,
             vec![
                 vec![
-                    run("Elle dit : ", Plain),
-                    run(" reste… ", Whisper),
-                    run(" puis\n夜が来た。", Plain),
+                    run("Elle dit : ", "plain"),
+                    run(" reste… ", "whisper"),
+                    run(" puis\n夜が来た。", "plain"),
                 ],
-                vec![run("Second.", Plain)],
+                vec![run("Second.", "plain")],
             ]
         );
     }
@@ -249,8 +268,56 @@ mod tests {
 
         assert_eq!(
             chapter.passages[0].paragraphs,
-            vec![vec![run("2 * 3 & 4 *", Plain)]]
+            vec![vec![run("2 * 3 & 4 *", "plain")]]
         );
+    }
+
+    #[test]
+    fn exports_stacks_and_story_rules_without_needing_the_other_chapter() {
+        let chapter = compile(
+            "## A {#a}\n\n{{fx:shake+sigil_pulse+cadence_soft?letter}}wait{{/fx}} \
+             {{fx:plain?letter}}hidden{{/fx}}\n\n{{fx:rift!key-2}}take{{/fx}}",
+        )
+        .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&chapter.passages[0].paragraphs).unwrap(),
+            serde_json::json!([
+                [
+                    {"text": "wait", "material": "shake+sigil_pulse+cadence_soft", "when": "letter"},
+                    {"text": " ", "material": "plain"},
+                    {"text": "hidden", "material": "plain", "when": "letter"}
+                ],
+                [{"text": "take", "material": "rift", "discover": "key-2"}]
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_bad_effects_and_facts_at_the_marker() {
+        for spec in [
+            "glow+rift+glow",
+            "shake+blur+float",
+            "float+shake",
+            "rainbow+gradient",
+            "gradient+neon+rainbow",
+            "glitch+plain",
+            "drown:baked+veil",
+            "whisper+",
+            "glow++etch",
+            "whisper?",
+            "plain!Bad",
+            "rift!a?b",
+            "rift??a",
+            "?letter",
+        ] {
+            let marker = format!("{{{{fx:{spec}}}}}");
+            let source = format!("## A {{#a}}\n\none\ntwo {marker}text{{{{/fx}}}}");
+            let error = compile(&source).unwrap_err();
+
+            assert_eq!(error.line, 4, "{spec}");
+            assert!(error.message.contains(&marker), "{}", error.message);
+        }
     }
 
     #[test]
@@ -260,9 +327,9 @@ mod tests {
             ("## A {#a}\n\none  \ntwo\n", 3, "HardBreak"),
             ("# Title\n\n## A {#a}\n\nx\n", 1, "Heading"),
             (
-                "## A {#a}\n\none\ntwo {{fx:shake}}x{{/fx}}\n",
+                "## A {#a}\n\none\ntwo {{fx:unknown}}x{{/fx}}\n",
                 4,
-                "`{{fx:shake}}`",
+                "`{{fx:unknown}}`",
             ),
             (
                 "## A {#a}\n\n{{fx:whisper}}a {{fx:whisper}}b{{/fx}}{{/fx}}\n",

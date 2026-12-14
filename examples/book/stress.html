@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>The undertow · Scripts of Folly</title>
+    <title>The Undertow · Scripts of Folly</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="./stress.css">
     <script type="module" src="./stress.js"></script>
@@ -11,19 +11,13 @@
   <body>
     <header>
       <a href="./">Scripts of Folly</a>
-      <label>Effect <select id="effect" disabled>
-        <option value="whisper">Whisper</option>
-        <option value="rift">Rift</option>
-        <option value="drown:general">Drown · general</option>
-        <option value="drown">Drown · procedural</option>
-        <option value="drown:baked">Drown · baked</option>
-        <option value="drown:reactive">Drown · reactive</option>
-      </select></label>
-      <strong id="backend">Opening</strong>
+      <h1>Voice test</h1>
+      <strong id="backend" role="status">Opening</strong>
     </header>
     <main>
       <section class="panel" aria-label="Test controls">
         <div class="controls">
+          <label>Effect <select id="effect" disabled></select></label>
           <fieldset disabled>
             <legend>Voices</legend>
             <button aria-pressed="false">1</button>
@@ -32,20 +26,30 @@
             <button aria-pressed="false">64</button>
             <button aria-pressed="false">128</button>
           </fieldset>
-          <button id="burst" disabled>Turn 8 times</button>
-          <button id="stop" disabled>Stop</button>
+          <div class="actions">
+            <button id="burst" disabled>Turn 8 times</button>
+            <button id="stop" disabled>Stop</button>
+          </div>
         </div>
         <dl>
           <div><dt>GPU ready</dt><dd id="ready">—</dd></div>
+          <div><dt>Native</dt><dd id="native">—</dd></div>
           <div><dt>In view</dt><dd id="visible">—</dd></div>
           <div><dt>Scaled down</dt><dd id="scaled">—</dd></div>
           <div><dt>Page FPS</dt><dd id="fps">—</dd></div>
           <div><dt>Worst gap</dt><dd id="gap">—</dd></div>
         </dl>
       </section>
-      <p id="hint" hidden>Tap a word or focus it and press Enter. Watch the wave cross the next line.</p>
+      <p id="hint" hidden>
+        <span>Tap a word or press Enter or Space on it to start a wave.</span>
+        <a href="#turns">Skip to page turns</a>
+      </p>
       <div id="reader"><p role="status">Listening for the first voice…</p></div>
-      <footer>Each voice is a separate text effect. The page clock measures browser frames, not shader updates. Choose a load to reset the peak.</footer>
+      <footer>
+        <p>Each word is one voice. Mixed cycles through the catalogue in order, using procedural Drown.</p>
+        <p>GPU ready counts only words that need the GPU. Native counts all words still in native ink, including fixed typography.</p>
+        <p>Page FPS measures browser frames, not shader updates. Choose a load to reset the worst gap.</p>
+      </footer>
     </main>
   </body>
 </html>

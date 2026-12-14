@@ -1,14 +1,17 @@
-// Run after book:build with the sample chapter. Use a fresh browser profile.
+// Run after book:build with the sample book. Each walk gets its own storage.
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import puppeteer from "puppeteer-core";
 
 const executablePath = process.env.CHROME_PATH;
+const backend = process.env.BOOK_BACKEND;
+const published = process.env.BOOK_URL;
 
 if (!executablePath) throw new Error("Set CHROME_PATH to a Chromium executable.");
+if (backend && !["webgpu", "webgl2"].includes(backend)) throw new Error("Unknown BOOK_BACKEND.");
 
-const root = resolve(import.meta.dir, "../dist/book");
-const server = Bun.serve({
+const root = resolve(process.env.FOLLY_BOOK_OUT ?? resolve(import.meta.dir, "../dist/book"));
+const server = published ? null : Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(request) {
@@ -20,70 +23,145 @@ const server = Bun.serve({
     return new Response(file);
   },
 });
+const url = published ?? server.url;
+const next = "nav button:last-child";
+const previous = "nav button:first-child";
+const ink = '[data-folly-gpu-text="ready"] canvas';
+
+async function pixels(page, count) {
+  await page.waitForFunction((selector, expected) => {
+    const tiles = document.querySelectorAll(selector);
+
+    return tiles.length === expected && [...tiles].every((canvas) => {
+      const { width, height } = canvas;
+      const { data } = canvas.getContext("2d").getImageData(0, 0, width, height);
+
+      return data.some((byte, offset) => offset % 4 === 3 && byte > 0);
+    });
+  }, {}, ink, count);
+}
+
+async function play(browser, gpu) {
+  const context = await browser.createBrowserContext();
+  const errors = [];
+  let banks = 0;
+
+  async function open(id) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(15000);
+    page.on("request", (request) => {
+      if (request.url().endsWith("/water.bin")) banks++;
+    });
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(message.text());
+    });
+    await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+    await page.goto(new URL(gpu ? "" : "?gpu=off", url).href);
+    await page.waitForSelector(`[data-passage-id="${id}"]`);
+
+    return page;
+  }
+
+  try {
+    const page = await open("shore");
+    assert.equal(await page.$eval("article span", (span) => span.textContent), "stay.");
+    assert.equal(await page.$eval(previous, (button) => button.disabled), true);
+    assert.equal(banks, 0);
+
+    if (gpu) {
+      await pixels(page, 1);
+      const actual = await page.$eval(".folly-gpu-canvas", (canvas) => canvas.dataset.follyRenderer);
+
+      if (backend) assert.equal(actual, backend);
+      console.log(`Reader opened ${actual}`);
+    }
+
+    await page.click(next);
+    await page.waitForSelector('[data-passage-id="landing"]');
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "The landing");
+    assert.equal(await page.$("article .sol__text_fx_whisper"), null);
+
+    if (gpu) {
+      await pixels(page, 2);
+      assert.equal(banks, 1);
+    } else {
+      assert.equal(await page.$("canvas"), null);
+      assert.equal(banks, 0);
+    }
+
+    await page.click(next);
+    const seal = ".folly-reader-discover";
+    await page.waitForSelector(seal);
+    assert.doesNotMatch(await page.$eval("article", (node) => node.innerText), /sixty years/);
+
+    if (gpu) await pixels(page, 1);
+
+    await page.focus(seal);
+    await page.keyboard.press(gpu ? "Enter" : "Space");
+    assert.match(await page.$eval("article", (node) => node.innerText), /sixty years/);
+    assert.equal(await page.$(seal), null);
+    await page.close();
+
+    const restored = await open("letter");
+    assert.match(await restored.$eval("article", (node) => node.innerText), /sixty years/);
+    await restored.click(previous);
+    await restored.click(previous);
+    await restored.waitForSelector('[data-passage-id="shore"]');
+    const whispers = await restored.$$eval("article .sol__text_fx_whisper", (nodes) =>
+      nodes.map((node) => node.textContent),
+    );
+    assert.deepEqual(whispers, ["Are you there?", "stay."]);
+
+    if (gpu) {
+      await pixels(restored, 2);
+    } else {
+      assert.equal(await restored.$("canvas"), null);
+      assert.equal(await restored.$eval("article span", (span) => getComputedStyle(span).fontStyle), "italic");
+    }
+
+    if (gpu && process.argv[2]) await restored.screenshot({ path: process.argv[2] });
+    assert.deepEqual(errors, []);
+    console.log(`${gpu ? "GPU ink" : "Native ink"}: water, discovery, fresh page and return OK`);
+  } finally {
+    await context.close();
+  }
+}
+
+async function delayed_bank(browser) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15000);
+  await page.setRequestInterception(true);
+  page.on("request", (request) => {
+    if (!request.url().endsWith("/water.bin")) void request.continue();
+  });
+  await page.goto(String(url));
+  await page.waitForSelector(next);
+  const held = page.waitForRequest((request) => request.url().endsWith("/water.bin"));
+  await page.click(next);
+  const request = await held;
+  await page.click(previous);
+  assert.equal(await page.$("article .sol__text_fx_drown"), null);
+  await request.continue();
+  await pixels(page, 1);
+  assert.equal(await page.$eval(ink, (node) => node.parentElement.textContent), "stay.");
+  await page.close();
+  console.log("Turn during water download OK");
+}
 
 let browser;
 try {
   browser = await puppeteer.launch({
     executablePath,
-    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"],
+    args: backend ? [
+      "--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native",
+      backend === "webgpu" ? "--enable-unsafe-webgpu" : "--disable-features=WebGPUService",
+    ] : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"],
   });
-  const page = await browser.newPage();
-  const errors = [];
-  let banks = 0;
-  page.on("request", (request) => {
-    if (request.url().endsWith("/water.bin")) banks++;
-  });
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
-  page.setDefaultTimeout(10000);
-  await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
-
-  for (const query of ["?gpu=off", ""]) {
-    await page.goto(new URL(query, server.url).href);
-    await page.waitForSelector('[data-passage-id="shore"]');
-    assert.equal(await page.$eval("article span", (span) => span.textContent), "stay.");
-    assert.equal(await page.$eval("nav button", (button) => button.disabled), true);
-
-    await page.click("nav button:last-child");
-    await page.waitForSelector('[data-passage-id="landing"]');
-    assert.equal(await page.evaluate(() => document.activeElement.textContent), "The landing");
-    assert.equal(await page.$("article .sol__text_fx_whisper"), null);
-
-    if (query) {
-      assert.equal(await page.$("article canvas"), null);
-      assert.equal(banks, 0);
-    } else {
-      await page.waitForFunction(() =>
-        document.querySelectorAll('.sol__text_fx_drown[data-folly-gpu-text="ready"] canvas').length === 2,
-      );
-      assert.equal(banks, 1);
-    }
-
-    await page.click("nav button:first-child");
-    await page.waitForSelector('[data-passage-id="shore"]');
-
-    if (query) {
-      assert.equal(await page.$("canvas"), null);
-      assert.equal(await page.$eval("article span", (span) => getComputedStyle(span).fontStyle), "italic");
-    } else {
-      const ink = '[data-folly-gpu-text="ready"] canvas';
-      await page.waitForSelector(ink);
-      const pixels = await page.$$eval(ink, (canvases) => canvases.map((canvas) => {
-        const { width, height } = canvas;
-        const { data } = canvas.getContext("2d").getImageData(0, 0, width, height);
-
-        return data.some((byte, offset) => offset % 4 === 3 && byte > 0);
-      }));
-      assert.deepEqual(pixels, [true]);
-    }
-    assert.deepEqual(errors, []);
-    console.log(query ? "Native chapter and navigation OK" : "Shared water, Whisper pixels and navigation OK");
-  }
-
-  if (process.argv[2]) await page.screenshot({ path: process.argv[2] });
+  await play(browser, false);
+  await play(browser, true);
+  await delayed_bank(browser);
 } finally {
   await browser?.close();
-  server.stop(true);
+  server?.stop(true);
 }

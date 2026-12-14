@@ -5,10 +5,10 @@ Collection of text and overlay effects for digital books and novels.
 See the [development roadmap](docs/next_plan.md#development-roadmap) for the proposed work on `next` and the checks before release.
 The [book engine design](docs/next_plan.md#book-engine) describes how Folly can play interactive stories.
 
-## Play a chapter on `next`
+## Play a book on `next`
 
 The example uses a native Rust compiler and a WebAssembly reader.
-The compiler writes one JSON file. The reader starts at the first passage.
+The compiler writes one JSON file per chapter. The reader starts at the saved passage or the first passage.
 The browser displays the text and the Previous and Next buttons.
 The existing effects API does not require Rust or WebAssembly.
 
@@ -22,16 +22,33 @@ bun run book:build
 ```
 
 Serve `dist/book/` over HTTP. Use the MIME type `application/wasm` for the WASM file.
-Open `index.html` to read [the sample chapter](examples/book/shore.md).
+Open `index.html` to read [the first chapter](examples/book/shore.md) and [the letter](examples/book/letter.md).
+Touch the water. Break the seal. Close the page, open it again and return to the shore.
+The question now whispers. The browser keeps your place and discoveries on this device.
+If the reader cannot use a bookmark, it leaves the bookmark unchanged.
 Add `?gpu=off` to use native text only.
 Run `CHROME_PATH=/path/to/chromium bun run book:check` to check both modes with the sample.
+Set `BOOK_BACKEND` to `webgpu` or `webgl2` for a hardware check on Linux.
+Set `BOOK_URL` to a published sample URL with a final slash to check that release.
 
 Use a level-two heading for each passage. End the heading with a unique ID such as `{#shore}`.
 Start the ID with a lowercase ASCII letter. Use only lowercase ASCII letters, digits and hyphens in the ID.
 Separate paragraphs with blank lines. Use `{{fx:whisper}}stay.{{/fx}}` for a Whisper run.
-Use `{{fx:rift}}open{{/fx}}` for Rift or `{{fx:drown}}sink{{/fx}}` for Drown. Do not nest markers.
+Use any of the 23 [text effect names](src/js/contract.js). Join names with `+` for a stack, as in `{{fx:glow+float}}light{{/fx}}`.
+Do not repeat a name, nest markers or combine Rainbow with Gradient or Shake with Float.
+Use baked and reactive water on their own.
 
-Use `bun run book:build path/to/chapter.md` to build another chapter.
+- `{{fx:rift!letter}}seal{{/fx}}` gives the reader a button. Select it to discover the fact `letter`. The button becomes plain text.
+- `{{fx:whisper?letter}}Are you there?{{/fx}}` keeps the text plain until the reader discovers the letter.
+- `{{fx:plain?letter}}Dear me,{{/fx}}` hides the text until that discovery.
+
+Use the passage ID rules for fact names. Each fact needs a discovery in the book.
+Keep the book ID, passage IDs and fact names stable when you change the prose.
+
+Run `FOLLY_BOOK_ID=my-book bun run book:build one.md two.md` to build your own book.
+The order of the files sets the chapter order. Use a unique passage ID across all chapters.
+The build checks references with the WASM reader. It writes the chapter list to `book.json`.
+Use `FOLLY_BOOK_OUT` to select another output directory. Use a separate directory for each release.
 To update only the text, run the compiler separately. Replace `chapter.json` only after the command succeeds.
 
 ```sh
@@ -40,7 +57,10 @@ cargo run --locked --release -p folly-compiler -- chapter.md > chapter.new.json 
 
 To embed the reader, import `mount_reader` from `scripts-of-folly/book` and load the Folly styles.
 Initialize the generated `folly.js` module. Pass the chapter JSON string to `new Reader(json)`.
-Call `mount_reader(root, reader, { gpu: true })` with a dedicated element.
+For a book, replace the file names in `book.chapters` with the parsed chapters. Call `Reader.from_book(JSON.stringify(book))` instead.
+Call `reader.restore(save)` before you mount the reader. The method rejects invalid saves without changing the reader.
+Call `mount_reader(root, reader, { gpu: true, on_change })` with a dedicated element.
+Use the optional `on_change(view)` callback to store `reader.save()` after a turn or discovery.
 If the page already installs GPU effects on that element, use `gpu: false` to avoid a second controller.
 Call `dispose()` on the returned view before you call `reader.free()`.
 See [the browser entry](examples/book/main.js) for an example.
@@ -61,14 +81,15 @@ The passage ID and the order of water words keep the selection stable across vis
 
 ### Stress the reader
 
-Open `stress.html` in the same build. Choose Whisper, Rift or Drown. Select 1 to 128 voices.
+Open `stress.html` in the same build. Choose a text effect or select Mixed to cycle through all 23 effects. Select 1 to 128 voices.
 Each word uses a separate effect span. For example, open `stress.html?effect=rift&voices=128` to start with 128 Rifts.
 The page generates two passages in memory and sends them through the WASM reader.
 Use the Drown menu to compare the general program, the dedicated procedural program, the bank and the reactive bank.
 Open `stress.html?effect=drown:reactive&voices=128` to try the wave at full load.
 Use **Turn 8 times** to replace the passage every 450 ms. Use **Stop** to release the reader and keep the last sample.
 
-**GPU ready** counts words with a successful presentation. **In view** counts the ready words in the viewport below the controls.
+**GPU ready** counts successful presentations against the words that need the GPU.
+**Native** includes fixed typography, pending words and fallback text. **In view** counts all words in the viewport below the controls.
 **Scaled down** counts ready words below full quality. The browser frame rate can stay high while Folly reduces effect quality.
 **Worst gap** includes startup for the selected load. It excludes time in a hidden tab.
 
@@ -90,8 +111,9 @@ Copy cost increases with the visible effect area.
 The runtime removes each canvas when its effect ends.
 Reduced motion uses a settled frame.
 
-Whisper alone and the book reader's Drown variants use dedicated WGSL programs.
-Other text stacks, panels and transitions use the general program.
+Three fixed Cadence treatments use native text. Each of the 20 other text effects has its own WGSL program.
+Mixed GPU stacks use the general program. Panels, transitions and the water bank have separate programs.
+The browser loads a program on first use.
 All text programs share the device, atlas and limit for spare draws.
 On WebGPU, vgpu runs the WGSL.
 vgpu 0.6 takes only prepared shaders (ShaderSource v2).
@@ -180,6 +202,9 @@ This compares native text, cold and ready general programs, and cold Whisper in 
 The default Chromium run uses software WebGL2. Add `--backend webgl2` or `--backend webgpu` to request native Vulkan on Chromium.
 Use `--firefox /path/to/firefox` instead of `--executable` for Firefox. The report shows the actual backend.
 Use `--reverse` to reverse the order. Compare the startup and scroll gaps together.
+
+Run `bun run gpu:compare --catalogue --executable "$CHROME_PATH"` to compare the catalogue with `archive/pre-next`.
+Add `--backend webgpu` or `--backend webgl2` for a hardware check on Linux.
 
 Run `bun run gpu:compare --before <revision>` to compare this tree with an earlier commit in a real browser.
 The script builds one test page from each tree.

@@ -1,4 +1,7 @@
 import { mount_reader } from "../../src/book/reader.js";
+import { NATIVE_TEXT_EFFECTS } from "../../src/gpu/registry.js";
+import { text_fx_text_class_for } from "../../src/js/contract.js";
+import { TEXT_STACK_EFFECTS } from "../../src/js/text/stack.js";
 
 const by_id = (id) => document.getElementById(id);
 const stage = by_id("reader");
@@ -10,6 +13,24 @@ const params = new URLSearchParams(location.search);
 const gpu = params.get("gpu") !== "off";
 const effect = by_id("effect");
 const motion = matchMedia("(prefers-reduced-motion: reduce)");
+const buttons = [...loads.querySelectorAll("button")];
+const native_selector = NATIVE_TEXT_EFFECTS.map((name) => "." + text_fx_text_class_for(name)).join(",");
+
+effect.add(new Option(`Mixed · ${TEXT_STACK_EFFECTS.length} effects`, "mixed"));
+for (const { name, label } of TEXT_STACK_EFFECTS) {
+  if (name === "drown") {
+    effect.add(new Option(`${label} · general`, "drown:general"));
+    effect.add(new Option(`${label} · procedural`, name));
+    effect.add(new Option(`${label} · baked`, "drown:baked"));
+    effect.add(new Option(`${label} · reactive`, "drown:reactive"));
+  } else {
+    effect.add(new Option(label, name));
+  }
+}
+
+effect.value = params.get("effect") ?? "whisper";
+
+if (!effect.value) effect.value = "whisper";
 
 const verses = [
   "Stay, said the shell. The tide knows nothing.",
@@ -30,16 +51,27 @@ const verses = [
   "Every voice falls quiet except for your own.",
 ];
 
-// Keep each word a separate capture, even when adjacent words share a material.
-function passage(id, title, offset, count) {
+// A voice is one word, not a stack. Spaces keep neighbouring runs separate.
+function passage(id, title, offset, count, selection) {
   const paragraphs = [];
-  for (let row = 0; row * 8 < count; row++) {
-    const line = verses[(row + offset) % verses.length].split(" ");
+  let voice = 0;
+
+  for (let row = 0; voice < count; row++) {
     const runs = [];
-    for (const text of line.slice(0, Math.min(8, count - row * 8))) {
+
+    for (const text of verses[(row + offset) % verses.length].split(" ")) {
+      const material = selection === "mixed"
+        ? TEXT_STACK_EFFECTS[voice % TEXT_STACK_EFFECTS.length].name
+        : selection;
+
       if (runs.length) runs.push({ text: " ", material: "plain" });
-      runs.push({ text, material: effect.value === "drown:general" ? "drown" : effect.value });
+
+      runs.push({ text, material });
+      voice++;
+
+      if (voice === count) break;
     }
+
     paragraphs.push(runs);
   }
 
@@ -47,7 +79,13 @@ function passage(id, title, offset, count) {
 }
 
 let reader, view, frame, timer;
-let previous, start, frames, peak;
+let previous, start, frames, peak, eligible;
+
+function display(id, value) {
+  const field = by_id(id);
+
+  if (field.textContent !== String(value)) field.textContent = value;
+}
 
 function measure() {
   const now = performance.now();
@@ -56,27 +94,36 @@ function measure() {
   frames++;
 
   if (now - start >= 500) {
-    const words = stage.querySelectorAll("article span");
-    const top = panel.getBoundingClientRect().bottom;
+    const words = stage.querySelectorAll("article p > span");
+    const top = Math.max(0, panel.getBoundingClientRect().bottom);
     let ready = 0, visible = 0, scaled = 0;
+
     for (const word of words) {
-      if (word.dataset.follyGpuText !== "ready") continue;
-      ready++;
-      if (Number(word.dataset.follyGpuLevel) > 0) scaled++;
+      if (word.dataset.follyGpuText === "ready") {
+        ready++;
+
+        if (Number(word.dataset.follyGpuLevel) > 0) scaled++;
+      }
+
       const box = word.getBoundingClientRect();
-      if (box.bottom > top && box.top < innerHeight) visible++;
+
+      if (box.bottom > top && box.top < innerHeight && box.right > 0 && box.left < innerWidth) visible++;
     }
 
-    const backend = document.querySelector(".folly-gpu-canvas")?.dataset.follyRenderer;
-    by_id("backend").textContent = backend ? backend + (motion.matches ? " · still" : "") : "Native";
-    by_id("ready").textContent = ready + "/" + words.length;
-    by_id("visible").textContent = visible;
-    by_id("scaled").textContent = scaled;
-    by_id("fps").textContent = Math.round(1000 * frames / (now - start));
-    by_id("gap").textContent = Math.round(peak) + " ms";
+    const backend = eligible && document.querySelector(".folly-gpu-canvas")?.dataset.follyRenderer;
+
+    display("backend", backend ? backend + (motion.matches ? " · still" : "") : "Native");
+    display("ready", eligible ? ready + "/" + eligible : "—");
+    display("native", words.length - ready);
+    display("visible", visible);
+    display("scaled", scaled);
+    display("fps", Math.round(1000 * frames / (now - start)));
+    display("gap", Math.round(peak) + " ms");
+
     frames = 0;
     start = now;
   }
+
   frame = requestAnimationFrame(measure);
 }
 
@@ -94,72 +141,115 @@ function release() {
   cancel_turns();
   stop.disabled = true;
   by_id("hint").hidden = true;
-  for (const button of loads.querySelectorAll("button")) button.setAttribute("aria-pressed", "false");
+  for (const button of buttons) button.setAttribute("aria-pressed", "false");
 }
 
-function play(Reader, button) {
+function failed(error) {
+  release();
+  display("backend", "Failed");
+  stage.textContent = "The stress test could not start.";
+  throw error;
+}
+
+async function load_reader() {
+  const { default: init, Reader } = await import(new URL("./folly.js", import.meta.url).href);
+  await init();
+
+  return Reader;
+}
+
+const Reader = await load_reader().catch(failed);
+
+function play(button) {
   release();
   start = previous = performance.now();
   frames = peak = 0;
+
   const count = Number(button.textContent);
+  const general_drown = effect.value === "drown:general";
+  const selection = general_drown ? "drown" : effect.value;
   const passages = [
-    passage("ebb", "The undertow", 0, count),
-    passage("flood", "The returning tide", 8, count),
+    passage("ebb", "The undertow", 0, count, selection),
+    passage("flood", "The returning tide", 8, count, selection),
   ];
-  reader = new Reader(JSON.stringify({ version: 1, passages }));
+
   stage.replaceChildren();
+  stage.dataset.effect = effect.value;
   stage.style.setProperty("--voice-size", "clamp(1rem, " + (14 / Math.sqrt(count)) + "vw, 4rem)");
-  view = mount_reader(stage, reader, { gpu, general_drown: effect.value === "drown:general" });
-  by_id("hint").hidden = !gpu || motion.matches || effect.value !== "drown:reactive";
+
+  try {
+    reader = new Reader(JSON.stringify({ version: 1, passages }));
+    view = mount_reader(stage, reader, { gpu, general_drown });
+  } catch (error) {
+    failed(error);
+  }
+
+  // Both passages use the same sequence of materials, even in Mixed.
+  eligible = gpu ? count - stage.querySelectorAll(native_selector).length : 0;
+  stage.querySelector("nav").id = "turns";
+  by_id("hint").hidden = !gpu || selection !== "drown:reactive";
   button.setAttribute("aria-pressed", "true");
   burst.disabled = stop.disabled = false;
-  by_id("backend").textContent = "Opening";
+  display("backend", "Opening");
   for (const field of panel.querySelectorAll("dd")) field.textContent = "—";
-  frame = requestAnimationFrame(measure);
+
+  if (!document.hidden) frame = requestAnimationFrame(measure);
 }
 
 burst.onclick = () => {
   let left = 8;
+
+  if (document.activeElement === burst) stop.focus();
+
   burst.disabled = true;
   timer = setInterval(() => {
+    // Manual turns focus the new heading. Keep the controls usable during a burst.
+    const focused = document.activeElement;
     stage.querySelector("nav button:enabled").click();
+
+    if (panel.contains(focused)) focused.focus({ preventScroll: true });
+
     left--;
     burst.textContent = left + " left";
+
     if (!left) cancel_turns();
   }, 450);
 };
+
+const active_load = () => loads.querySelector('[aria-pressed="true"]');
+
 stop.onclick = () => {
+  if (document.activeElement === stop) active_load().focus();
+
   release();
-  by_id("backend").textContent = "Stopped";
+  display("backend", "Stopped");
   stage.textContent = "Last sample above. Select a load to start again.";
 };
+
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) cancel_turns();
-  start = previous = performance.now();
-  frames = 0;
+  if (!view) return;
+
+  if (document.hidden) {
+    cancelAnimationFrame(frame);
+    cancel_turns();
+  } else {
+    start = previous = performance.now();
+    frames = 0;
+    frame = requestAnimationFrame(measure);
+  }
 });
+
 window.addEventListener("pagehide", (event) => {
   if (!event.persisted) release();
 });
 
-try {
-  const { default: init, Reader } = await import(new URL("./folly.js", import.meta.url).href);
-  await init();
-  const buttons = [...loads.querySelectorAll("button")];
-  const selected = buttons.find((button) => button.textContent === params.get("voices"));
-  const material = [...effect.options].find((option) => option.value === params.get("effect"));
+loads.disabled = effect.disabled = false;
+for (const button of buttons) button.onclick = () => play(button);
 
-  if (material) effect.value = material.value;
-  loads.disabled = effect.disabled = false;
-  for (const button of buttons) button.onclick = () => play(Reader, button);
-  effect.onchange = () => {
-    const active = loads.querySelector('[aria-pressed="true"]');
+effect.onchange = () => {
+  const active = active_load();
 
-    if (active) play(Reader, active);
-  };
-  play(Reader, selected ?? buttons[2]);
-} catch (error) {
-  by_id("backend").textContent = "Failed";
-  stage.textContent = "The stress test could not start.";
-  throw error;
-}
+  if (active) play(active);
+};
+
+play(buttons.find((button) => button.textContent === params.get("voices")) ?? buttons[2]);
