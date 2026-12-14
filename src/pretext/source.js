@@ -35,6 +35,7 @@ export const split_text_for_pretext_items = (text_value) => {
 
   for (const match of source.matchAll(/\s+|\S+/gu)) {
     const token = match[0];
+
     if (/^\s+$/u.test(token)) {
       pending_space = " ";
       continue;
@@ -74,6 +75,7 @@ const safe_attributes = (element) => {
 
   for (const attribute of element.attributes) {
     const name = attribute.name.toLowerCase();
+
     if (
       is_generated_attribute(name) ||
       name === "style" ||
@@ -88,7 +90,9 @@ const safe_attributes = (element) => {
         .filter(
           (value) => value && !is_fx_class(value) && !is_generated_class(value),
         );
+
       if (classes.length) attributes.class = classes.join(" ");
+
       continue;
     }
 
@@ -158,8 +162,10 @@ const collect_fx_attributes = (ancestors) => {
 
       for (const attribute of element.attributes) {
         const name = attribute.name.toLowerCase();
+
         if (FX_ATTRIBUTE_RE.test(name) && !is_generated_attribute(name)) {
           attributes[name] = attribute.value;
+
           if (name === "data-text-fx") data_tokens.push(attribute.value);
         }
       }
@@ -175,6 +181,7 @@ const collect_fx_attributes = (ancestors) => {
 
   if (effect_names.length && !classes.includes("sol__text_fx"))
     classes.unshift("sol__text_fx");
+
   if (effect_names.length) attributes["data-text-fx"] = effect_names.join(" ");
   if (classes.length) attributes.class = [...new Set(classes)].join(" ");
 
@@ -193,6 +200,7 @@ const push_text_items = ({
     `${pendingSpaceRef.value}${text}`,
   );
   pendingSpaceRef.value = pendingSpace;
+
   if (!tokens.length) return;
 
   const style =
@@ -226,6 +234,7 @@ const snapshot_source_html = (root) => {
   const clean = (element) => {
     for (const attribute of Array.from(element.attributes)) {
       const name = attribute.name.toLowerCase();
+
       if (is_generated_attribute(name)) {
         element.removeAttribute(attribute.name);
         continue;
@@ -235,6 +244,7 @@ const snapshot_source_html = (root) => {
         const classes = element.className
           .split(/\s+/u)
           .filter((value) => value && !is_generated_class(value));
+
         if (classes.length) element.className = classes.join(" ");
         else element.removeAttribute("class");
       }
@@ -265,6 +275,7 @@ export const extract_pretext_source = (root) => {
         ancestors,
         pendingSpaceRef,
       });
+
       return;
     }
 

@@ -18,6 +18,7 @@ const normalize_glyphs = (glyphs) => {
     const source = typeof glyph === "string" ? { text: glyph } : glyph;
     const text = String(source?.text ?? "");
     const font = String(source?.font ?? "18px ui-monospace, monospace");
+
     if (!text) {
       throw new Error(`Terminal glyph ${index} has no text.`);
     }
@@ -55,6 +56,7 @@ const terminal_pixel_budget = (resolution) => {
   const height = Math.max(resolution[1], 1);
   const area = width * height;
   const tier = PIXEL_TIERS.find((candidate) => area <= candidate.area);
+
   return Math.min(area, tier.budget);
 };
 
@@ -138,8 +140,10 @@ export const create_terminal_gpu = async (
     gpu = lease;
 
     signal?.throwIfAborted();
+
     if (kind !== "webgpu") {
       dispose();
+
       return null;
     }
 
@@ -203,6 +207,7 @@ export const create_terminal_gpu = async (
     await gpu.settled();
 
     signal?.throwIfAborted();
+
     if (failure) throw failure;
 
     on_state("ready");

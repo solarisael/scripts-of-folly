@@ -30,8 +30,10 @@ export const observe_banner_viewport = (
   const handle_banner_resize = () => {
     if (!is_alive()) {
       dispose();
+
       return;
     }
+
     sync_viewport_breakout(banner);
     refresh_texture(dom_image);
   };

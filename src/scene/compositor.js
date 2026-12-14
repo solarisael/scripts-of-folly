@@ -16,6 +16,7 @@ function layout(entries) {
       const style = input.layer.element.style;
       const order = Number.parseFloat(style.zIndex) || 0;
       const opacity = style.opacity === "" ? 1 : Number(style.opacity);
+
       return { input, index, order, opacity };
     });
 }
@@ -32,9 +33,12 @@ export async function create_compositor(
     throw new RangeError("A composition share must be positive.");
   if (wants_frame !== undefined && typeof wants_frame !== "function")
     throw new TypeError("wants_frame must be a function.");
+
   const accepted = accepted_levels(levels);
+
   if (active_outputs.has(canvas))
     throw new Error("This canvas already has a compositor.");
+
   const scene = scene_for(canvas.ownerDocument);
   const output = scene.layer(canvas, { surface: true });
   active_outputs.add(canvas);
@@ -79,6 +83,7 @@ export async function create_compositor(
   const counts = { frames: 0, uploads: 0, passes: 0 };
   const release = () => {
     if (released) return;
+
     released = true;
     active_outputs.delete(canvas);
     const errors = [];
@@ -91,9 +96,11 @@ export async function create_compositor(
     };
     for (const input of [...entries]) attempt(() => input.dispose());
     for (const state of retired.splice(0)) attempt(() => dispose_input(state));
+
     attempt(() => client.release(new Error("The compositor is disposed.")));
     leave();
     output.disown(dispose);
+
     if (errors.length)
       throw new AggregateError(errors, "Compositor cleanup failed.");
   };
@@ -102,6 +109,7 @@ export async function create_compositor(
     membership++;
     const state = resources?.prepared.get(input);
     resources?.prepared.delete(input);
+
     if (!state) return;
     if (rendering) retired.push(state);
     else dispose_input(state);
@@ -112,6 +120,7 @@ export async function create_compositor(
   };
   const add = (kind, layer, source, options = {}) => {
     require_live();
+
     if (layer.disposed) throw new Error("Cannot compose a disposed layer.");
     if (layer.element === canvas)
       throw new Error("The output layer cannot also be an input.");
@@ -119,21 +128,26 @@ export async function create_compositor(
       throw new Error("Composition inputs must share the output document.");
     if (source === canvas)
       throw new Error("A compositor cannot sample its own output.");
+
     const input = kind === "field" || kind === "plane"
       ? create_gpu_input(kind, layer, options, entries, remove)
       : create_input(layer, source, options, remove, canvas);
     entries.add(input);
     membership++;
+
     if (wants_frame) frame.schedule();
+
     return input;
   };
   function dispose() {
     if (disposed) return;
+
     disposed = true;
     const error = new Error("The compositor is disposed.");
     interrupt?.(error);
     pending?.reject(error);
     pending = null;
+
     if (!rendering) release();
   }
 
@@ -146,9 +160,11 @@ export async function create_compositor(
   try {
     const renderer = await lifecycle.boot();
     require_live();
+
     if (!renderer) throw new Error("The page GPU is unavailable.");
     if (backend !== "auto" && renderer.backend !== backend)
       throw new Error(`The page uses ${renderer.backend}, not ${backend}.`);
+
     await open_resources(renderer);
     require_live();
 
@@ -159,8 +175,11 @@ export async function create_compositor(
     dispose();
     throw error;
   }
+
   output.own(dispose);
+
   if (wants_frame) frame.schedule();
+
   return {
     get backend() { return lifecycle.renderer?.backend ?? null; },
     source: (layer, image, options) => add("source", layer, image, options),
@@ -173,14 +192,17 @@ export async function create_compositor(
     dispose,
     async render({ width, height, pixel_ratio = 1, now } = {}) {
       require_live();
+
       if (pending || current_request) throw new Error("A composition render is already pending.");
       if (lifecycle.failed) throw new Error("The page GPU is unavailable.");
       if (![width ?? 1, height ?? 1, pixel_ratio].every((n) => Number.isFinite(n) && n > 0))
         throw new RangeError("Composition dimensions and pixel ratio must be positive.");
+
       dimensions = { width, height, pixel_ratio };
       paused = false;
       pending = { ...Promise.withResolvers(), now };
       frame.schedule();
+
       return pending.promise;
     },
   };
@@ -219,14 +241,19 @@ export async function create_compositor(
         membership, width, height, ...size,
         ...plan.ordered.map(({ index, order, opacity, input }) => [index, order, opacity, input.revision]),
       ]);
+
       if (!plan.dynamic && next_signature === signature) {
         current_request?.resolve(false);
         current_request = null;
+
         return;
       }
+
       for (const input of plan.build) {
         require_live();
+
         if (input.disposed) throw new Error("A composition input was disposed before build.");
+
         await while_owned(() => validated(renderer.gpu, async () => {
           const prepared = await current.prepare(input);
 
@@ -241,6 +268,7 @@ export async function create_compositor(
       for (const { input } of plan.ordered) {
         require_live();
         const state = states.get(input);
+
         if (!state || input.disposed)
           throw new Error("A composition input changed during preparation.");
         if (input.kind === "source" && state.revision !== input.image_revision) {

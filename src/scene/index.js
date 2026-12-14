@@ -14,8 +14,10 @@ export function scene_for(document_value) {
   const owner = (node) => {
     for (let current = node; current; current = current.parentNode) {
       const layer = layers.get(current);
+
       if (layer && !layer.disposed) return layer;
     }
+
     return null;
   };
   const is_surface = (node) =>
@@ -34,20 +36,26 @@ export function scene_for(document_value) {
     layer(element, { surface = false } = {}) {
       if (element.ownerDocument !== document_value)
         throw new Error("A scene layer must use the scene document.");
+
       const existing = layers.get(element);
+
       if (existing && !existing.disposed) {
         if (existing.surface !== surface)
           throw new Error("A scene layer cannot change its content role.");
+
         return existing;
       }
+
       const layer = create_layer(element, surface, scene, () => {
         if (surface) retired_surfaces.add(element);
         layers.delete(element);
       });
       layers.set(element, layer);
+
       return layer;
     },
   };
   scenes.set(document_value, scene);
+
   return scene;
 }

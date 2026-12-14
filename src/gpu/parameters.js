@@ -4,7 +4,9 @@ const color_contexts = new WeakMap();
 
 function clamp_channel(value) {
   const numeric_value = Number(value);
+
   if (!Number.isFinite(numeric_value)) return 1;
+
   return Math.min(MAX_CHANNEL, Math.max(MIN_CHANNEL, numeric_value));
 }
 
@@ -19,6 +21,7 @@ function channel_value(style, effect_name, channel_name) {
 
 function css_multiplier(style, property_name) {
   const value = Number.parseFloat(style.getPropertyValue(property_name));
+
   return Number.isFinite(value) ? value : 1;
 }
 

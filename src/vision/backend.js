@@ -1,7 +1,4 @@
-// The vision banner backend. It runs on whichever gpu it gets: vgpu on
-// WebGPU, or the WebGL2 leg. Both legs run BANNER_WGSL: vgpu runs it prepared
-// from ./wgsl.generated.js, and the WebGL2 leg runs its naga GLSL from
-// ./glsl.generated.js.
+// Both backends use BANNER_WGSL: prepared WGSL on WebGPU, naga GLSL on WebGL2.
 import banner_shader from "./wgsl.generated.js";
 import { FRAG, VERT } from "./glsl.generated.js";
 import { shader_module } from "../webgl2/shader_module.js";
@@ -21,6 +18,7 @@ export const create_vision_backend = async (
 ) => {
   if (!is_alive()) {
     gpu.dispose();
+
     return null;
   }
 
@@ -43,6 +41,7 @@ export const create_vision_backend = async (
     remove_error?.();
     remove_error = null;
     for (const handle of handles) handle.dispose();
+
     handles.clear();
     sampler?.dispose?.();
     sampler = null;
@@ -58,8 +57,10 @@ export const create_vision_backend = async (
     if (disposed || lost_handled) return;
     if (!accepting_loss || !prepared) {
       initialization_error = reason;
+
       return;
     }
+
     lost_handled = true;
     on_lost(reason);
   };
@@ -113,8 +114,10 @@ export const create_vision_backend = async (
     if (initialization_error) throw initialization_error;
     if (!is_alive()) {
       release();
+
       return null;
     }
+
     accepting_loss = true;
   } catch (error_value) {
     release();
@@ -148,6 +151,7 @@ export const create_vision_backend = async (
       copy_error = error_value;
     }
     const validation_error = await gpu.device.popErrorScope();
+
     if (copy_error) throw copy_error;
     if (validation_error) throw validation_error;
   };
@@ -205,6 +209,7 @@ export const create_vision_backend = async (
         },
       };
       handles.add(handle);
+
       return handle;
     },
 
@@ -221,5 +226,6 @@ export const create_vision_backend = async (
 
     dispose: release,
   };
+
   return backend;
 };

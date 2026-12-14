@@ -1,13 +1,16 @@
 const image_source = (image) => {
   if (!image) return "";
+
   return image.currentSrc || image.src || "";
 };
 
 const create_loading_image = (dom_image) => {
   if (dom_image?.complete && dom_image.naturalWidth > 0) return dom_image;
+
   const image = new Image();
   image.decoding = "async";
   image.src = image_source(dom_image);
+
   return image;
 };
 
@@ -31,7 +34,9 @@ export const create_banner_images = (banner) => {
       event_target.naturalWidth > 0
     )
       return event_target;
+
     if (image.complete && image.naturalWidth > 0) return image;
+
     return null;
   };
   const get_image_source = (candidate) =>
@@ -75,6 +80,7 @@ const image_matches_state = (state, image, source, width, height) =>
 export const update_banner_image = (state, loaded_image, next_source) => {
   const next_width = loaded_image.naturalWidth;
   const next_height = loaded_image.naturalHeight;
+
   if (
     image_matches_state(
       state,
@@ -91,5 +97,6 @@ export const update_banner_image = (state, loaded_image, next_source) => {
   state.image_width = next_width;
   state.image_height = next_height;
   state.runtime?.set_image(loaded_image, next_width, next_height);
+
   return true;
 };

@@ -16,6 +16,7 @@ export function create_layer(element, surface, scene, release) {
     own(dispose) {
       require_live();
       resources.add(dispose);
+
       return layer;
     },
     disown(dispose) {
@@ -35,14 +36,18 @@ export function create_layer(element, surface, scene, release) {
     },
     add(child, options) {
       require_live();
+
       if (child === element || child.contains(element))
         throw new Error("A scene layer cannot contain itself.");
+
       const child_layer = scene.layer(child, options);
       element.append(child);
+
       return child_layer;
     },
     dispose() {
       if (disposed) return;
+
       disposed = true;
       const failures = [];
       const dispose = (callback) => {
@@ -54,14 +59,18 @@ export function create_layer(element, surface, scene, release) {
       };
       for (const child of element.querySelectorAll("*")) {
         const owned = scene.owner(child);
+
         if (owned?.element === child) dispose(() => owned.dispose());
       }
       for (const callback of resources) dispose(callback);
+
       resources.clear();
       release();
+
       if (failures.length)
         throw new AggregateError(failures, "Scene layer disposal failed.");
     },
   };
+
   return layer;
 }

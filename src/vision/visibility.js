@@ -9,14 +9,17 @@ const viewport_size = () => ({
 
 export const owner_intersects_viewport = (owner) => {
   if (typeof owner?.getBoundingClientRect !== "function") return true;
+
   const rect = owner.getBoundingClientRect();
   const { width, height } = viewport_size();
+
   if (!width || !height) return true;
 
   const left = finite_origin(rect.left);
   const top = finite_origin(rect.top);
   const right = finite_edge(rect.right, left, rect.width);
   const bottom = finite_edge(rect.bottom, top, rect.height);
+
   return bottom >= 0 && right >= 0 && top <= height && left <= width;
 };
 
@@ -30,6 +33,7 @@ export const observe_effect_visibility = (
     state.intersection_observer = new globalThis.IntersectionObserver(
       (entries) => {
         const owner_entry = entries.find((entry) => entry.target === owner);
+
         if (!owner_entry) return;
 
         state.owner_visible = owner_entry.isIntersecting === true;

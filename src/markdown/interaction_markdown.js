@@ -20,6 +20,7 @@ const wrap_sibling_marker = (children, index, output, open_marker, options) => {
       options.warning_cache,
     );
     output.push(children[index]);
+
     return index;
   }
 
@@ -28,6 +29,7 @@ const wrap_sibling_marker = (children, index, output, open_marker, options) => {
     index,
     is_close_marker_only,
   );
+
   if (close_index <= index) {
     return -1;
   }
@@ -43,18 +45,22 @@ const wrap_sibling_marker = (children, index, output, open_marker, options) => {
     opening_html,
     "</span>",
   );
+
   return close_index;
 };
 
 const append_inline_candidate = (output, child, candidate, options) => {
   if (candidate.source_kind !== "text") {
     output.push(child);
+
     return;
   }
 
   const transformed_nodes = split_ix_markers(candidate.text, options);
+
   if (transformed_nodes.length) {
     output.push(...transformed_nodes);
+
     return;
   }
 
@@ -64,12 +70,15 @@ const append_inline_candidate = (output, child, candidate, options) => {
 const transform_marker_child = (children, index, output, options) => {
   const child = children[index];
   const candidate = marker_candidate_from_child(child);
+
   if (!candidate) {
     output.push(child);
+
     return index;
   }
 
   const open_marker = parse_open_marker_only(candidate.text);
+
   if (open_marker) {
     const close_index = wrap_sibling_marker(
       children,
@@ -78,12 +87,14 @@ const transform_marker_child = (children, index, output, options) => {
       open_marker,
       options,
     );
+
     if (close_index >= index) {
       return close_index;
     }
   }
 
   append_inline_candidate(output, child, candidate, options);
+
   return index;
 };
 
@@ -92,6 +103,7 @@ const transform_marker_children = (children, options) => {
   for (let index = 0; index < children.length; index += 1) {
     index = transform_marker_child(children, index, output, options);
   }
+
   return output;
 };
 

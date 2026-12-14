@@ -1,5 +1,3 @@
-// Uniform blocks for the WebGL2 leg.
-//
 // Uniform structs travel as std140 UBOs. Offsets come from the driver's
 // reflection of naga's `layout(std140)` blocks, so set() takes the plain
 // objects vgpu takes. naga escapes GLSL keywords with a trailing `_`
@@ -9,6 +7,7 @@ export const GLSL_BINDING = /^_group_(\d+)_binding_(\d+)_[vf]s/;
 
 const uniform_path = (name) => {
   const local = name.replace(GLSL_BINDING, "").replace(/\[0\]$/, "");
+
   return [...local.matchAll(/\[(\d+)\]|(\w+)/g)].map(([, index, key]) =>
     index === undefined ? key : Number(index),
   );
@@ -51,8 +50,11 @@ export const block_layout = (gl, program, block, label) => {
   const fields = members.map((member, index) => {
     const name = gl.getActiveUniform(program, member).name;
     const shape = shapes.get(types[index]);
+
     if (!shape) throw new Error(`${label}: cannot pack uniform "${name}".`);
+
     const [kind, rows, columns] = shape;
+
     return {
       path: uniform_path(name),
       is_array: name.endsWith("[0]"),
@@ -65,6 +67,7 @@ export const block_layout = (gl, program, block, label) => {
       columns,
     };
   });
+
   return {
     first_member: gl.getActiveUniform(program, members[0]).name,
     bytes: gl.getActiveUniformBlockParameter(
@@ -80,19 +83,25 @@ const read_path = (root, path) => {
   let value = root;
   for (const key of path) {
     if (value === null || typeof value !== "object") return undefined;
+
     const escaped = typeof key === "string" && !(key in value);
     value = escaped && key.endsWith("_") ? value[key.slice(0, -1)] : value[key];
   }
+
   return value;
 };
 
 const write_value = (view, offset, field, value) => {
   if (value === undefined) return;
+
   const base = offset / 4;
+
   if (typeof value !== "object") {
     view[base] = Number(value);
+
     return;
   }
+
   for (let column = 0; column < field.columns; column += 1) {
     for (let row = 0; row < field.rows; row += 1) {
       view[base + (column * field.matrix_stride) / 4 + row] =
@@ -103,10 +112,14 @@ const write_value = (view, offset, field, value) => {
 
 const pack = (layout, value, views) => {
   views.u32.fill(0);
+
   if (value === undefined) return;
+
   for (const field of layout.fields) {
     const found = read_path(value, field.path);
+
     if (found === undefined) continue;
+
     for (let index = 0; index < field.count; index += 1) {
       const element = field.is_array ? found[index] : found;
       const offset = field.offset + index * field.array_stride;
@@ -129,6 +142,7 @@ const create_uniform_buffer = (gl, layout) => {
   const handle = gl.createBuffer();
   gl.bindBuffer(gl.UNIFORM_BUFFER, handle);
   gl.bufferData(gl.UNIFORM_BUFFER, layout.bytes, gl.DYNAMIC_DRAW);
+
   return {
     handle,
     uploaded: new Uint32Array(layout.bytes / 4),
@@ -146,10 +160,12 @@ export const bind_block = (state, block) => {
   const { gl } = state.gpu;
   let buffer = state.buffers.get(block.name);
   const fresh = !buffer;
+
   if (fresh) {
     buffer = create_uniform_buffer(gl, block.layout);
     state.buffers.set(block.name, buffer);
   }
+
   if (fresh || state.dirty) {
     const { views, uploaded } = buffer;
     pack(block.layout, state.bag[block.name], views);

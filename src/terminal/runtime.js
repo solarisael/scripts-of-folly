@@ -30,6 +30,7 @@ const frame_interval = (raw_limit) => {
   if (String(raw_limit).toLowerCase() === "display") return 0;
 
   const numeric_limit = Number(raw_limit);
+
   return Number.isFinite(numeric_limit) && numeric_limit > 0
     ? 1000 / numeric_limit
     : 1000 / 60;
@@ -55,12 +56,15 @@ const create_frame_gate = (
       if (interval === 0) return true;
       if (deadline === null) {
         deadline = now + interval;
+
         return true;
       }
+
       if (now + 0.25 < deadline) return false;
 
       deadline +=
         Math.max(1, Math.floor((now - deadline) / interval) + 1) * interval;
+
       return true;
     },
     reset() {
@@ -96,6 +100,7 @@ const watch_display = (doc, invalidate) => {
 
 const load_terminal_gpu = async (canvas, options) => {
   const { create_terminal_gpu } = await import("./gpu.js");
+
   return create_terminal_gpu(canvas, options);
 };
 
@@ -109,6 +114,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   if (host[TERMINAL_RUNTIME]) return host[TERMINAL_RUNTIME];
 
   const panel = host.querySelector(PANEL_SELECTOR);
+
   if (!(panel instanceof HTMLElement)) {
     throw new Error("The Terminal host requires one terminal effect panel.");
   }
@@ -153,6 +159,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
 
   const cancel = () => {
     if (animation_frame) frames.cancelFrame(animation_frame);
+
     animation_frame = 0;
     last_frame = null;
     frame_gate.reset();
@@ -235,6 +242,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
       await backend.render(values);
     } catch (error) {
       fail(error);
+
       return;
     } finally {
       rendering = false;
@@ -242,6 +250,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
 
     if (!active()) {
       needs_frame = true;
+
       return;
     }
 
@@ -255,10 +264,13 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   function draw(now) {
     if (!active() || !backend) {
       cancel();
+
       return;
     }
+
     if (!motion_query.matches && !frame_gate.due(now)) {
       request();
+
       return;
     }
 
@@ -311,6 +323,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   const sync = () => {
     if (!active()) {
       cancel();
+
       return;
     }
 
@@ -390,9 +403,11 @@ const define_terminal_element = () => {
         if (this[TERMINAL_RUNTIME]) return;
 
         const panel = this.querySelector(PANEL_SELECTOR);
+
         if (!(panel instanceof HTMLElement)) return;
 
         let canvas = this.querySelector(`:scope > .${CANVAS_CLASS}`);
+
         if (!(canvas instanceof HTMLCanvasElement)) {
           canvas = document.createElement("canvas");
           canvas.className = CANVAS_CLASS;
@@ -411,7 +426,9 @@ const define_terminal_element = () => {
 
 const terminal_panels_in = (root) => {
   const panels = Array.from(root.querySelectorAll?.(PANEL_SELECTOR) ?? []);
+
   if (root.matches?.(PANEL_SELECTOR)) panels.unshift(root);
+
   return panels;
 };
 
@@ -422,6 +439,7 @@ export const hydrate_terminal_effects = (root = document, options = {}) => {
     if (panel.closest(`${TERMINAL_ELEMENT}, sol-effect-window`)) continue;
 
     const parent = panel.parentNode;
+
     if (!parent) continue;
 
     const next_sibling = panel.nextSibling;

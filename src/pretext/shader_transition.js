@@ -86,12 +86,14 @@ async function open_stage(doc, backend, open_gpu) {
 
   stage.renderer = renderer;
   stage.canvas = canvas;
+
   return stage;
 }
 
 function close_stage(doc) {
   const stage = stages.get(doc)?.stage;
   stages.delete(doc);
+
   if (!stage) return;
 
   dispose_renderer(stage.renderer);
@@ -107,12 +109,14 @@ export function warm_shader_transitions(
   { backend = "auto", open_gpu } = {},
 ) {
   const known = stages.get(doc);
+
   if (known) return known.opening;
 
   const entry = { stage: null, opening: null };
   entry.opening = open_stage(doc, backend, open_gpu).then(
     (stage) => {
       entry.stage = stage;
+
       return true;
     },
     (error) => {
@@ -120,6 +124,7 @@ export function warm_shader_transitions(
         "Folly shader transitions unavailable; transitions use native animation.",
         error,
       );
+
       return false;
     },
   );
@@ -145,6 +150,7 @@ export function create_shader_transition(
   // roots must play shader transitions together.
   if (!stage || stage.busy) {
     warm_shader_transitions(doc, { backend, open_gpu });
+
     return null;
   }
 
@@ -179,6 +185,7 @@ export function create_shader_transition(
     for (let ancestor = root; ancestor; ancestor = ancestor.parentElement) {
       const style = view.getComputedStyle(ancestor);
       const bounds = ancestor.getBoundingClientRect();
+
       if (/hidden|clip|scroll|auto/u.test(style.overflowX)) {
         clip.left = Math.max(clip.left, bounds.left);
         clip.right = Math.min(clip.right, bounds.right);
@@ -210,6 +217,7 @@ export function create_shader_transition(
       const bounds = item.fragment.getBoundingClientRect();
       const left = bounds.left - PADDING;
       const top = bounds.top - PADDING;
+
       return {
         handle: item.handle,
         rect: {
@@ -235,6 +243,7 @@ export function create_shader_transition(
       await renderer.render(entries);
     } catch (error) {
       if (!alive()) return;
+
       lose_stage(error);
     }
   }
@@ -252,7 +261,9 @@ export function create_shader_transition(
     const { dpr } = viewport_of(view);
     for (const fragment of fragments) {
       const captured = capture_text(fragment, { dpr, padding: PADDING });
+
       if (!captured) throw new Error("Could not capture transition text");
+
       items.push({
         fragment,
         captured,
@@ -276,6 +287,7 @@ export function create_shader_transition(
 
       item.handle = handle;
     }
+
     if (motion.matches || doc.hidden) return true;
 
     // A page swap can remove the canvas from the body.
@@ -289,10 +301,12 @@ export function create_shader_transition(
     // The turn of each fragment in the stagger. A well takes the nearest
     // fragment first; the other motions go in text order.
     const turns = items.map((_, index) => index);
+
     if (well) {
       const origin = root.getBoundingClientRect();
       const distances = items.map((item) => {
         const bounds = item.fragment.getBoundingClientRect();
+
         return Math.hypot(
           bounds.left + bounds.width / 2 - origin.left - well[0],
           bounds.top + bounds.height / 2 - origin.top - well[1],
@@ -345,6 +359,7 @@ export function create_shader_transition(
         if (settled) return;
         if (!alive() || items.some((item) => !root.contains(item.fragment))) {
           finish(false);
+
           return;
         }
 
@@ -356,6 +371,7 @@ export function create_shader_transition(
               ? Math.min(1, Math.max(0, (elapsed - wait) / phase_duration))
               : Number(elapsed >= wait);
           const eased = local * local * (3 - 2 * local);
+
           return phase === "out" ? eased : 1 - eased;
         };
 
@@ -373,11 +389,13 @@ export function create_shader_transition(
           // The canvas shows only after this play drew on it, so the last
           // frame of an earlier transition never shows.
           canvas.hidden = false;
+
           if (!hidden) {
             for (const item of items)
               item.fragment.style.setProperty("opacity", "0", "important");
             hidden = true;
           }
+
           if (elapsed >= total) finish(true);
           else frame = frames.requestFrame(tick);
         } catch (error) {
@@ -391,6 +409,7 @@ export function create_shader_transition(
 
   function dispose() {
     if (disposed) return;
+
     disposed = true;
     finish_frame?.();
     signal.removeEventListener("abort", dispose);

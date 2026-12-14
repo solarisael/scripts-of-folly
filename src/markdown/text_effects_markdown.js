@@ -26,6 +26,7 @@ const parse_open_marker_only = (raw_text) => {
   }
 
   const match = raw_text.match(open_marker_only_regex);
+
   if (!match) {
     return null;
   }
@@ -51,6 +52,7 @@ const marker_wrapper_tags = (descriptor, is_block_effect) => {
       motion_intensity: descriptor.motion_intensity,
       speed_intensity: descriptor.speed_intensity,
     });
+
     return { opening_html, closing_html: "</div>" };
   }
 
@@ -61,6 +63,7 @@ const marker_wrapper_tags = (descriptor, is_block_effect) => {
     color: descriptor.color,
     effect_settings: descriptor.effect_settings,
   });
+
   return {
     opening_html: opening_html?.replace("></span>", ">"),
     closing_html: "</span>",
@@ -84,15 +87,19 @@ const wrap_sibling_marker = (
   );
 
   const is_block_effect = is_block_descriptor(descriptor);
+
   if (is_block_effect && candidate.source_kind !== "paragraph") {
     output.push(children[index]);
+
     return index;
   }
+
   if (
     !is_block_effect &&
     !descriptor.effect_names.every(is_inline_stack_effect)
   ) {
     output.push(children[index]);
+
     return index;
   }
 
@@ -101,6 +108,7 @@ const wrap_sibling_marker = (
     index,
     is_close_marker_only,
   );
+
   if (close_index <= index) {
     return -1;
   }
@@ -109,6 +117,7 @@ const wrap_sibling_marker = (
     descriptor,
     is_block_effect,
   );
+
   if (!opening_html) {
     return -1;
   }
@@ -121,18 +130,22 @@ const wrap_sibling_marker = (
     opening_html,
     closing_html,
   );
+
   return close_index;
 };
 
 const append_inline_candidate = (output, child, candidate, options) => {
   if (candidate.source_kind !== "text") {
     output.push(child);
+
     return;
   }
 
   const transformed_nodes = split_text_fx_markers(candidate.text, options);
+
   if (transformed_nodes.length) {
     output.push(...transformed_nodes);
+
     return;
   }
 
@@ -142,12 +155,15 @@ const append_inline_candidate = (output, child, candidate, options) => {
 const transform_marker_child = (children, index, output, options) => {
   const child = children[index];
   const candidate = marker_candidate_from_child(child);
+
   if (!candidate) {
     output.push(child);
+
     return index;
   }
 
   const descriptor = parse_open_marker_only(candidate.text);
+
   if (descriptor) {
     const close_index = wrap_sibling_marker(
       children,
@@ -157,12 +173,14 @@ const transform_marker_child = (children, index, output, options) => {
       descriptor,
       options,
     );
+
     if (close_index >= index) {
       return close_index;
     }
   }
 
   append_inline_candidate(output, child, candidate, options);
+
   return index;
 };
 

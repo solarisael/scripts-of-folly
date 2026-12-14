@@ -13,15 +13,19 @@ const create_context = (width, height) => {
   if (typeof OffscreenCanvas === "undefined") {
     throw new Error("The glyph atlas requires native OffscreenCanvas support.");
   }
+
   const context = new OffscreenCanvas(width, height).getContext("2d", {
     willReadFrequently: true,
   });
+
   if (!context) {
     throw new Error("The glyph atlas could not create a Canvas2D context.");
   }
+
   context.textAlign = "left";
   context.textBaseline = "alphabetic";
   context.direction = "ltr";
+
   return context;
 };
 
@@ -49,6 +53,7 @@ const validate_metrics = (metrics, key) => {
     metrics.actualBoundingBoxLeft + metrics.actualBoundingBoxRight,
     metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent,
   ];
+
   if (extents.some((extent) => extent < 0)) {
     throw new Error(
       `Glyph ${String(key)} has invalid negative Canvas2D extents.`,
@@ -72,6 +77,7 @@ const measure_glyph = (context, request, index, scale) => {
   const bottom = Math.ceil(metrics.actualBoundingBoxDescent * scale + padding);
   const width = right - left;
   const height = bottom - top;
+
   if (
     !Number.isFinite(width + height) ||
     Math.max(width, height) > MAX_DIMENSION
@@ -81,11 +87,13 @@ const measure_glyph = (context, request, index, scale) => {
     );
   }
   const bounds = [left / scale, top / scale, width / scale, height / scale];
+
   if (bounds.some((value) => !Number.isFinite(Math.fround(value)))) {
     throw new Error(
       `Glyph ${String(request.key)} has unrepresentable atlas bounds at scale ${scale}.`,
     );
   }
+
   return {
     request,
     index,
@@ -103,6 +111,7 @@ const measure_glyph = (context, request, index, scale) => {
 const measure_glyphs = (requests, scale) => {
   const context = create_context(1, 1);
   const keys = new Set();
+
   return requests.map((request, index) => {
     if (keys.has(request.key)) {
       throw new Error(
@@ -110,6 +119,7 @@ const measure_glyphs = (requests, scale) => {
       );
     }
     keys.add(request.key);
+
     return measure_glyph(context, request, index, scale);
   });
 };
@@ -124,12 +134,15 @@ const place_shelves = (glyphs, width) => {
       x = 0;
       shelf_height = 0;
     }
+
     if (y + glyph.height > MAX_DIMENSION) return null;
+
     glyph.x = x;
     glyph.y = y;
     x += glyph.width;
     shelf_height = Math.max(shelf_height, glyph.height);
   }
+
   return { width, height: Math.max(1, y + shelf_height) };
 };
 
@@ -145,8 +158,10 @@ const pack_glyphs = (glyphs) => {
     MAX_DIMENSION,
     Math.max(widest, Math.ceil(Math.sqrt(area))),
   );
+
   while (true) {
     const packed = place_shelves(ordered, width);
+
     if (packed) return packed;
     if (width === MAX_DIMENSION) {
       throw new Error(
@@ -159,7 +174,9 @@ const pack_glyphs = (glyphs) => {
 
 const paint_glyph = (context, glyph, channel, scale) => {
   const { request, bounds } = glyph;
+
   if (channel === 3 && request.outline === 0) return;
+
   context.save();
   context.beginPath();
   context.rect(
@@ -177,6 +194,7 @@ const paint_glyph = (context, glyph, channel, scale) => {
   context.shadowBlur = blur * scale;
   context.shadowColor =
     channel === 1 || channel === 2 ? "white" : "transparent";
+
   if (channel === 3) {
     context.lineWidth = 2 * request.outline;
     context.strokeText(request.text, x, y);
@@ -193,6 +211,7 @@ const paint_plane = (glyphs, width, height, channel, scale) => {
   // Round joins keep the outline inside its measured padding.
   context.lineJoin = "round";
   for (const glyph of glyphs) paint_glyph(context, glyph, channel, scale);
+
   return context.getImageData(0, 0, width, height).data;
 };
 
@@ -204,6 +223,7 @@ const assemble_channels = (glyphs, width, height, scale) => {
       pixels[offset + channel] = plane[offset + 3];
     }
   }
+
   return pixels;
 };
 
@@ -230,6 +250,7 @@ const build_entries = (glyphs, width, height) => {
     data.set(bounds, index * 12 + 4);
     data.set([advance, ascent, descent, 0], index * 12 + 8);
   }
+
   return { entries, data };
 };
 
@@ -238,9 +259,11 @@ export const build_glyph_atlas = (requests, scale = 2) => {
   if (!Number.isFinite(scale) || scale <= 0) {
     throw new Error("The glyph atlas scale must be a finite positive number.");
   }
+
   const glyphs = measure_glyphs(requests, scale);
   const { width, height } = pack_glyphs(glyphs);
   const pixels = assemble_channels(glyphs, width, height, scale);
   const { entries, data } = build_entries(glyphs, width, height);
+
   return { width, height, pixels, entries, data };
 };

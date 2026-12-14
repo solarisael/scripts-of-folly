@@ -1,5 +1,3 @@
-// Textures, samplers and DataTexture for the WebGL2 leg.
-//
 // StorageBuffer has no WebGL2 form. Use DataTexture on both backends and
 // rewrite the WGSL once, so one source serves both legs:
 //   @group(0) @binding(1) var<storage, read> actors: array<Actor>;
@@ -34,7 +32,9 @@ const ADDRESS_MODES = {
 
 const texture_format = (format) => {
   const shape = TEXTURE_FORMATS[format];
+
   if (!shape) throw new Error(`The WebGL2 leg has no "${format}" texture.`);
+
   return shape;
 };
 
@@ -90,6 +90,7 @@ export const create_texture = (gl, { size, format = "rgba8unorm", label }) => {
   };
   // vgpu binds `texture.view`; here the view is the texture itself.
   texture.view = texture;
+
   return texture;
 };
 
@@ -97,6 +98,7 @@ export const write_texture = (gl, destination, data, layout = {}, size) => {
   if (destination.origin) {
     throw new Error("The WebGL2 leg writes whole textures from the origin.");
   }
+
   const raw = live_texture(destination.texture);
   const shape = texture_format(raw.format);
   const [width, height] = Array.isArray(size)
@@ -134,10 +136,13 @@ export const copy_external_image = (gl, source, destination, size) => {
   if (destination.origin) {
     throw new Error("The WebGL2 leg copies whole images from the origin.");
   }
+
   const raw = live_texture(destination.texture);
+
   if (texture_format(raw.format).type !== "UNSIGNED_BYTE") {
     throw new Error("The WebGL2 leg copies images into 8-bit textures only.");
   }
+
   const [width, height] = Array.isArray(size)
     ? size
     : [size.width, size.height ?? 1];
@@ -169,6 +174,7 @@ export const sampler = (gpu, options = {}) => {
     if (!ADDRESS_MODES[mode]) {
       throw new Error(`The WebGL2 leg has no "${mode}" address mode.`);
     }
+
     return gl[ADDRESS_MODES[mode]];
   };
   const filter = (mode) => (mode === "linear" ? gl.LINEAR : gl.NEAREST);
@@ -192,6 +198,7 @@ export const sampler = (gpu, options = {}) => {
     gl.TEXTURE_WRAP_T,
     address(options.addressModeV),
   );
+
   return {
     handle,
     label: options.label,
@@ -211,10 +218,13 @@ const bound_texture = (state, binding) => {
 
 const paired_sampler = (state, binding) => {
   if (!binding.sampler) return null;
+
   const paired = state.bag[binding.sampler];
+
   if (!paired?.handle) {
     throw new Error(`${state.label}: sampler "${binding.sampler}" is not set.`);
   }
+
   return paired;
 };
 
@@ -223,6 +233,7 @@ export const bind_texture = (state, binding) => {
   const raw = bound_texture(state, binding);
   const paired = paired_sampler(state, binding);
   const filters_float = paired?.filtering && raw.format === "rgba32float";
+
   if (filters_float && !float_linear) {
     throw new Error(
       `${state.label}: "${binding.name}" is rgba32float; read it with textureLoad.`,
@@ -246,6 +257,7 @@ export const DataTexture = (gpu, { size, label }) => {
   const staging = new ArrayBuffer(DATA_TEXTURE_WIDTH * rows * 16);
   const words = new Uint32Array(staging);
   const floats = new Float32Array(staging);
+
   return {
     texture,
     size,
@@ -254,6 +266,7 @@ export const DataTexture = (gpu, { size, label }) => {
       const source = ArrayBuffer.isView(data)
         ? new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4)
         : new Uint32Array(data);
+
       if (source.byteLength > size) {
         throw new RangeError(
           `${label}: ${source.byteLength} bytes exceed ${size}.`,

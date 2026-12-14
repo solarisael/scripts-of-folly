@@ -4,6 +4,7 @@ const NO_READS = Object.freeze([]);
 
 function gpu_draw(pass, { input, opacity }, prepared, now, level) {
   if (input.disposed) throw new Error("A GPU input was disposed before its draw.");
+
   const result = input.draw(pass, {
     state: prepared.get(input).built,
     size: pass.target.size,
@@ -12,6 +13,7 @@ function gpu_draw(pass, { input, opacity }, prepared, now, level) {
     opacity,
     reads: input.reads?.length ? field_textures(input.reads, prepared) : NO_READS,
   });
+
   if (typeof result?.then === "function")
     throw new TypeError("A composition draw must be synchronous.");
 }
@@ -24,9 +26,11 @@ function plane_values(size, rect, mode, radius, opacity, x = 0, y = 0) {
 // binds the texture that the open pass is writing.
 function image_draw(pass, { input, opacity }, state, images, background, size, density) {
   if (input.disposed) throw new Error("An image input was disposed before its draw.");
+
   const rect = input.rect.map((value) => value * density);
   const radius = input.radius * density;
   const first = state.effects[0];
+
   if (!input.blur) {
     return first.set({
       plane: plane_values(size, rect, input.source_effect === "neon" ? 6 : 0, 0, opacity),
@@ -34,6 +38,7 @@ function image_draw(pass, { input, opacity }, state, images, background, size, d
       image: state.texture,
     });
   }
+
   if (input.effect !== "blur") {
     return first.set({
       plane: plane_values(size, rect, input.effect === "refraction" ? 4 : 5, radius, opacity),
@@ -45,6 +50,7 @@ function image_draw(pass, { input, opacity }, state, images, background, size, d
     backdrop: background.color,
   });
   pass(images.scratch, first);
+
   return state.effects[1].set({
     plane: plane_values(size, rect, 2, radius, opacity, 0, 1),
     backdrop: images.scratch.color,
@@ -71,7 +77,6 @@ export function draw_composition(resources, plan, size, density, { now, level, r
       pass(prepared.get(field.input).target, (open) => gpu_draw(open, field, prepared, now, level));
     }
 
-    // The composition below the next group.
     let below = first ? images.empty : null;
     for (let index = first; index <= top; index++) {
       const { base, planes } = groups[index];

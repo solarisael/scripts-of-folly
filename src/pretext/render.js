@@ -30,6 +30,7 @@ const apply_attributes = (element, attributes = {}, styles = {}) => {
       name === "textFillColor"
         ? "-webkit-text-fill-color"
         : name.replace(/[A-Z]/gu, (letter) => `-${letter.toLowerCase()}`);
+
     if (value != null && value !== "")
       element.style.setProperty(css_name, value);
   }
@@ -58,6 +59,7 @@ const build_fragment = (doc, text, meta) => {
 
 const emit_layout_event = (root, name) => {
   const view = root.ownerDocument.defaultView;
+
   if (typeof view?.CustomEvent !== "function") return;
 
   root.dispatchEvent(
@@ -120,6 +122,7 @@ export const render_pretext_lines = ({
 
   root.classList.toggle("sol__pretext_justified", true);
   root.classList.toggle("sol__pretext_shaped", Boolean(shape));
+
   if (root.dataset.solPretextHydrated !== "true")
     root.dataset.solPretextHydrated = "true";
   if (shape && root.dataset.solPretextShapeHydrated !== shape)

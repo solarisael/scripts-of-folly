@@ -39,8 +39,10 @@ const SIMPLE_SELECTOR =
 
 function matches_one(element, selector) {
   if (selector === "*") return true;
+
   const [, tag, class_name, attribute, not_class] =
     SIMPLE_SELECTOR.exec(selector);
+
   return (
     (!tag || element.localName === tag) &&
     (!class_name || element.classList.includes(class_name)) &&
@@ -99,6 +101,7 @@ function make_page({ reduced_motion = false } = {}) {
       this.dataset = {};
       this.style = {};
       this.rect = { left: 20, top: 40, width: 300, height: 60 };
+
       if (tag === "canvas") {
         this.width = 300;
         this.height = 150;
@@ -116,10 +119,12 @@ function make_page({ reduced_motion = false } = {}) {
     }
     get clientWidth() {
       page.layout_reads += 1;
+
       return this.rect.width;
     }
     get clientHeight() {
       page.layout_reads += 1;
+
       return this.rect.height;
     }
     getAttribute(name) {
@@ -153,6 +158,7 @@ function make_page({ reduced_motion = false } = {}) {
     contains(node) {
       for (let current = node; current; current = current.parentElement)
         if (current === this) return true;
+
       return false;
     }
     querySelectorAll(selector) {
@@ -172,15 +178,18 @@ function make_page({ reduced_motion = false } = {}) {
     closest(selector) {
       for (let current = this; current; current = current.parentElement)
         if (current.matches(selector)) return current;
+
       return null;
     }
     compareDocumentPosition(other) {
       const order = page.document.documentElement.querySelectorAll("*");
+
       return order.indexOf(this) < order.indexOf(other) ? 4 : 2;
     }
     getBoundingClientRect() {
       page.layout_reads += 1;
       const { left, top, width, height } = this.rect;
+
       return {
         left,
         top,
@@ -209,6 +218,7 @@ function make_page({ reduced_motion = false } = {}) {
   };
 
   let next_frame = 0;
+  let dispatching_resize = false;
   const view = {
     devicePixelRatio: 1,
     innerWidth: 800,
@@ -223,6 +233,7 @@ function make_page({ reduced_motion = false } = {}) {
     },
     getComputedStyle() {
       page.layout_reads += 1;
+
       return STYLE;
     },
     matchMedia: () => ({
@@ -232,11 +243,13 @@ function make_page({ reduced_motion = false } = {}) {
     }),
     requestAnimationFrame(callback) {
       frames.set((next_frame += 1), callback);
+
       return next_frame;
     },
     cancelAnimationFrame: (id) => frames.delete(id),
-    setTimeout(callback, delay) {
-      timers.set(++next_frame, { callback, delay });
+    setTimeout(callback) {
+      timers.set(++next_frame, { callback, resize: dispatching_resize });
+
       return next_frame;
     },
     clearTimeout: (id) => timers.delete(id),
@@ -262,8 +275,10 @@ function make_page({ reduced_motion = false } = {}) {
       unlisten(document_listeners, name, listener),
     dispatchEvent(event) {
       if (event.type === "folly:gpu-settled") page.settled += 1;
+
       for (const listener of document_listeners.get(event.type) ?? [])
         listener(event);
+
       return true;
     },
   };
@@ -278,7 +293,6 @@ function make_page({ reduced_motion = false } = {}) {
   page.panel = panel;
   page.text = { nodeType: 3, parentElement: panel, nodeValue: "0" };
 
-  // Runs the animation frame callbacks that are waiting now.
   page.run_frame = () => {
     page.clock += 1000 / 60;
     const waiting = [...frames.values()];
@@ -299,11 +313,13 @@ function make_page({ reduced_motion = false } = {}) {
     for (const listener of view_listeners.get("scroll") ?? []) listener();
   };
   page.resize = () => {
+    dispatching_resize = true;
     for (const listener of view_listeners.get("resize") ?? []) listener();
+    dispatching_resize = false;
   };
   page.settle_resize = () => {
     for (const [id, timer] of timers) {
-      if (timer.delay !== 120) continue;
+      if (!timer.resize) continue;
 
       timers.delete(id);
       timer.callback();
@@ -321,6 +337,7 @@ function make_page({ reduced_motion = false } = {}) {
         return page.leg.opened;
       },
     });
+
   return page;
 }
 
@@ -363,6 +380,7 @@ test("a burst of 10 mutations in one frame gives 1 capture pass", async () => {
   // all before the next animation frame.
   for (let index = 0; index < 10; index += 1) {
     page.change_text();
+
     if (index === 4) {
       page.document.dispatchEvent(
         new page.document.defaultView.CustomEvent("folly:pretext-layout", {
@@ -398,7 +416,6 @@ test("a scroll reads no layout and asks for one frame", async () => {
   expect(page.layout_reads).toBe(0);
   expect(page.frames.size).toBe(1);
 
-  // The frame reads the layout to find what is on screen.
   page.run_frame();
   await page.idle();
   expect(page.layout_reads).toBeGreaterThan(0);
@@ -608,6 +625,7 @@ test("near-only installs settle native ink before admission without a second not
     root: page.document,
     open_gpu() {
       page.opened++;
+
       return opening.promise;
     },
   });
@@ -865,6 +883,7 @@ test("an ambient change reuses a native run only if its resolved shader colour s
   const started = Promise.withResolvers();
   page.leg.opened.gpu.settled = () => {
     started.resolve();
+
     return upload.promise;
   };
   const runtime = page.install();
@@ -1295,6 +1314,7 @@ test("a new device can publish before a lost device's upload completes", async (
   page.leg.opened.gpu.gpu.lost = loss.promise;
   page.leg.opened.gpu.settled = () => {
     started.resolve();
+
     return upload.promise;
   };
   const runtime = page.install();
@@ -1383,6 +1403,7 @@ test("an edit during upload survives the capture; disposal abandons a later uplo
   const upload = Promise.withResolvers();
   page.leg.opened.gpu.settled = () => {
     entered.resolve();
+
     return upload.promise;
   };
   const runtime = page.install();
@@ -1402,6 +1423,7 @@ test("an edit during upload survives the capture; disposal abandons a later uplo
   const started = Promise.withResolvers();
   page.leg.opened.gpu.settled = () => {
     started.resolve();
+
     return pending.promise;
   };
   page.change_text();

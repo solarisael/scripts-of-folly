@@ -12,8 +12,10 @@ function plane_api(api, mode) {
   const output = (options) => {
     if (options?.colors)
       throw new Error("A GPU plane has one color attachment and sets its own blend.");
+
     return { ...options, blend };
   };
+
   return Object.create(api, {
     effect: { value: (gpu, shader, options) => api.effect(gpu, shader, output(options)) },
     draw: { value: (gpu, options) => api.draw(gpu, output(options)) },
@@ -22,6 +24,7 @@ function plane_api(api, mode) {
 
 function resize(target, size) {
   const current = target.size;
+
   if (current[0] !== size[0] || current[1] !== size[1]) target.resize(size);
 }
 
@@ -36,7 +39,9 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
   const direct = kind === "webgl2" && canvas.getContext("2d");
   const bitmap = !direct && typeof OffscreenCanvas === "function" && canvas.getContext("bitmaprenderer");
   const copy = direct || (!bitmap && canvas.getContext("2d"));
+
   if (!bitmap && !copy) throw new Error("The composition output already holds another context.");
+
   // On the direct path this canvas gets no context and only keeps the size.
   const drawing = bitmap ? new OffscreenCanvas(1, 1) : canvas.ownerDocument.createElement("canvas");
   // The physical size of the output for the frame in flight. A budget step
@@ -55,10 +60,12 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
   };
   const keep = (value) => {
     owned.push(value);
+
     return value;
   };
   const dispose = () => {
     if (disposed) return;
+
     disposed = true;
     const errors = [];
     // Resetting the canvas width does not evict a transferred bitmap.
@@ -84,6 +91,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
       }
     }
     owned.length = 0;
+
     if (errors.length)
       throw new AggregateError(errors, "Composition resource cleanup failed.");
   };
@@ -108,6 +116,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
     let images;
     function image_resources() {
       if (images) return images;
+
       const pair = ["scene-a", "scene-b"].map((label) =>
         keep(target([1, 1], "rgba8unorm", label)),
       );
@@ -137,12 +146,13 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
       });
       // A transparent stand-in for the composition below the lowest image.
       images = { pair, make_effect, empty: { color: blank } };
+
       return images;
     }
+
     return {
       surface,
       prepared,
-      // Draws one frame with `draw` and shows it at `width` x `height`.
       present(width, height, draw) {
         output[0] = width;
         output[1] = height;
@@ -151,6 +161,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
         if (direct) return passes;
 
         fit_output();
+
         if (bitmap) bitmap.transferFromImageBitmap(drawing.transferToImageBitmap());
         else { copy.globalCompositeOperation = "copy"; copy.drawImage(drawing, 0, 0, width, height); }
 
@@ -166,8 +177,10 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
           if (input.kind === "plane" && !blends.has(input.blend))
             blends.set(input.blend, plane_api(api, input.blend));
           const build_api = input.kind === "field" ? api : blends.get(input.blend);
+
           return { built: await input.build(gpu, build_api), target: null };
         }
+
         const { make_effect, pair } = image_resources();
         const effects = [];
 
@@ -224,6 +237,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
         for (const { input } of plan.fields) {
           const extent = scaled_size(...size, input.scale, max_pixels, limit);
           const state = prepared.get(input);
+
           if (state.target) resize(state.target, extent);
           else state.target = target(extent, input.format, "scene-field");
         }

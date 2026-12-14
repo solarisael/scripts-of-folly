@@ -31,7 +31,9 @@ const current_size = (canvas, dpr) => {
 
 const read_frame_rate = (maximum_frame_rate) => {
   if (maximum_frame_rate === "display") return 0;
+
   const value = Number(maximum_frame_rate);
+
   return Number.isFinite(value) && value > 0 ? value : 60;
 };
 
@@ -77,6 +79,7 @@ export const create_gpu_effect_runtime = async ({
 
   const dispose = () => {
     if (state.disposed) return;
+
     state.disposed = true;
     cancel_frame();
     disconnect_effect_observers(state, listener_cleanups);
@@ -93,28 +96,35 @@ export const create_gpu_effect_runtime = async ({
     )
       return;
     if (state.motion_reduced && !state.needs_render) return;
+
     state.frame = frames.requestFrame(draw_frame);
   };
 
   const update_activity = () => {
     if (!alive()) {
       dispose();
+
       return;
     }
+
     if (!active()) {
       cancel_frame();
       state.last_frame_time = null;
       deadline = null;
+
       return;
     }
+
     request_frame();
   };
 
   const invalidate = () => {
     if (!alive()) {
       dispose();
+
       return;
     }
+
     state.needs_render = true;
     request_frame();
   };
@@ -126,6 +136,7 @@ export const create_gpu_effect_runtime = async ({
 
   function cancel_frame() {
     if (state.frame === null) return;
+
     frames.cancelFrame(state.frame);
     state.frame = null;
   }
@@ -137,8 +148,10 @@ export const create_gpu_effect_runtime = async ({
       is_alive: alive,
       on_lost: (reason) => void handle_renderer_loss(reason),
     });
+
     if (!next_renderer || !alive()) {
       next_renderer?.dispose?.();
+
       return null;
     }
 
@@ -157,9 +170,11 @@ export const create_gpu_effect_runtime = async ({
         height: next_size.height,
         inverted_bowl,
       });
+
       if (!next_handle || !alive()) {
         next_handle?.dispose?.();
         next_renderer.dispose?.();
+
         return null;
       }
 
@@ -187,21 +202,27 @@ export const create_gpu_effect_runtime = async ({
     if (!active() || !renderer) {
       state.last_frame_time = null;
       deadline = null;
+
       return;
     }
+
     if (!state.motion_reduced) {
       const limit = typeof maximum_frame_rate === "function"
         ? maximum_frame_rate()
         : maximum_frame_rate;
+
       if (limit !== previous_limit) {
         previous_limit = limit;
         minimum_frame_ms = minimum_frame_interval(read_frame_rate(limit));
         deadline = null;
       }
+
       if (minimum_frame_ms > 0) {
         if (deadline === null) deadline = frame_time;
+
         if (frame_time + 0.25 < deadline) {
           request_frame();
+
           return;
         }
         deadline +=
@@ -242,8 +263,10 @@ export const create_gpu_effect_runtime = async ({
 
       if (!alive()) {
         dispose();
+
         return;
       }
+
       if (renderer === drawing_renderer && !state.first_frame_rendered) {
         state.first_frame_rendered = true;
         on_first_frame(drawing_renderer.backend);
@@ -257,11 +280,14 @@ export const create_gpu_effect_runtime = async ({
   }
 
   const initialized = await initialize_renderer();
+
   if (!initialized || !alive()) {
     initialized?.renderer?.dispose?.();
     initialized?.handle?.dispose?.();
+
     return null;
   }
+
   renderer = initialized.renderer;
   handle = initialized.handle;
   state.size = initialized.size;
@@ -276,6 +302,7 @@ export const create_gpu_effect_runtime = async ({
       deadline = null;
       invalidate();
     };
+
     if (motion?.addEventListener) {
       motion.addEventListener("change", listener);
       listener_cleanups.push(() =>
@@ -287,6 +314,7 @@ export const create_gpu_effect_runtime = async ({
     }
 
     if (motion) state.motion_reduced = motion.matches;
+
     request_frame();
 
     return {

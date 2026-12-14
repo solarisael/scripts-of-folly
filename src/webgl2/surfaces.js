@@ -1,5 +1,3 @@
-// Targets, surfaces and frame for the WebGL2 leg.
-//
 // A surface renders into its own framebuffer. After the frame callback
 // returns, frame() presents the touched surfaces together: blit the part of
 // each surface that the frame drew (flipped) into its own rows of the hidden
@@ -21,6 +19,7 @@ const clear_values = (color) =>
 
 const create_framebuffer_target = (gpu, size, format, label, clear_color) => {
   const { gl } = gpu;
+
   if (format !== "rgba8unorm" && !gpu.float_targets) {
     throw new Error(
       `${label ?? format}: rendering to ${format} needs EXT_color_buffer_float.`,
@@ -42,6 +41,7 @@ const create_framebuffer_target = (gpu, size, format, label, clear_color) => {
     color.gpu.handle,
     0,
   );
+
   return {
     get framebuffer() {
       if (!color.gpu.handle)
@@ -76,11 +76,13 @@ const create_framebuffer_target = (gpu, size, format, label, clear_color) => {
 
 export const target = (gpu, options) => {
   const { size, format = "rgba8unorm", label, clearColor } = options;
+
   if (options.depth || options.msaa || options.colors) {
     throw new Error(
       `${label ?? "target"}: the WebGL2 leg mirrors single-color targets only.`,
     );
   }
+
   return create_framebuffer_target(gpu, size, format, label, clearColor);
 };
 
@@ -98,9 +100,11 @@ export const target = (gpu, options) => {
 // is one copy of the full backbuffer for each call.
 const open_presenter = (canvas) => {
   const context = canvas.getContext("2d");
+
   if (!context) {
     throw new Error("The surface canvas already holds another context.");
   }
+
   return context;
 };
 
@@ -123,15 +127,19 @@ const pages_of = (drawn) => {
     page.width = Math.max(page.width, width);
     page.height += height;
   }
+
   return pages;
 };
 
 const present = (gpu, drawn) => {
   const { gl, canvas: hidden } = gpu;
+
   if (gl.isContextLost()) return;
+
   for (const page of pages_of(drawn)) {
     if (hidden.width < page.width) hidden.width = page.width;
     if (hidden.height < page.height) hidden.height = page.height;
+
     gl.colorMask(true, true, true, true);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     for (const { surface, top, width, height } of page.rows) {
@@ -173,7 +181,9 @@ const present = (gpu, drawn) => {
 
 const surface_dpr = (dpr) => {
   const device = globalThis.devicePixelRatio || 1;
+
   if (Array.isArray(dpr)) return Math.min(Math.max(device, dpr[0]), dpr[1]);
+
   return dpr ?? device;
 };
 
@@ -210,7 +220,9 @@ export const surface = (gpu, canvas, options = {}) => {
       const current = surface.size;
       const width = Math.max(1, Math.round(next[0]));
       const height = Math.max(1, Math.round(next[1]));
+
       if (width === current[0] && height === current[1]) return;
+
       resize_storage([width, height]);
       sync_canvas([width, height]);
       for (const listener of listeners) {
@@ -219,10 +231,12 @@ export const surface = (gpu, canvas, options = {}) => {
     },
     onResize(listener) {
       listeners.add(listener);
+
       return () => listeners.delete(listener);
     },
     dispose() {
       if (surface.disposed) return;
+
       surface.disposed = true;
       gpu.surfaces.delete(surface);
       framebuffer_target.destroy();
@@ -237,16 +251,19 @@ export const surface = (gpu, canvas, options = {}) => {
   };
   sync_canvas(surface.size);
   gpu.surfaces.set(surface, { context, show, apply_auto_resize });
+
   return surface;
 };
 
-// The part of `target` that a pass draws into: its viewport, or all of it.
 // Rows grow downward in every target here, as on WebGPU, so a viewport keeps
 // its numbers.
 const pass_area = (target, viewport) => {
   const [width, height] = target.size;
+
   if (!viewport) return { x: 0, y: 0, width, height };
+
   const { x = 0, y = 0 } = viewport;
+
   return { x, y, width: viewport.width, height: viewport.height };
 };
 
@@ -254,7 +271,9 @@ const open_pass = (gpu, target, clear, area) => {
   const { gl } = gpu;
   gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
   gl.viewport(area.x, area.y, area.width, area.height);
+
   if (clear === false) return;
+
   gl.colorMask(true, true, true, true);
   gl.clearBufferfv(
     gl.COLOR,
@@ -279,12 +298,15 @@ const PASS_OPTIONS = new Set(["target", "clear", "viewport"]);
 
 const pass_options = (target_or_options) => {
   if (target_or_options.framebuffer) return { target: target_or_options };
+
   const extra = Object.keys(target_or_options).filter(
     (key) => !PASS_OPTIONS.has(key),
   );
+
   if (extra.length) {
     throw new Error(`The WebGL2 leg does not mirror pass options ${extra}.`);
   }
+
   return target_or_options;
 };
 
@@ -292,7 +314,9 @@ export const frame = (gpu, body) => {
   if (typeof body !== "function") {
     throw new Error("The WebGL2 leg mirrors frame(gpu, callback) only.");
   }
+
   if (gpu.disposed) return undefined;
+
   for (const [live, { apply_auto_resize }] of gpu.surfaces) {
     if (live.autoResize) apply_auto_resize();
   }
@@ -307,11 +331,14 @@ export const frame = (gpu, body) => {
       } = pass_options(target_or_options);
       const area = pass_area(pass_target, viewport);
       open_pass(gpu, pass_target, clear, area);
+
       if (gpu.surfaces.has(pass_target)) touch(touched, pass_target, area);
       if (typeof drawable !== "function") {
         encode(drawable);
+
         return;
       }
+
       drawable({
         target: pass_target,
         draw: (next, call) => encode(next, call),
@@ -323,5 +350,6 @@ export const frame = (gpu, body) => {
     gpu,
     [...touched].filter(([live]) => gpu.surfaces.has(live)),
   );
+
   return current;
 };

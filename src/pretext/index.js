@@ -42,6 +42,7 @@ const owner_document = (value) =>
 
 const emit = (root, name) => {
   const view = root.ownerDocument.defaultView;
+
   if (typeof view?.CustomEvent !== "function") return;
 
   root.dispatchEvent(
@@ -63,9 +64,11 @@ const generated_surface = (node) =>
 
 export const reset_pretext_source = (root, options = {}) => {
   const source = source_cache.get(root);
+
   if (!source) return;
 
   const restore = options.restore !== false;
+
   if (
     restore &&
     rendered_surface(root) &&
@@ -108,6 +111,7 @@ const layout_plain_lines = (prepared, width) => {
 
   while (true) {
     const range = layoutNextRichInlineLineRange(prepared, width, cursor);
+
     if (!range || !cursor_is_forward(cursor, range.end)) break;
 
     lines.push(materializeRichInlineLineRange(prepared, range));
@@ -139,6 +143,7 @@ const layout_root = (root, only_if_changed) => {
   emit(root, "folly:pretext-before-layout");
 
   const source = read_source(root);
+
   if (!source || !source.items.length) return false;
 
   const prepared = (source.prepared ??= prepareRichInline(source.items));
@@ -164,6 +169,7 @@ const roots_in = (scope) => {
   if (!scope || typeof scope.querySelectorAll !== "function") return [];
 
   const roots = [];
+
   if (is_root(scope)) roots.push(scope);
 
   for (const root of scope.querySelectorAll(PRETEXT_SELECTOR)) roots.push(root);
@@ -183,6 +189,7 @@ export const hydrate_pretext_justification = (root = document) => {
 
 export const install_pretext = ({ root = document } = {}) => {
   const doc = owner_document(root);
+
   if (!doc || typeof doc.querySelectorAll !== "function") {
     return { refresh() {}, dispose() {} };
   }
@@ -213,11 +220,13 @@ export const install_pretext = ({ root = document } = {}) => {
     if (disposed || !is_root(pretext_root) || !in_scope(pretext_root)) return;
 
     pending.set(pretext_root, stale_source || pending.get(pretext_root));
+
     if (refresh_pending) return;
 
     refresh_pending = true;
     queueMicrotask(() => {
       refresh_pending = false;
+
       if (disposed) return;
 
       const batch = pending;
@@ -228,6 +237,7 @@ export const install_pretext = ({ root = document } = {}) => {
           continue;
 
         if (reset_source) reset_pretext_source(target);
+
         layout_root(target, true);
       }
     });
@@ -309,6 +319,7 @@ export const install_pretext = ({ root = document } = {}) => {
 
       observe_root(pretext_root);
       schedule(pretext_root, name !== SHAPE_ATTRIBUTE);
+
       return;
     }
 
@@ -371,6 +382,7 @@ export const install_pretext = ({ root = document } = {}) => {
   };
   fonts?.addEventListener?.("loadingdone", on_fonts);
   fonts?.addEventListener?.("loadingerror", on_fonts);
+
   if (fonts?.status === "loading") {
     fonts.ready.then(() => {
       if (!disposed) on_fonts();

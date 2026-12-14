@@ -82,11 +82,13 @@ const read_rgb = (document_value, css_color) => {
   canvas.width = 1;
   canvas.height = 1;
   const context = canvas.getContext("2d", { willReadFrequently: true });
+
   if (!context) return [0, 0, 0, 1];
 
   context.fillStyle = css_color;
   context.fillRect(0, 0, 1, 1);
   const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+
   return [red / 255, green / 255, blue / 255, 1];
 };
 
@@ -95,6 +97,7 @@ const read_rgb = (document_value, css_color) => {
 export const colors_of = (element) => {
   const document_value = element.ownerDocument;
   const style = document_value.defaultView.getComputedStyle(element);
+
   return {
     paper: read_rgb(document_value, style.backgroundColor),
     ink: read_rgb(document_value, style.color),
@@ -110,6 +113,7 @@ const create_soft_painter = (canvas, view) => {
     canvas,
     draw({ x, y, radius, width, view_width, view_height }, ink) {
       if (!context) return;
+
       const ratio = Math.min(MAX_PIXEL_RATIO, view.devicePixelRatio || 1);
       const pixel_width = Math.max(1, Math.round(view_width * ratio));
       const pixel_height = Math.max(1, Math.round(view_height * ratio));
@@ -167,7 +171,9 @@ export function create_page_transition({
   const resolved_mode = () => {
     if (disposed || motion.matches) return "off";
     if (typeof document_value.startViewTransition !== "function") return "off";
+
     const asked = mode();
+
     return TRANSITION_MODES.includes(asked) ? asked : "ink";
   };
 
@@ -201,6 +207,7 @@ export function create_page_transition({
 
   const ensure_layer = () => {
     if (layer?.isConnected) return;
+
     ensure_style();
     layer = document_value.createElement("div");
     layer.className = RING_CLASS;
@@ -240,6 +247,7 @@ export function create_page_transition({
 
         if (disposed || !canvas.isConnected) {
           opened.dispose();
+
           return;
         }
 
@@ -252,6 +260,7 @@ export function create_page_transition({
         opening = null;
       }
     })();
+
     return opening;
   };
 
@@ -270,6 +279,7 @@ export function create_page_transition({
     const view_height = view.innerHeight;
     const x = clamp01(origin[0]) * view_width;
     const y = clamp01(origin[1]) * view_height;
+
     return {
       x,
       y,
@@ -295,6 +305,7 @@ export function create_page_transition({
   const ring_at = (ring, elapsed_ms) => {
     const progress = clamp01(elapsed_ms / ring_ms);
     const end = ring.reach + ring.width * 2;
+
     return {
       x: ring.x,
       y: ring.y,
@@ -322,6 +333,7 @@ export function create_page_transition({
       try {
         ring.painter.draw(frame);
         warmed = true;
+
         return;
       } catch (error) {
         drop_painter(error);
@@ -350,6 +362,7 @@ export function create_page_transition({
     };
     const step = () => {
       if (!drop.drawing) return;
+
       const elapsed = view.performance.now() - drop.started;
       draw(ring, drop_at(ring, elapsed));
 
@@ -358,11 +371,13 @@ export function create_page_transition({
       }
     };
     step();
+
     return drop;
   };
 
   const stop_drop = (drop) => {
     if (!drop) return;
+
     drop.drawing = false;
     frames.cancelFrame(drop.frame);
   };
@@ -498,6 +513,7 @@ export function create_page_transition({
     // each GPU effect then knows the painter is ready.
     async warm() {
       if (resolved_mode() !== "ink") return;
+
       await ensure_painter();
 
       if (warmed || !painter || current || lead || resolved_mode() !== "ink")

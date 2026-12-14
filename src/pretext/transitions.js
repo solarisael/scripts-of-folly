@@ -149,6 +149,7 @@ const can_animate = (fragments) =>
 
 const emit = (root, name) => {
   const view = root.ownerDocument.defaultView;
+
   if (typeof view?.CustomEvent !== "function") return;
 
   root.dispatchEvent(
@@ -257,7 +258,7 @@ export const transition_pretext_content = async (
     const effect = PRETEXT_TRANSITION_EFFECTS[name];
     const travel = transition_travel(options);
     const well = name === "crumble" ? transition_well(options) : null;
-    // The native animation moves each fragment toward the well.
+
     const travel_of = (fragment, origin) => {
       if (!well) return travel;
 
@@ -278,6 +279,7 @@ export const transition_pretext_content = async (
     if (!instant && root.isConnected) {
       const { create_shader_transition } =
         await import("./shader_transition.js");
+
       if (!current()) return false;
 
       shader = create_shader_transition(root, {
@@ -305,6 +307,7 @@ export const transition_pretext_content = async (
         } catch (error) {
           shader.dispose();
           shader = null;
+
           if (!current()) return false;
 
           console.warn(
@@ -349,6 +352,7 @@ export const transition_pretext_content = async (
     const next_fragments = Array.from(
       root.querySelectorAll(".sol__pretext_fragment"),
     );
+
     if (!instant && !(await run_phase(next_fragments, "in", in_ms)))
       return false;
 

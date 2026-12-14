@@ -25,6 +25,7 @@ const shaped_width_ratio = ({ shape, lineIndex, lineCount }) => {
   if (shape === "chalice") return chalice_width_ratio(progress);
   if (shape === "vessel") {
     const shoulder = Math.sin(progress * Math.PI);
+
     return 0.5 + 0.5 * shoulder * (1 - 0.24 * progress);
   }
 
@@ -59,6 +60,7 @@ const layout_once = ({ prepared, width, shape, lineCount }) => {
     });
 
     const range = layoutNextRichInlineLineRange(prepared, targetWidth, cursor);
+
     if (!range) break;
     if (!cursor_is_forward(cursor, range.end)) break;
 
@@ -88,7 +90,9 @@ export const layout_shaped_pretext_lines = ({ prepared, width, shape }) => {
 
     const next_count = next_lines.length;
     lines = next_lines;
+
     if (next_count === line_count) break;
+
     line_count = next_count;
   }
 

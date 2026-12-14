@@ -20,9 +20,11 @@ const matching_banners = (node) => {
   if (!node) return [];
 
   const matches = [];
+
   if (node.nodeType === 1 && node.matches?.(BANNER_SELECTOR))
     matches.push(node);
   matches.push(...Array.from(node.querySelectorAll?.(BANNER_SELECTOR) ?? []));
+
   return matches;
 };
 
@@ -34,8 +36,10 @@ const hydrate_banner = (banner, backend = "auto") => {
 
   if (active) {
     if (canvas === active.runtime.canvas) return;
+
     banner_disposals.get(banner)?.();
   }
+
   if (!canvas || canvas.nodeName !== "CANVAS") return;
 
   const lifetime = new AbortController();
@@ -87,6 +91,7 @@ const hydrate_banner = (banner, backend = "auto") => {
   let failure_reported = false;
   const report_failure = (error_value) => {
     if (failure_reported) return;
+
     failure_reported = true;
     console.warn("[scripts-of-folly] vision banner disabled", error_value);
     dispose();
@@ -117,6 +122,7 @@ const hydrate_banner = (banner, backend = "auto") => {
         return;
       if (!is_alive()) {
         dispose();
+
         return;
       }
 
@@ -137,6 +143,7 @@ const hydrate_banner = (banner, backend = "auto") => {
           on_renderer_reset: restore_native_surface,
           on_first_frame: (renderer_backend) => {
             if (!is_alive()) return;
+
             banner.setAttribute(RENDERER_ATTRIBUTE, renderer_backend);
             banner.classList.add(GPU_READY_CLASS, VISUAL_READY_CLASS);
             banner.classList.remove(HYDRATING_CLASS);
@@ -145,14 +152,17 @@ const hydrate_banner = (banner, backend = "auto") => {
           maximum_frame_rate: () =>
             banner.ownerDocument.documentElement.dataset.siteFps,
         });
+
         if (!runtime || !is_alive()) {
           runtime?.dispose?.();
           dispose();
+
           return;
         }
 
         state.runtime = runtime;
         state.initialized = true;
+
         if (image !== state.image || image_source !== state.image_source) {
           runtime.set_image(state.image, state.image_width, state.image_height);
         }
@@ -169,11 +179,16 @@ const hydrate_banner = (banner, backend = "auto") => {
       if (signal.aborted) return;
       if (!is_alive()) {
         dispose();
+
         return;
       }
+
       const loaded_image = get_loaded_image(event_target);
+
       if (!loaded_image) return;
+
       const next_source = get_image_source(loaded_image);
+
       if (!update_banner_image(state, loaded_image, next_source)) return;
       if (!state.initialized && !state.initializing) void initialize();
     };
@@ -182,8 +197,10 @@ const hydrate_banner = (banner, backend = "auto") => {
       if (signal.aborted) return;
       if (!is_alive()) {
         dispose();
+
         return;
       }
+
       if (
         !state.initialized &&
         !get_loaded_image(target) &&
@@ -257,6 +274,7 @@ export const install_vision_banners = ({
 
   const observer = new MutationObserver((records) => {
     if (controller.disposed) return;
+
     for (const record of records) {
       for (const node of record.removedNodes) {
         for (const banner of matching_banners(node))
