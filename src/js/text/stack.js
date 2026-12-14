@@ -1,59 +1,47 @@
-import {
-  TEXT_FX_TEXT_EFFECT_NAMES,
-  TEXT_FX_COLOR_CAPABLE_EFFECT_NAMES,
-  TEXT_FX_STACK_BLACKLIST_PAIRS,
-  TEXT_FX_INTENSITY_MIN,
-  TEXT_FX_INTENSITY_MAX,
-} from "../contract.js";
+import text_effects from "../../../crates/folly-core/text_effects.json" with { type: "json" };
+import { TEXT_FX_INTENSITY_MIN, TEXT_FX_INTENSITY_MAX } from "../contract.js";
+import { text_fx_conflicts } from "./normalization.js";
 import { build_text_fx_span_html } from "../../markdown/text_markers/rendering.js";
 import { escape_html } from "../../markdown/marker_tree_utils.js";
 
-const motion_effects = new Set([
-  "neon",
-  "flicker",
-  "sigil_pulse",
-  "wiggle",
-  "float",
-  "shake",
-  "glitch",
-  "drown",
-]);
 export const TEXT_STACK_EFFECTS = Object.freeze(
-  TEXT_FX_TEXT_EFFECT_NAMES.map((name) =>
+  text_effects.map(([name, channels]) =>
     Object.freeze({
       name,
       label: name
         .replaceAll("_", " ")
         .replace(/\b\w/g, (letter) => letter.toUpperCase()),
-      color: TEXT_FX_COLOR_CAPABLE_EFFECT_NAMES.includes(name),
-      motion: motion_effects.has(name),
-      intensity: !["cadence", "cadence_soft", "cadence_childlike"].includes(
-        name,
-      ),
+      intensity: channels.includes("I"),
+      motion: channels.includes("M"),
+      speed: channels.includes("S"),
+      color: channels.includes("C"),
     }),
   ),
 );
-const catalog = new Map(
-  TEXT_STACK_EFFECTS.map((effect) => [effect.name, effect]),
-);
-const freeze = (effects) =>
-  Object.freeze(effects.map((effect) => Object.freeze(effect)));
 
-function setting(effect, channel, value) {
-  const metadata = catalog.get(effect.name);
+const catalog = new Map();
+
+for (const effect of TEXT_STACK_EFFECTS) {
+  catalog.set(effect.name, effect);
+}
+
+function validate_setting(metadata, channel, value) {
   if (channel === "color") {
     if (!metadata.color)
       throw new Error(`${metadata.label} has a fixed color treatment.`);
-    if (value !== null && !/^#[0-9a-f]{6}$/i.test(value))
+    if (
+      value !== null &&
+      (typeof value !== "string" || !/^#[0-9a-f]{6}$/i.test(value))
+    )
       throw new TypeError("Choose a six-digit hex color.");
-    return value;
+
+    return;
   }
+
   if (!["intensity", "motion", "speed"].includes(channel))
     throw new Error("Unknown effect channel.");
-  if (channel === "intensity" && !metadata.intensity)
-    throw new Error(`${metadata.label} is a fixed typography treatment.`);
-  if (channel !== "intensity" && !metadata.motion)
-    throw new Error(`${metadata.label} has no adjustable motion.`);
+  if (!metadata[channel])
+    throw new Error(`${metadata.label} has no adjustable ${channel}.`);
   if (
     !Number.isFinite(value) ||
     value < TEXT_FX_INTENSITY_MIN ||
@@ -62,88 +50,108 @@ function setting(effect, channel, value) {
     throw new RangeError(
       `Effect values must be between ${TEXT_FX_INTENSITY_MIN} and ${TEXT_FX_INTENSITY_MAX}.`,
     );
-  return value;
 }
 
 export function create_text_stack() {
-  let effects = freeze([]);
+  let effects = Object.freeze([]);
+
   const locate = (name) => {
     const index = effects.findIndex((effect) => effect.name === name);
+
     if (index < 0) throw new Error("The effect is not in this stack.");
+
     return index;
   };
+
   const refusal = (name) => {
     if (!catalog.has(name)) return "Choose a supported text effect.";
-    if (effects.some((effect) => effect.name === name))
-      return "That effect is already in the stack.";
+
     const conflict = effects.find((effect) =>
-      TEXT_FX_STACK_BLACKLIST_PAIRS.some(
-        (pair) => pair.includes(name) && pair.includes(effect.name),
-      ),
+      text_fx_conflicts(name, effect.name),
     );
-    return conflict
-      ? `${catalog.get(name).label} cannot be combined with ${catalog.get(conflict.name).label}.`
-      : null;
+
+    if (!conflict) return null;
+    if (conflict.name === name) return "That effect is already in the stack.";
+
+    return `${catalog.get(name).label} cannot be combined with ${catalog.get(conflict.name).label}.`;
   };
+
   return {
     get effects() {
       return effects;
     },
+
     refusal,
+
     add(name) {
       const reason = refusal(name);
+
       if (reason) throw new Error(reason);
-      effects = freeze([
-        ...effects,
-        { name, intensity: 1, motion: 1, speed: 1, color: null },
-      ]);
+
+      const effect = Object.freeze({
+        name,
+        intensity: 1,
+        motion: 1,
+        speed: 1,
+        color: null,
+      });
+      effects = Object.freeze([...effects, effect]);
     },
+
     remove(name) {
       const index = locate(name);
-      effects = freeze(effects.filter((effect, at) => at !== index));
+      effects = Object.freeze(effects.filter((_, at) => at !== index));
     },
+
     move(name, offset) {
       const index = locate(name);
+
       if (!Number.isInteger(offset))
         throw new RangeError("An effect move needs an integer offset.");
+
       const next = index + offset;
+
       if (next < 0 || next >= effects.length || offset === 0) return false;
+
       const reordered = [...effects];
       reordered.splice(index, 1);
       reordered.splice(next, 0, effects[index]);
-      effects = freeze(reordered);
+      effects = Object.freeze(reordered);
+
       return true;
     },
+
     set(name, channel, value) {
       const index = locate(name);
-      const next = setting(effects[index], channel, value);
-      effects = freeze(
-        effects.map((effect, at) =>
-          at === index ? { ...effect, [channel]: next } : effect,
-        ),
-      );
+      validate_setting(catalog.get(name), channel, value);
+
+      if (effects[index][channel] === value) return;
+
+      const updated = [...effects];
+      updated[index] = Object.freeze({ ...effects[index], [channel]: value });
+      effects = Object.freeze(updated);
     },
+
     html(text) {
       if (!effects.length) return `<span>${escape_html(String(text))}</span>`;
-      const effect_settings = Object.fromEntries(
-        effects.map((effect) => [
-          effect.name,
-          {
-            visual_intensity: effect.intensity,
-            motion_intensity: effect.motion,
-            speed_intensity: effect.speed,
-            color:
-              effect.color === null
-                ? null
-                : { token: effect.color, css: effect.color },
-          },
-        ]),
-      );
-      return build_text_fx_span_html(
-        effects.map((effect) => effect.name),
-        String(text),
-        { effect_settings },
-      );
+
+      const names = [];
+      const effect_settings = {};
+
+      for (const effect of effects) {
+        const { name, intensity, motion, speed, color } = effect;
+        const metadata = catalog.get(name);
+
+        names.push(name);
+        effect_settings[name] = {
+          visual_intensity: metadata.intensity ? intensity : null,
+          motion_intensity: metadata.motion ? motion : null,
+          speed_intensity: metadata.speed ? speed : null,
+          color: color === null ? null : { token: color, css: color },
+        };
+      }
+
+      return build_text_fx_span_html(names, String(text), { effect_settings });
     },
   };
 }

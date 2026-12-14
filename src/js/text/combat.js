@@ -14,23 +14,21 @@ const combat_token_class_by_name = Object.freeze({
   execute: "sol__combat_token_execute",
 });
 
-const combat_token_regex =
-  /\[(MEGA_CRIT|TRUE_DAMAGE|GUARD_BREAK|OVERKILL|EXECUTE|CRIT|MISS|BUFF|DEBUFF|BLOCK|DODGE|IMMUNE|RESIST)\]|\b(MEGA_CRIT|TRUE_DAMAGE|GUARD_BREAK|OVERKILL|EXECUTE|CRIT|MISS|BUFF|DEBUFF|BLOCK|DODGE|IMMUNE|RESIST)\b/gi;
+const token_names = Object.keys(combat_token_class_by_name).join("|");
+const combat_token_regex = new RegExp(
+  `\\[(${token_names})\\]|\\b(${token_names})\\b`,
+  "gi",
+);
 
 const combat_segment_from_match = (token_match) => {
-  const token_value = token_match[1] ?? token_match[2] ?? token_match[0];
-  const token_class =
-    combat_token_class_by_name[token_value.toLowerCase()] ?? null;
-
-  if (!token_class) {
-    return { type: "text", value: token_match[0] };
-  }
-
+  const token_value = token_match[1] ?? token_match[2];
+  const token_class = combat_token_class_by_name[token_value.toLowerCase()];
   const segment = { type: "token", value: token_value, token_class };
 
   if (token_match[1]) {
     segment.bracketed = true;
   }
+
   return segment;
 };
 
@@ -39,12 +37,8 @@ const parse_combat_token_segments = (text_value) => {
   const segments = [];
   let cursor = 0;
 
-  combat_token_regex.lastIndex = 0;
-
   for (const token_match of raw_text.matchAll(combat_token_regex)) {
-    const full_match = token_match[0];
-    const token_start = token_match.index ?? 0;
-    const token_end = token_start + full_match.length;
+    const token_start = token_match.index;
 
     if (cursor < token_start) {
       segments.push({
@@ -55,7 +49,7 @@ const parse_combat_token_segments = (text_value) => {
 
     segments.push(combat_segment_from_match(token_match));
 
-    cursor = token_end;
+    cursor = token_start + token_match[0].length;
   }
 
   if (cursor < raw_text.length) {
@@ -138,18 +132,11 @@ const hydrate_combat_tokens = (root_node = document) => {
         acceptNode: (node_value) => {
           const parent_node = node_value.parentElement;
 
-          if (!parent_node) {
-            return NodeFilter.FILTER_REJECT;
-          }
-
           if (
-            parent_node.closest(".sol__combat_token") ||
-            parent_node.closest("script, style")
+            !parent_node ||
+            parent_node.closest(".sol__combat_token, script, style") ||
+            !node_value.data.trim()
           ) {
-            return NodeFilter.FILTER_REJECT;
-          }
-
-          if (!node_value.textContent || !node_value.textContent.trim()) {
             return NodeFilter.FILTER_REJECT;
           }
 
@@ -165,9 +152,7 @@ const hydrate_combat_tokens = (root_node = document) => {
     }
 
     candidate_text_nodes.forEach((text_node) => {
-      const replacement_fragment = build_combat_token_fragment(
-        text_node.textContent ?? "",
-      );
+      const replacement_fragment = build_combat_token_fragment(text_node.data);
 
       if (!replacement_fragment) {
         return;

@@ -38,33 +38,10 @@ pub struct Run {
     pub discover: Option<String>,
 }
 
-// Keep the authored order. Only the public text effects in src/js/contract.js
-// can be stacked; the banked water treatments have their own rendering path.
-const TEXT_EFFECTS: [&str; 23] = [
-    "glow",
-    "neon",
-    "shadow",
-    "rift",
-    "chroma",
-    "blur",
-    "flicker",
-    "rainbow",
-    "gradient",
-    "aura",
-    "etch",
-    "whisper",
-    "sigil_pulse",
-    "veil",
-    "cadence",
-    "cadence_soft",
-    "cadence_oracular",
-    "cadence_childlike",
-    "wiggle",
-    "float",
-    "shake",
-    "glitch",
-    "drown",
-];
+// These JSON arrays are also Rust expressions. Books use the canonical names,
+// not the website's channel settings or aliases.
+const TEXT_EFFECTS: &[[&str; 2]] = &include!("../text_effects.json");
+const TEXT_CONFLICTS: &[[&str; 2]] = &include!("../text_conflicts.json");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -89,8 +66,9 @@ impl TryFrom<String> for Material {
         }
 
         let mut effects = name.split('+');
+
         while let Some(effect) = effects.next() {
-            if !TEXT_EFFECTS.contains(&effect) {
+            if !TEXT_EFFECTS.iter().any(|[name, _]| *name == effect) {
                 return Err(format!("unknown text effect: {effect:?}"));
             }
 
@@ -98,13 +76,9 @@ impl TryFrom<String> for Material {
                 if other == effect {
                     return Err(format!("duplicate text effect: {effect}"));
                 }
-                if matches!(
-                    (effect, other),
-                    ("rainbow", "gradient")
-                        | ("gradient", "rainbow")
-                        | ("shake", "float")
-                        | ("float", "shake")
-                ) {
+                if TEXT_CONFLICTS.contains(&[effect, other])
+                    || TEXT_CONFLICTS.contains(&[other, effect])
+                {
                     return Err(format!("conflicting text effects: {effect} and {other}"));
                 }
             }
@@ -133,6 +107,7 @@ impl Book {
         }
 
         let mut ids = HashSet::new();
+
         for chapter in &self.chapters {
             chapter
                 .validate_with(&mut ids)

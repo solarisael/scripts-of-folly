@@ -7,9 +7,6 @@ import {
   text_fx_is_text_effect,
   text_fx_text_class_for,
 } from "./contract.js";
-
-const text_fx_effect_class_map = TEXT_FX_EFFECT_CLASS_MAP;
-
 import {
   parse_combat_token_segments,
   build_combat_token_fragment,
@@ -51,14 +48,7 @@ const collect_text_fx_classes_from_node = (
   const classes_to_apply = new Set();
 
   for (const effect_name of effect_names) {
-    const resolved_class = resolve_text_fx_class_for_node(
-      effect_name,
-      node_value,
-    );
-
-    if (resolved_class) {
-      classes_to_apply.add(resolved_class);
-    }
+    classes_to_apply.add(resolve_text_fx_class_for_node(effect_name, node_value));
   }
 
   return Array.from(classes_to_apply);
@@ -79,25 +69,18 @@ const apply_text_fx_classes = (node_value) => {
     return [];
   }
 
-  const has_text_effect = effect_classes.some((class_name) =>
-    class_name.startsWith(`${TEXT_FX_TEXT_BASE_CLASS}_`),
-  );
-
-  const has_block_effect = effect_classes.some((class_name) =>
-    class_name.startsWith(`${TEXT_FX_BLOCK_BASE_CLASS}_`),
-  );
-
-  if (has_text_effect) {
+  if (
+    effect_classes.some((name) => name.startsWith(`${TEXT_FX_TEXT_BASE_CLASS}_`))
+  ) {
     node_value.classList.add(TEXT_FX_TEXT_BASE_CLASS);
   }
-
-  if (has_block_effect) {
+  if (
+    effect_classes.some((name) => name.startsWith(`${TEXT_FX_BLOCK_BASE_CLASS}_`))
+  ) {
     node_value.classList.add(TEXT_FX_BLOCK_BASE_CLASS);
   }
 
-  for (const class_name of effect_classes) {
-    node_value.classList.add(class_name);
-  }
+  node_value.classList.add(...effect_classes);
 
   apply_text_fx_intensity_vars(node_value, resolved_effects);
 
@@ -152,5 +135,5 @@ export {
   parse_text_fx_intensity_value,
   resolve_text_fx_class,
   split_text_fx_tokens,
-  text_fx_effect_class_map,
+  TEXT_FX_EFFECT_CLASS_MAP as text_fx_effect_class_map,
 };

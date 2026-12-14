@@ -56,6 +56,8 @@
   },
   "files": [
     "src",
+    "crates/folly-core/text_effects.json",
+    "crates/folly-core/text_conflicts.json",
     "scripts/check_wgsl_purity.js"
   ],
   "sideEffects": [

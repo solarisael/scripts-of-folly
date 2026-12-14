@@ -1,31 +1,20 @@
+import text_effects from "../../crates/folly-core/text_effects.json" with { type: "json" };
+import text_conflicts from "../../crates/folly-core/text_conflicts.json" with { type: "json" };
+
 const TEXT_FX_TEXT_BASE_CLASS = "sol__text_fx";
 const TEXT_FX_BLOCK_BASE_CLASS = "sol__block_fx";
 
-const TEXT_FX_TEXT_EFFECT_NAMES = Object.freeze([
-  "glow",
-  "neon",
-  "shadow",
-  "rift",
-  "chroma",
-  "blur",
-  "flicker",
-  "rainbow",
-  "gradient",
-  "aura",
-  "etch",
-  "whisper",
-  "sigil_pulse",
-  "veil",
-  "cadence",
-  "cadence_soft",
-  "cadence_oracular",
-  "cadence_childlike",
-  "wiggle",
-  "float",
-  "shake",
-  "glitch",
-  "drown",
-]);
+const TEXT_FX_TEXT_EFFECT_NAMES = [];
+const TEXT_FX_COLOR_CAPABLE_EFFECT_NAMES = [];
+
+for (const [name, channels] of text_effects) {
+  TEXT_FX_TEXT_EFFECT_NAMES.push(name);
+
+  if (channels.includes("C")) TEXT_FX_COLOR_CAPABLE_EFFECT_NAMES.push(name);
+}
+
+Object.freeze(TEXT_FX_TEXT_EFFECT_NAMES);
+Object.freeze(TEXT_FX_COLOR_CAPABLE_EFFECT_NAMES);
 
 const TEXT_FX_BLOCK_EFFECT_NAMES = Object.freeze([
   "terminal",
@@ -45,124 +34,60 @@ const TEXT_FX_BLOCK_EFFECT_NAMES = Object.freeze([
 
 const TEXT_FX_INLINE_BLOCK_EFFECT_NAMES = Object.freeze(["combat_feed"]);
 
-const TEXT_FX_STACK_BLACKLIST_PAIRS = Object.freeze([
-  Object.freeze(["rainbow", "gradient"]),
-  Object.freeze(["shake", "float"]),
-]);
+text_conflicts.forEach(Object.freeze);
+const TEXT_FX_STACK_BLACKLIST_PAIRS = Object.freeze(text_conflicts);
 
 const TEXT_FX_INTENSITY_MIN = 0.2;
 const TEXT_FX_INTENSITY_MAX = 5;
-
-// Effects whose accent/halo layers accept a color override. Everything else
-// either has no color role (motion + cadence effects) or an intentionally
-// fixed palette (chroma, rainbow, glitch — the aberration hues ARE the effect).
-const TEXT_FX_COLOR_CAPABLE_EFFECT_NAMES = Object.freeze([
-  "aura",
-  "drown",
-  "glow",
-  "gradient",
-  "neon",
-  "shadow",
-  "rift",
-  "sigil_pulse",
-  "veil",
-  "whisper",
-]);
 
 const TEXT_FX_EFFECT_NAMES = Object.freeze([
   ...TEXT_FX_TEXT_EFFECT_NAMES,
   ...TEXT_FX_BLOCK_EFFECT_NAMES,
 ]);
 
-const build_effect_class_map = () => {
-  const class_map = {};
+const text_fx_text_class_for = (name) => `${TEXT_FX_TEXT_BASE_CLASS}_${name}`;
+const text_fx_block_class_for = (name) => `${TEXT_FX_BLOCK_BASE_CLASS}_${name}`;
 
-  for (const effect_name of TEXT_FX_TEXT_EFFECT_NAMES) {
-    class_map[effect_name] = `${TEXT_FX_TEXT_BASE_CLASS}_${effect_name}`;
+const TEXT_FX_EFFECT_CLASS_MAP = Object.create(null);
+const TEXT_FX_EFFECT_KIND_MAP = Object.create(null);
+const TEXT_FX_ALIAS_MAP = Object.create(null);
+
+for (const name of TEXT_FX_EFFECT_NAMES) {
+  const text = TEXT_FX_TEXT_EFFECT_NAMES.includes(name);
+  const class_name = text
+    ? text_fx_text_class_for(name)
+    : text_fx_block_class_for(name);
+  const dashed = name.replaceAll("_", "-");
+
+  TEXT_FX_EFFECT_CLASS_MAP[name] = class_name;
+  TEXT_FX_EFFECT_KIND_MAP[name] = text ? "text" : "block";
+  TEXT_FX_ALIAS_MAP[name] = name;
+  TEXT_FX_ALIAS_MAP[dashed] = name;
+  TEXT_FX_ALIAS_MAP[`fx-${dashed}`] = name;
+  TEXT_FX_ALIAS_MAP[`fx_${name}`] = name;
+  TEXT_FX_ALIAS_MAP[`text_fx_${name}`] = name;
+  TEXT_FX_ALIAS_MAP[`block_fx_${name}`] = name;
+  TEXT_FX_ALIAS_MAP[class_name] = name;
+
+  if (TEXT_FX_INLINE_BLOCK_EFFECT_NAMES.includes(name)) {
+    TEXT_FX_ALIAS_MAP[text_fx_text_class_for(name)] = name;
   }
+}
 
-  for (const effect_name of TEXT_FX_BLOCK_EFFECT_NAMES) {
-    class_map[effect_name] = `${TEXT_FX_BLOCK_BASE_CLASS}_${effect_name}`;
-  }
-
-  return Object.freeze(class_map);
-};
-
-const build_effect_kind_map = () => {
-  const kind_map = {};
-
-  for (const effect_name of TEXT_FX_TEXT_EFFECT_NAMES) {
-    kind_map[effect_name] = "text";
-  }
-
-  for (const effect_name of TEXT_FX_BLOCK_EFFECT_NAMES) {
-    kind_map[effect_name] = "block";
-  }
-
-  return Object.freeze(kind_map);
-};
-
-const TEXT_FX_EFFECT_CLASS_MAP = build_effect_class_map();
-const TEXT_FX_EFFECT_KIND_MAP = build_effect_kind_map();
-
-const add_aliases = (alias_map, effect_name) => {
-  const dash_name = effect_name.replaceAll("_", "-");
-  const underscore_name = effect_name.replaceAll("-", "_");
-  const class_name = TEXT_FX_EFFECT_CLASS_MAP[effect_name];
-
-  alias_map[effect_name] = effect_name;
-  alias_map[dash_name] = effect_name;
-  alias_map[underscore_name] = effect_name;
-  alias_map[`fx-${dash_name}`] = effect_name;
-  alias_map[`fx_${underscore_name}`] = effect_name;
-  alias_map[`text_fx_${underscore_name}`] = effect_name;
-  alias_map[`block_fx_${underscore_name}`] = effect_name;
-
-  if (class_name) {
-    alias_map[class_name] = effect_name;
-  }
-
-  if (TEXT_FX_INLINE_BLOCK_EFFECT_NAMES.includes(effect_name)) {
-    alias_map[`${TEXT_FX_TEXT_BASE_CLASS}_${effect_name}`] = effect_name;
-  }
-};
-
-const build_alias_map = () => {
-  const alias_map = {};
-
-  for (const effect_name of TEXT_FX_EFFECT_NAMES) {
-    add_aliases(alias_map, effect_name);
-  }
-
-  return Object.freeze(alias_map);
-};
-
-const TEXT_FX_ALIAS_MAP = build_alias_map();
+Object.freeze(TEXT_FX_EFFECT_CLASS_MAP);
+Object.freeze(TEXT_FX_EFFECT_KIND_MAP);
+Object.freeze(TEXT_FX_ALIAS_MAP);
 
 const normalize_text_fx_name = (raw_name) => {
   if (typeof raw_name !== "string") {
     return null;
   }
 
-  const normalized_name = raw_name.trim().toLowerCase();
-
-  if (!normalized_name) {
-    return null;
-  }
-
-  return TEXT_FX_ALIAS_MAP[normalized_name] ?? null;
+  return TEXT_FX_ALIAS_MAP[raw_name.trim().toLowerCase()] ?? null;
 };
 
 const text_fx_class_for = (effect_name) => {
   return TEXT_FX_EFFECT_CLASS_MAP[effect_name] ?? null;
-};
-
-const text_fx_text_class_for = (effect_name) => {
-  return `${TEXT_FX_TEXT_BASE_CLASS}_${effect_name}`;
-};
-
-const text_fx_block_class_for = (effect_name) => {
-  return `${TEXT_FX_BLOCK_BASE_CLASS}_${effect_name}`;
 };
 
 const text_fx_kind_for = (effect_name) => {
@@ -181,17 +106,11 @@ const text_fx_is_inline_block_effect = (effect_name) => {
   return TEXT_FX_INLINE_BLOCK_EFFECT_NAMES.includes(effect_name);
 };
 
-// interaction layer (Act 2): popup engine vocabulary. Sibling grammar to the
-// text/block fx system above, deliberately much smaller — triggers/actions
-// are a fixed enum, payload is freeform (no stacking, no intensity, no
-// blacklist rules).
 const IX_BASE_CLASS = "sol__ix";
 const IX_TRIGGER_NAMES = Object.freeze(["hover", "click"]);
 const IX_ACTION_NAMES = Object.freeze(["preview", "reveal", "fetch"]);
 
-// "trigger:action:payload" -> { trigger, action, payload } | null.
-// Payload is everything after the second colon, so URLs/text containing
-// colons of their own survive untouched.
+// Payloads may contain more colons, including the scheme in a URL.
 const parse_ix_descriptor = (raw_descriptor) => {
   const raw_value = String(raw_descriptor ?? "");
   const first_colon_index = raw_value.indexOf(":");
