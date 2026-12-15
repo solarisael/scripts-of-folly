@@ -32,6 +32,7 @@
     ".": "./src/js/api.js",
     "./auto": "./src/js/index.js",
     "./book": "./src/book/reader.js",
+    "./qualification": "./src/book/qualification.js",
     "./styles.css": "./src/css/index.css",
     "./contract": "./src/js/contract.js",
     "./text": "./src/js/text_effects.js",

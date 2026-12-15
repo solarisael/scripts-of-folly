@@ -2,7 +2,8 @@
 
 [Manual](README.md) · [Current reader](reader.md) · [Ordered effects proposal](ordered-effects.md)
 
-**Design proposal.** The examples describe behavior to build. They do not add keywords to [the manuscript grammar](writing.md).
+**Design proposal.** The [qualification API](#qualification-api) is available separately.
+The examples do not add keywords to [the manuscript grammar](writing.md) or change version 1 bookmarks.
 
 In [The Shell](../examples/book/shore.md), the reader returns to a question after opening a letter.
 Now imagine that a friend tells the reader about the letter first.
@@ -62,7 +63,7 @@ A loop that permits a return visit is valid. A pair of discoveries that each req
 
 Record each accepted acquisition with its fact, method, source, viewpoint where relevant and order in the playthrough.
 Use a stable event identity to ignore retries. Use the order of accepted events, not a device clock or a chapter number.
-Keep earlier evidence when the reader acquires more. The following names are proposed author terms, not a rank or a mandatory sequence.
+Keep earlier evidence when the reader acquires more. The methods have no universal rank or mandatory sequence.
 
 | Method | Evidence in the story |
 | --- | --- |
@@ -76,6 +77,54 @@ Keep earlier evidence when the reader acquires more. The following names are pro
 A rule can ask whether the reader knows a fact by any method or require a particular method.
 An author must define the action that counts as evidence. The engine cannot detect a private thought or a spoiler outside the book.
 A witness can still misunderstand an event. Two accounts can disagree. Keep the claims and their sources distinct.
+
+### Qualification
+
+Each fact has a hierarchy. Use the default unless the author supplies a replacement for that fact.
+Read each row from left to right. Each method also qualifies for itself.
+
+| Actual method | Also qualifies directly for |
+| --- | --- |
+| Rumored | None |
+| Learned | Rumored |
+| Deduced | Learned |
+| Witnessed | Learned |
+| Understood | Deduced and Witnessed |
+| Revealed | Learned |
+
+Follow these relations through all levels. Reject cycles and unknown methods.
+A replacement can add methods, remove relations or leave methods independent.
+For example, a revelation can identify the sender without qualifying as a deduction.
+
+**At least Learned** accepts a witness under the default rules.
+**Specifically Learned** requires an actual report. A witness who received a report earlier satisfies both.
+**Specifically Witnessed** requires the reader's own experience, even when Understood qualifies for **At least Witnessed**.
+
+Inheritance affects qualification only. It does not create history, require earlier steps, select between alternatives or grant access.
+Compare actual acquisitions when a condition asks which event came first.
+Keep the hierarchy with the work revision. Changing one fact must not change the meaning of another.
+
+When checking reachability, include every method that can satisfy the condition.
+An independent way to qualify can break a dependency loop. Failure to find a route is not proof that no route exists.
+
+### Qualification API
+
+Pass the actual events for one fact in acquisition order. Keep the source and any other evidence on each event.
+The first qualifying event supplies the explanation. No match returns `null`.
+
+```js
+import { compile_law } from "scripts-of-folly/qualification";
+
+const qualifies = compile_law({ mode: "at-least", method: "Learned" });
+const history = [{ method: "Witnessed", source: "shore" }];
+const result = qualifies(history);
+// result.event is the shore event. result.path is ["Witnessed", "Learned"].
+```
+
+Use `mode: "specifically"` to require the actual method.
+Omit `hierarchy` or set it to `null` for `DEFAULT_HIERARCHY`.
+For a replacement, list all methods and their direct relations, for example `{ Learned: [], Witnessed: ["Learned"], Revealed: [] }`.
+Compile a new Law when the author changes the relations. Keep the original history.
 
 ### Example: the letter
 
