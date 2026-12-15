@@ -284,5 +284,7 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
     },
 
     get drawing() { return drawing; },
+    // The text clock of the last frame. A pause holds this time.
+    get seconds() { return seconds; },
   };
 }

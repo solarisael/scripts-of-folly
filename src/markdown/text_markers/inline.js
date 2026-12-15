@@ -48,7 +48,10 @@ const render_inline_marker = (
     open_marker.index,
     close_marker.end_index,
   );
-  const descriptor = parse_marker_effect_descriptor(open_marker.raw_descriptor);
+  const descriptor = parse_marker_effect_descriptor(
+    open_marker.raw_descriptor,
+    options,
+  );
 
   if (!descriptor) {
     return { type: "text", value: full_match };

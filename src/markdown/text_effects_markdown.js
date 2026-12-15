@@ -20,7 +20,7 @@ import { split_text_fx_markers } from "./text_markers/inline.js";
 const open_marker_only_regex = /^\s*\{\{fx:([^}]+)\}\}\s*$/i;
 const close_marker_only_regex = /^\s*\{\{\/fx\}\}\s*$/i;
 
-const parse_open_marker_only = (raw_text) => {
+const parse_open_marker_only = (raw_text, options) => {
   if (typeof raw_text !== "string") {
     return null;
   }
@@ -31,7 +31,7 @@ const parse_open_marker_only = (raw_text) => {
     return null;
   }
 
-  return parse_marker_effect_descriptor(match[1]);
+  return parse_marker_effect_descriptor(match[1], options);
 };
 
 const is_close_marker_only = (raw_text) => {
@@ -62,6 +62,7 @@ const marker_wrapper_tags = (descriptor, is_block_effect) => {
     speed_intensity: descriptor.speed_intensity,
     color: descriptor.color,
     effect_settings: descriptor.effect_settings,
+    sequence: descriptor.sequence,
   });
 
   return {
@@ -162,7 +163,7 @@ const transform_marker_child = (children, index, output, options) => {
     return index;
   }
 
-  const descriptor = parse_open_marker_only(candidate.text);
+  const descriptor = parse_open_marker_only(candidate.text, options);
 
   if (descriptor) {
     const close_index = wrap_sibling_marker(

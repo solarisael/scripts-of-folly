@@ -2,6 +2,7 @@
 // keep no state.
 import { collect_effect_names, PANEL_EFFECTS } from "./registry.js";
 import { CAPTURE_ATTRIBUTE } from "./markers.js";
+import { SEQUENCE_ATTRIBUTE } from "../js/text/sequence.js";
 
 export function is_element(value) {
   return value?.nodeType === 1;
@@ -25,9 +26,17 @@ export function element_is_in_root(element, root) {
     : root.contains(element);
 }
 
-// The effects that `element` names itself.
+// An ordered sequence (docs/ordered-effects.md) keeps its groups in one
+// attribute. ./sequence_target.js reads them.
+export function is_sequence_target(element) {
+  return is_element(element) && element.hasAttribute(SEQUENCE_ATTRIBUTE);
+}
+
+// The effects that `element` names itself. A sequence names none here: its
+// classes only set the type of its first group, and no descendant inherits
+// a part of it.
 export function element_names(element) {
-  return collect_effect_names(element);
+  return is_sequence_target(element) ? [] : collect_effect_names(element);
 }
 
 export function is_panel_target(names) {
@@ -97,7 +106,7 @@ function folded(element) {
 
 function is_target(element, names) {
   return (
-    names.length > 0 &&
+    (names.length > 0 || is_sequence_target(element)) &&
     !target_is_transitioning(element) &&
     !folded(element) &&
     (is_panel_target(names) || capture_representable(element))
@@ -114,9 +123,12 @@ export function find_targets(query_root) {
   )
     targets.push(query_root);
 
-  // Only classes and data-text-fx name effects. A panel never inherits,
-  // so deciding whether a descendant is representable needs no ancestor walk.
-  const candidates = query_root.querySelectorAll?.("[class], [data-text-fx]");
+  // Only classes, data-text-fx and a sequence name effects. A panel never
+  // inherits, so deciding whether a descendant is representable needs no
+  // ancestor walk.
+  const candidates = query_root.querySelectorAll?.(
+    `[class], [data-text-fx], [${SEQUENCE_ATTRIBUTE}]`,
+  );
 
   for (const element of candidates || []) {
     if (!is_internal_node(element) && is_target(element, element_names(element)))
@@ -128,12 +140,12 @@ export function find_targets(query_root) {
 
 // The nearest element at or above `node` that names an effect.
 export function find_effect_target(node, query_root) {
+  const names_effect = (element) =>
+    element_names(element).length > 0 || is_sequence_target(element);
   let current = is_element(node) ? node : node?.parentElement;
   while (current && current !== query_root) {
-    if (element_names(current).length > 0) return current;
+    if (names_effect(current)) return current;
     current = current.parentElement;
   }
-  return is_element(query_root) && element_names(query_root).length > 0
-    ? query_root
-    : null;
+  return is_element(query_root) && names_effect(query_root) ? query_root : null;
 }

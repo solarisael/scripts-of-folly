@@ -31,7 +31,19 @@ import {
   is_element,
   is_internal_node,
   is_panel_target,
+  is_sequence_target,
 } from "./targets.js";
+import { SEQUENCE_REACH_LIMIT } from "./sequence_passes.js";
+import { read_sequence, sequence_parameters } from "./sequence_target.js";
+import {
+  SEQUENCE_ATTRIBUTE,
+  SEQUENCE_ORDER_ATTRIBUTE,
+  SEQUENCE_TIME_ATTRIBUTE,
+} from "../js/text/sequence.js";
+import {
+  forget_sequence_report,
+  publish_sequence_report,
+} from "../js/text/sequence_report.js";
 import { scene_for } from "../scene/index.js";
 import "./gpu.css";
 
@@ -120,6 +132,34 @@ export function install_gpu_effects({
     release: release_targets,
   }, "text");
   const alive = (token) => !disposed && lifecycle.is_alive(token);
+  // The frame that each pause holds, by the element that carries the pause.
+  const held_times = new WeakMap();
+
+  // The time of a paused target, or undefined for the page clock. A preview
+  // sets data-folly-time on the target or an ancestor: a number of seconds,
+  // or nothing to hold the frame that showed when the pause began.
+  function paused_time(target) {
+    const owner = target.closest?.(`[${SEQUENCE_TIME_ATTRIBUTE}]`);
+
+    if (!owner) return undefined;
+
+    const value = owner.getAttribute(SEQUENCE_TIME_ATTRIBUTE).trim();
+    const seconds = Number(value);
+
+    if (value && Number.isFinite(seconds) && seconds >= 0) return seconds;
+    if (!held_times.has(owner)) held_times.set(owner, frame.seconds);
+
+    return held_times.get(owner);
+  }
+
+  function report_sequence(target, state, code, message, details) {
+    publish_sequence_report(target, {
+      state, code, message, group: null, groups: 0, passes: 0, bytes: 0,
+      width: 0, height: 0, scale: 1,
+      backend: lifecycle.renderer?.backend ?? null,
+      ...details,
+    });
+  }
 
   function restore_target(target) {
     const item = items.get(target);
@@ -130,7 +170,11 @@ export function install_gpu_effects({
     target.removeAttribute(PANEL_READY_ATTRIBUTE);
     hide_presentation(item);
 
-    if (item) item.presented = false;
+    if (!item) return;
+
+    item.presented = false;
+    // Native ink shows again. A sequence needs no images until its next draw.
+    item.handle.rest?.();
   }
 
   function restore_all_targets() {
@@ -157,6 +201,11 @@ export function install_gpu_effects({
   function fail_target(target, error) {
     console.warn("[Scripts of Folly] GPU effect failed; keeping native CSS.", error);
     dispose_item(target, false);
+
+    if (is_sequence_target(target)) {
+      report_sequence(target, "native", error?.sequence_code ?? "failed",
+        String(error?.message ?? error));
+    }
   }
 
   function fail_draw(error) {
@@ -373,11 +422,28 @@ export function install_gpu_effects({
 
   function prepare_target(target, range, check_styles, pre_roll) {
     const was_dirty = dirty_targets.delete(target);
-    const names = effective_effect_names(target);
+    const sequence = read_sequence(target, Boolean(water?.get(target)));
     const existing = items.get(target);
+
+    // A sequence draws whole or not at all. Its words keep their native ink.
+    if (sequence?.refusal) {
+      if (existing) dispose_item(target);
+      else restore_target(target);
+
+      forget_deferred(target);
+      report_sequence(target, "native", sequence.refusal.code,
+        sequence.refusal.message, sequence.refusal);
+
+      return;
+    }
+
+    if (!sequence) forget_sequence_report(target);
+
+    const names = sequence ? sequence.names : effective_effect_names(target);
     let layout_key;
 
     if (!was_dirty && existing && presentation_is_attached(existing) &&
+        existing.sequence?.key === sequence?.key &&
         existing.names.length === names.length &&
         names.every((name, index) => existing.names[index] === name)) {
       if (!check_styles) return;
@@ -393,9 +459,12 @@ export function install_gpu_effects({
     }
 
     const panel = is_panel_target(names);
-    const soft = !panel && names.some((name) => SOFT_EFFECTS.has(name));
-    const padding = panel ? 0 : soft || names.includes("rift") ? WIDE_CAPTURE_PADDING : 8;
-    const tile = { target, padding };
+    // Only the first group reads the letters. Later groups add their reach
+    // around the capture, not inside it.
+    const material = sequence ? sequence.groups[0].names : names;
+    const soft = !panel && material.some((name) => SOFT_EFFECTS.has(name));
+    const padding = panel ? 0 : soft || material.includes("rift") ? WIDE_CAPTURE_PADDING : 8;
+    const tile = { target, padding: padding + (sequence ? SEQUENCE_REACH_LIMIT : 0) };
     const distance = range(tile);
 
     if (!distance || (!pre_roll && distance === "near")) {
@@ -411,12 +480,12 @@ export function install_gpu_effects({
 
     forget_deferred(target);
 
-    return { names, panel, soft, padding, layout_key, was_dirty, distance };
+    return { names, panel, soft, padding, layout_key, was_dirty, distance, sequence };
   }
 
   // True when `target` has its final state for this capture: a new item, or
   // no item because it has no ink.
-  async function capture_target(target, { names, panel, soft, padding, layout_key, distance }, token) {
+  async function capture_target(target, { names, panel, soft, padding, layout_key, distance, sequence }, token) {
     const previous = items.get(target);
 
     if (!previous) restore_target(target);
@@ -445,18 +514,32 @@ export function install_gpu_effects({
     )
       return false;
 
-    const parameter_sets = parameters_for(target, names, captured);
+    const parameter_sets = sequence ? null : parameters_for(target, names, captured);
 
     const kind = panel ? "panel" : "text";
-    const handle = await lifecycle.renderer.prepare(captured, names, parameter_sets, kind, water?.get(target));
+    const time = paused_time(target);
+    const handle = sequence
+      ? await lifecycle.renderer.prepare_sequence(
+          captured, sequence_parameters(target, sequence.groups, captured), time)
+      : await lifecycle.renderer.prepare(captured, names, parameter_sets, kind, water?.get(target), time);
     const item = {
-      target, names, kind, layout_key, handle, dpr,
-      width: captured.width,
-      height: captured.height,
+      target, names, kind, layout_key, handle, dpr, sequence,
+      // The images of a sequence extend beyond its capture.
+      width: sequence ? handle.width : captured.width,
+      height: sequence ? handle.height : captured.height,
       presentation: null,
-      animated: names.some((name) => !STATIC_EFFECTS.has(name)),
+      animated: time === undefined && names.some((name) => !STATIC_EFFECTS.has(name)),
       fail: fail_draw,
     };
+
+    if (sequence) {
+      item.shown = () => report_sequence(target, "ready", null, "", {
+        groups: sequence.groups.length,
+        width: item.width,
+        height: item.height,
+        ...handle.sequence.stats,
+      });
+    }
 
     try {
       if (!alive(token) || dirty_targets.has(target) || items.get(target) !== previous ||
@@ -485,7 +568,9 @@ export function install_gpu_effects({
       if (distance === "near") watch_appearance(item.presentation.canvas);
       if (!previous) mark_owners_above(target);
 
-      const text = !panel && plain_text(target, item.presentation.canvas);
+      // A sequence resolves its steps from one attribute, not from the
+      // custom properties that this shortcut compares.
+      const text = !panel && !sequence && plain_text(target, item.presentation.canvas);
 
       if (text) {
         item.ink = {
@@ -519,6 +604,7 @@ export function install_gpu_effects({
 
         dispose_item(target);
         forget_deferred(target);
+        forget_sequence_report(target);
         dirty_targets.delete(target);
         resized.delete(target);
         observed_sizes.delete(target);
@@ -707,6 +793,16 @@ export function install_gpu_effects({
         continue;
       }
 
+      // A preview control changes what its targets draw, not their ink.
+      if (attribute === SEQUENCE_TIME_ATTRIBUTE || attribute === SEQUENCE_ORDER_ATTRIBUTE) {
+        if (record.oldValue === record.target.getAttribute(attribute)) continue;
+        if (attribute === SEQUENCE_TIME_ATTRIBUTE) held_times.delete(record.target);
+
+        mark_dirty(record.target);
+        changed = true;
+        continue;
+      }
+
       if (record.type === "attributes" && (
         attribute === "data-text-fx-hydrated" ||
         !(attribute === "class" || attribute === "style" || attribute === "hidden" ||
@@ -725,7 +821,8 @@ export function install_gpu_effects({
           continue;
         }
 
-        discover ||= attribute === "class" || attribute === "data-text-fx";
+        discover ||= attribute === "class" || attribute === "data-text-fx" ||
+          attribute === SEQUENCE_ATTRIBUTE;
         const effect_target = find_effect_target(record.target, query_root);
 
         if (effect_target) {

@@ -26,6 +26,7 @@ const imports = {
   "panel": () => [import("./panel/wgsl.generated.js"), import("./panel/glsl.generated.js")],
   "transition": () => [import("./transition/wgsl.generated.js"), import("./transition/glsl.generated.js")],
   "water": () => [import("./water/wgsl.generated.js"), import("./water/glsl.generated.js")],
+  "image_blur": () => [import("./image_blur/wgsl.generated.js"), import("./image_blur/glsl.generated.js")],
 };
 
 export async function load_text_shader(key) {

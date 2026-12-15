@@ -171,4 +171,4 @@ const classify_marker_value_segments = (
   return values;
 };
 
-export { classify_marker_value_segments };
+export { classify_marker_value_segments, normalize_text_fx_color_value };

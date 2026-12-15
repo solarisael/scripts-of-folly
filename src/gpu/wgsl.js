@@ -189,8 +189,11 @@ const INK = [
   String.raw`
 fn sample_ink(uv: vec2f) -> Ink {
   let pixel = sample_rgba(uv);
+  // surface.w is 2 when the glyph is the finished image of an earlier group
+  // of a sequence. That image holds premultiplied color; a capture does not.
+  let color = select(pixel.rgb, pixel.rgb / max(pixel.a, 0.0001), surface.w > 1.5);
 
-  return Ink(vec4f(0.0), pixel.rgb, 1.0, pixel.a);
+  return Ink(vec4f(0.0), color, 1.0, pixel.a);
 }
 `,
 ];
@@ -522,9 +525,58 @@ export const WATER_WGSL_SOURCE = [
 `,
 ].join("");
 
+const IMAGE_BLUR_BINDINGS = String.raw`
+@group(0) @binding(0) var<uniform> frame: vec4f;
+@group(0) @binding(1) var<uniform> rect: vec4f;
+@group(0) @binding(2) var<uniform> clip: vec4f;
+// The part of the image to read, in texture coordinates: left, top, width, height.
+@group(0) @binding(3) var<uniform> source: vec4f;
+// One tap step in texture coordinates, along one axis.
+@group(0) @binding(4) var<uniform> kernel: vec4f;
+@group(0) @binding(7) var image: texture_2d<f32>;
+@group(0) @binding(8) var image_sampler: sampler;
+`;
+
+// One axis of a Gaussian blur over a whole image of a sequence. It filters
+// premultiplied color and alpha together, so a halo keeps its color as it
+// spreads. The kernel has one shape; ./sequence_passes.js sets the step and
+// runs more rounds for a wider blur.
+const IMAGE_BLUR_SOURCE = [
+  VERTEX_OUT,
+  IMAGE_BLUR_BINDINGS,
+  vertex(),
+  FRAGMENT_START,
+  String.raw`
+  let half_texel = 0.5 / vec2f(textureDimensions(image));
+  let low = source.xy + half_texel;
+  let high = source.xy + source.zw - half_texel;
+  let center = source.xy + input.uv * source.zw;
+  var sum = vec4f(0.0);
+  var total = 0.0;
+
+  // Twelve taps on each side reach three standard deviations of four steps.
+  for (var index = -12; index <= 12; index += 1) {
+    let offset = f32(index);
+    let weight = exp(-offset * offset / 32.0);
+    let point = center + kernel.xy * offset;
+    total += weight;
+
+    // A tap beyond the image adds transparent black, never a neighbor.
+    if (point.x >= source.x && point.y >= source.y
+        && point.x <= source.x + source.z && point.y <= source.y + source.w) {
+      sum += weight * textureSampleLevel(image, image_sampler, clamp(point, low, high), 0.0);
+    }
+  }
+
+  return sum / total;
+}
+`,
+].join("");
+
 export const TEXT_WGSL = Object.fromEntries(TEXT_PROGRAMS.map((key) => {
   if (key === "transition") return [key, TRANSITION_SOURCE];
   if (key === "water") return [key, WATER_WGSL_SOURCE];
+  if (key === "image_blur") return [key, IMAGE_BLUR_SOURCE];
 
   return [key, ink_program(key)];
 }));

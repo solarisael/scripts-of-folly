@@ -14,7 +14,8 @@ They set type in CSS. The [target resolver](../src/gpu/targets.js) includes GPU 
 It takes each name once. The closest element that names the effect supplies its settings.
 A panel decorates its own box. Its children do not inherit the panel effect.
 
-The [manifest](../src/gpu/shader_manifest.js) defines 24 program keys. The [backend](../src/gpu/backend.js) chooses a key before it loads a shader.
+The [manifest](../src/gpu/shader_manifest.js) defines 25 program keys. The [backend](../src/gpu/backend.js) chooses a key before it loads a shader.
+An [ordered sequence](ordered-effects.md) adds no key per order. Each group selects a key from this table, and `image_blur` filters the finished image of a group.
 It counts GPU names, not words or marker tokens.
 
 | Input | Program | Reason |
@@ -51,7 +52,7 @@ Slot order is not paint order. A new capture clears the unused rows. `effect_act
 | --- | --- | --- |
 | 0 | `frame` | Draw area width and height in CSS pixels, time in seconds, device pixel ratio. |
 | 1, 2 | `rect`, `clip` | Left, top, width, height for the quad. Left, top, right, bottom for the clip. |
-| 3, 4 | `surface`, `base` | Capture width, height, font size in CSS pixels and panel flag. Base ink RGB and `1`. |
+| 3, 4 | `surface`, `base` | Capture width, height, font size in CSS pixels and input kind: `0` for letters, `1` for a panel, `2` for the image of an earlier group of a sequence. Base ink RGB and `1`. |
 | 5 | `settings[slot]` | Intensity, motion, speed and font size. |
 | 6 | `colors[slot]` | Accent RGB. The fourth value flags a Rift color override. It does not set opacity. |
 | 7, 8, 10 | `glyph`, `glyph_sampler`, `soft_glyph` | Sharp ink, linear sampler and soft coverage masks. |

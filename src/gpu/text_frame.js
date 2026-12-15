@@ -110,11 +110,14 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
       // WebGL2 copies its short-lived bitmap during submission. In either
       // backend, native ink stays visible until the submission has settled.
       for (const { item } of batch.tiles) {
+        // A still picture needs its presenter, not the images behind it.
+        if (!item.animated) item.handle.rest?.();
         if (item.presented || !presentation_is_attached(item)) continue;
 
         item.presentation.canvas.style.visibility = "visible";
         item.target.setAttribute(ready_attribute(item), "ready");
         item.presented = true;
+        item.shown?.();
       }
     }
   }

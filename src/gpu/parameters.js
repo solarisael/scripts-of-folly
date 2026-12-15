@@ -26,14 +26,16 @@ function css_multiplier(style, property_name) {
 }
 
 
-export function read_visual_intensity(style, effect_name) {
+export function read_visual_intensity(
+  style,
+  effect_name,
+  authored = channel_value(style, effect_name, "intensity"),
+) {
   const ceiling = Number.parseFloat(
     style.getPropertyValue(`--site_fx_${effect_name}_max_intensity`) ||
       style.getPropertyValue("--site_fx_max_intensity"),
   );
-  const intensity =
-    channel_value(style, effect_name, "intensity") *
-    css_multiplier(style, "--site_fx_glow_mult");
+  const intensity = authored * css_multiplier(style, "--site_fx_glow_mult");
 
   return Number.isFinite(ceiling)
     ? Math.min(intensity, Math.max(0, ceiling))
@@ -101,17 +103,25 @@ function color_value(element, value, fallback_value = null) {
   return [red / 255, green / 255, blue / 255];
 }
 
-export function read_effect_parameters(element, effect_name, captured) {
+// `controls` holds the authored { intensity, motion, speed, color } of one
+// step of a sequence. A name can occur in several steps, so a step cannot
+// keep its settings in the custom properties of that name. The site's
+// multipliers, ceilings and default color still apply.
+export function read_effect_parameters(element, effect_name, captured, controls) {
   const style = element.ownerDocument.defaultView.getComputedStyle(element);
-  const intensity = read_visual_intensity(style, effect_name);
+  const channel = (name) => controls
+    ? clamp_channel(controls[name] ?? 1)
+    : channel_value(style, effect_name, name);
+  const intensity = read_visual_intensity(style, effect_name, channel("intensity"));
   const motion_multiplier = css_multiplier(style, "--site_fx_motion_mult");
-  const motion =
-    channel_value(style, effect_name, "motion") * motion_multiplier;
-  const speed = channel_value(style, effect_name, "speed") * motion_multiplier;
-  const effect_color = style
-    .getPropertyValue(`--text_fx_${effect_name}_color`)
-    .trim();
-  const marker_color = style.getPropertyValue("--text_fx_marker_color").trim();
+  const motion = channel("motion") * motion_multiplier;
+  const speed = channel("speed") * motion_multiplier;
+  const effect_color = controls
+    ? (controls.color ?? "")
+    : style.getPropertyValue(`--text_fx_${effect_name}_color`).trim();
+  const marker_color = controls
+    ? ""
+    : style.getPropertyValue("--text_fx_marker_color").trim();
   const default_color = style.getPropertyValue("--site_fx_color").trim();
   const accent = color_value(
     element,

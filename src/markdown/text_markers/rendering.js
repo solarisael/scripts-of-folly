@@ -5,6 +5,7 @@ import {
   text_fx_text_class_for,
   text_fx_block_class_for,
 } from "../../js/contract.js";
+import { SEQUENCE_ATTRIBUTE, SEQUENCE_CLASS } from "../../js/text/sequence.js";
 import { escape_html } from "../marker_tree_utils.js";
 import { text_fx_block_effect_names } from "./descriptor.js";
 
@@ -127,11 +128,19 @@ const build_text_fx_span_html = (
   const data_attributes = build_text_fx_data_attributes(options);
   const style_attribute = build_text_fx_style_attribute(options);
 
-  const fx_classes = safe_effect_names
-    .map((safe_effect_name) => text_fx_text_class_for(safe_effect_name))
-    .join(" ");
+  const fx_classes = safe_effect_names.map((safe_effect_name) =>
+    text_fx_text_class_for(safe_effect_name),
+  );
+  let sequence_attribute = "";
 
-  return `<span class="${TEXT_FX_TEXT_BASE_CLASS} ${fx_classes}"${data_attributes}${style_attribute}>${escape_html(text_content)}</span>`;
+  // The classes above still set the type of the first group. The renderer
+  // reads every group and control from this one attribute.
+  if (options.sequence) {
+    fx_classes.push(SEQUENCE_CLASS);
+    sequence_attribute = ` ${SEQUENCE_ATTRIBUTE}="${escape_html(options.sequence)}"`;
+  }
+
+  return `<span class="${TEXT_FX_TEXT_BASE_CLASS} ${fx_classes.join(" ")}"${data_attributes}${sequence_attribute}${style_attribute}>${escape_html(text_content)}</span>`;
 };
 
 const build_block_fx_open_html = (effect_name, options = {}) => {
@@ -169,6 +178,7 @@ const build_text_fx_span_html_from_nodes = (descriptor, inner_nodes) => {
     speed_intensity: descriptor.speed_intensity,
     color: descriptor.color,
     effect_settings: descriptor.effect_settings,
+    sequence: descriptor.sequence,
   });
 
   if (!opening_html) {

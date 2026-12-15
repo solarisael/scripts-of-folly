@@ -2,144 +2,139 @@
 
 [Manual](README.md) · [Effect catalogue](effects.md) · [Text shaders](shaders.md) · [Scene layers](scenes.md)
 
-**Design proposal.** Folly supports simultaneous text effects today. It does not support `>` between effects.
-
 Suppose the word *seal* shines on a letter. A writer wants the light and the letters to go out of focus together.
-The current Blur treatment softens the letters. It does not blur the finished picture of the seal.
-This proposal adds a way to use that picture as the input to another effect.
-
-## What controls the picture today?
-
-These two [markers](effects.md#choose-the-right-syntax) give the same instructions to the text renderer:
+In a stack, Blur softens the letters and leaves the halo alone. Use `>` to blur the finished picture instead.
 
 ```text
-Website Markdown   {{fx:glow|blur}}seal{{/fx}}
-Book Markdown      {{fx:glow+blur}}seal{{/fx}}
+Website Markdown   {{fx:glow>blur}}seal{{/fx}}
 ```
 
-- **List order.** The [text stack editor](scenes.md#authoring-text-stacks) can move a name earlier or later in a list.
-  The list records the author's choices. Reversing these two names does not reverse the paint order.
-- **Slot number.** The [backend](../src/gpu/backend.js) puts settings and colors in [rows by name](../src/gpu/effect_slots.js).
-  Glow uses row 0, Shadow uses row 2 and Blur uses row 4. A row locates data. It does not schedule work.
-- **Paint order.** The [shader assembler](../src/gpu/wgsl.js) follows `MOTION` and `FRAGMENT` in source order.
-  A mix of GPU text effects selects the `general` program. Shadow paints before Glow despite its higher row number.
-  Glow adds light behind the strokes. Blur replaces the core coverage mask. The shader puts the core over the light.
-  One effect can have several stages. Glitch moves the sample coordinates and later adds displaced colors.
-- **Scene order.** A [scene compositor](scenes.md#composed-rendering) can put a blur plane above a text image.
-  That plane samples the composition below it, including any background in the rectangle.
-  Moving a plane does not change the [stages inside a word](shaders.md#how-the-stages-fit-together).
+**Status.** Website Markdown and the GPU text runtime draw sequences. The book compiler does not compile `>` yet.
 
-## Proposal: keep groups and add a sequence
+## Groups and order
 
-Keep the current stack as one **material group**. The effects in a group share one input and the fixed paint order.
-“Simultaneous” means that the author selects the effects together. It does not require parallel GPU execution.
+A stack without `>` is one **group**. Its effects share one input and the fixed [paint order](shaders.md#how-the-stages-fit-together).
+A `>` starts a new group. Read from left to right. Each group draws the finished image of the group before it.
+All groups use the time of the same frame.
 
-Use `>` to start a new group. Read from left to right. Each group receives the complete image from its predecessor.
-Use the same frame time for all groups. The image comes from this frame, not the previous animation frame.
+- `glow|blur` keeps today's material. Blur softens the strokes but leaves the halo alone. Reversing the names changes nothing.
+- `glow>blur` draws the glowing word first. Blur then filters the letters and the halo together, with their color.
+- `blur>glow` softens the letters first. Glow builds a new halo from the soft image and puts it behind that image.
+  The sharp letters of the capture cannot return.
+- `glow|float>blur>glitch` moves the halo with the word, softens that picture, then shifts it and adds the displaced color edges.
 
-### Example: the seal on the letter
+Split at `>` first. Inside a group, the website uses `|` and a book uses `+`. A `+` in a website group is an error, not a synonym.
+Each group keeps its own controls: `name=…` for one effect and `:…` for the group, as in a [stack](effects.md#adjust-a-website-effect).
+A name can occur again in a later group, for example `blur>glow>blur`. Duplicates and conflicts count within one group.
 
-These are proposed expressions, not working markers. The examples use book notation.
+### What each position accepts
 
-- `glow+blur` keeps the current material. Blur softens the strokes but leaves the halo alone.
-- `glow>blur` draws the glowing word first. Blur then filters both the letters and the halo, including their color.
-- `blur>glow` softens the letters first. Glow builds a new halo from the soft image's alpha and places it behind that image.
-  It must not recover the sharp letters from the original capture.
+- **First group:** any inline text effect. It reads the [text capture](rendering.md#record-the-letters). Type applies here, before the capture.
+- **Later groups:** `blur`, `glow`, `glitch`, `chroma`, `flicker`, `wiggle`, `float` and `shake`. These have an image rule.
+  Every other effect needs letters. The fixed Cadences set type, which exists only before the first image.
+- **Never:** a block effect, `drown:baked` or `drown:reactive`. Banked water stands alone.
 
-For `glow+float>blur>glitch`, the writer wants the halo to move with the word before the image loses focus.
+A sequence holds at most four groups. A fault leaves the whole marker as text. Folly never drops a step.
 
-```text
-Captured letters: seal
-    ↓
-[Glow + Float]   Move the sample coordinates. Draw the ink and its light together.
-    ↓ image A
-[Blur]           Soften the whole of A, including the moving light.
-    ↓ image B
-[Glitch]         Shift B. Use its coverage for the displaced color edges.
-    ↓
-Final image      Show only this result over the page.
+### Image rules
+
+A later group receives a transparent image with premultiplied color. It never reads the page or the first capture.
+
+| Effect | Rule for an image |
+| --- | --- |
+| `blur` | A Gaussian filter over color and alpha together. The deviation is `max(DPR, 1) × (1 + 2 × intensity)` CSS pixels, the radius that the glyph rule requests. It filters the input of its group before the other effects of that group draw. |
+| `glow` | The glyph stage, with soft masks made from the alpha of the image. The halo sits behind the image. |
+| `glitch`, `chroma` | The glyph stages. The displaced colors use the coverage of the image. Glitch also moves it. |
+| `flicker` | Dims the whole image. |
+| `wiggle`, `float`, `shake` | Move the sample coordinates of the image. They cannot change line breaks. |
+
+## Use it
+
+```js
+import { parse_sequence, validate_sequence, format_sequence } from "scripts-of-folly/sequence";
+
+const result = parse_sequence("glow|float>blur>glitch");
+// { ok, source, dialect, groups, diagnostics }
 ```
 
-### Keep both publication formats
+- `parse_sequence(descriptor, { dialect })` never repairs and never throws on bad text. Each diagnostic has a `code`, a `message`, the zero-based `group`, and `start` and `end` offsets into the descriptor.
+- `validate_sequence(descriptor, { dialect })` returns the same result or throws. The error carries the first fault and all `diagnostics`.
+- `format_sequence(groups, { dialect })` writes groups back. One group gives a plain stack. Check a reversal or a slice again before use.
+- A group is `{ index, start, end, effects, intensity, motion, speed, color }`. An effect has the same four controls and its `name`.
+- `SEQUENCE_VERSION` tells a publisher that this reader draws sequences. An older website parser keeps part of a sequence as a stack. Require this export before you publish one.
 
-1. Keep each existing parser for expressions without `>`. Do not change the meaning of published text.
-   The [web parser](../src/markdown/text_markers/descriptor.js) can drop a bad token and keep a valid one.
-   The [book material rules](../crates/folly-core/src/lib.rs) reject an invalid stack.
-2. For a sequence, split at `>` first. Read `+` within a book group and `|` within a web group.
-   Thus `glow|float>blur>glitch` on the web means the same as `glow+float>blur>glitch` in a book.
-   Reject a mix of the two group separators. Do not translate one by simple character replacement.
-3. Validate each group before drawing. Reject an empty group, an unknown name, a duplicate or a conflicting pair in a group.
-   Report the faulty group and the source position. Never drop a step and publish a different sequence.
-4. Keep web controls with their effect or group. Keep book conditions and discoveries on the whole run.
-   Do not add web controls to books. Preserve the group boundaries and settings through compilation, editing and export.
-   Require support from the destination reader before export. An older parser could keep only part of a sequence.
+The [Markdown transform](../src/markdown/text_effects_markdown.js) writes the span of the first group, so its type applies, and one attribute:
 
-### Give authors a separate preview
+```html
+<span class="sol__text_fx sol__text_fx_glow sol__text_fx_float sol__text_fx_sequence"
+  data-text-fx-sequence="glow|float&gt;blur&gt;glitch">seal</span>
+```
 
-Keep the existing list editor for one material. Give the sequence preview one row per group, with a visible arrow between rows.
-Distinguish **Move within group** from **Move group**. Offer keyboard controls for both actions.
-Show the original text, the result after a selected group and the final result at the same time and scale.
-Let the author pause, step through the groups and compare the reverse order without changing the manuscript.
-Use the publication renderer. Show a diagnostic and native text if it cannot draw the sequence.
-Do not export preview controls or allocate preview images in the reader.
+`data-text-fx-sequence` alone is the sequence for the renderer: every group and every control. The classes name no effect on this element.
+`install_gpu_effects()` finds the span. No other call is needed.
 
-## Proposed rendering rules
+### Read the result
 
-### Specify the input before enabling an effect
+The words keep their native ink until the last image shows. The span then gets `data-folly-sequence="ready"`.
+If the sequence cannot draw, the span gets `data-folly-sequence="native"` and keeps its ink. Folly shows no partial result.
 
-- **First group:** Keep the [text capture](rendering.md#record-the-letters), sharp glyphs and soft coverage masks.
-  Apply typography before capture. Keep CSS-only Cadence treatments out of GPU passes.
-  A later group cannot change line breaks, select another font or recover individual letters from pixels.
-- **Later groups:** Use the previous transparent color image, not a fresh glyph mask or a screenshot of the page.
-  Derive any new soft masks from that image. Define how each effect uses color, coverage, motion and the phrase bounds.
-  Reject an effect in that position until it has an image rule. Do not silently substitute its glyph rule.
-- **Special inputs:** Keep `drown:baked` and `drown:reactive` alone. The [water bank](shaders.md#banked-water-drownbaked-and-drownreactive) stores a field, not text opacity.
-  Keep ordinary `drown` available in existing materials. Do not treat a scene backdrop or a block as a text group.
+```js
+import { sequence_report } from "scripts-of-folly/sequence";
 
-### Carry the image between groups
+root.addEventListener("folly:sequence", (event) => console.log(event.detail));
+sequence_report(span); // { state, code, message, group, groups, passes, bytes, width, height, scale, backend }
+```
 
-1. Start at the final visible rectangle. Work backwards through the groups to allow for motion, halos and filter radii.
-   Keep the phrase origin and bounds separate from this padding. A larger texture must not move the word.
-2. Express reach in CSS pixels. Convert bounds to physical pixels at the target density and round outwards.
-   Account for device pixel ratio (DPR), capture density and render scale separately. Do not apply DPR twice.
-3. Write each intermediate image to a transparent GPU texture. Read and write different targets.
-   Reuse a target only after its last reader. Clear reused regions. Return transparent black outside the input bounds.
-   Keep samples out of adjacent atlas tiles. Apply the final clip without cutting off samples that contribute inside it.
-4. Filter premultiplied RGB and alpha together. Define the color space at each boundary.
-   Convert the [straight RGB result](shaders.md#shared-math) once on entry. Match the presenter's alpha convention on exit.
-   Do not multiply the color by alpha twice. Never include the page color in an intermediate image.
+| `code` | Cause |
+| --- | --- |
+| `invalid` | The attribute fails `parse_sequence`. `message` and `group` give the first fault. |
+| `nested` | The span sits inside another effect marker, or holds one. A sequence draws one image of one phrase. |
+| `limit` | An image side above 4096 pixels, more than 16 MiB of images for this sequence, or more than 64 MiB for the page. Folly checks before it allocates. |
+| `unsupported` | The host gave this span banked water. |
+| `failed` | A pass or an allocation failed. |
 
-### Limit cost and own the result
+### Preview a sequence
 
-- Keep the single-group path. A `>` specifies an image dependency, not a fixed number of passes.
-  A blur can need two passes. Combining two stages can change sampling, rounding, clipping or blending.
-  Require comparison with separate passes before combining them. Do not compile a program for every possible list.
-- Use the [page clock and budget](rendering.md#read-the-budget). Charge all passes and padded pixels to one item.
-  Limit live texture bytes and dimensions before allocation. Reduce scale or rate for the whole sequence, not individual steps.
-  Reuse unchanged results. Redraw later groups when an earlier image changes. At reduced motion, use time zero throughout.
-- Use the same shader source for WebGPU and WebGL2. Check texture formats, filtering and limits on the active backend.
-  If a step fails or exceeds the limits, show native text. Do not switch a live device or show a partial result.
-- Give the [text item](lifecycle.md#from-an-element-to-a-picture) ownership of the sequence. Keep native text available until the final draw and copy succeed.
-  On replacement, removal, disposal or device loss, cancel pending work and invalidate the old result before cleanup.
-  Check ownership after each asynchronous operation. Release late results once. Never release another item's shared program.
+An editor owns the preview. Folly supplies the renderer and three controls.
 
-## Open decisions
+- **Step through groups.** Draw `format_sequence(groups.slice(0, count))` beside the full sequence. One group is a plain stack.
+- **Pause.** `data-folly-time="1.25"` on the span or an ancestor freezes those targets at that time. An empty value holds the current frame. Plain stacks under it pause too.
+- **Reverse.** `data-folly-sequence-order="reverse"` draws the groups in reverse. A reversal that breaks a rule reports `invalid`.
 
-- Which treatments can accept images? Can a later group repeat an effect or use the other member of a conflicting pair?
-- How should a web sequence interact with nested markers? How should a publisher identify a reader that supports sequences?
-- Which texture formats, color space, error tolerance, group count and memory limits work on both backends?
+`hydrate_sequences(root, { paused, reverse })` sets the last two on `root` and returns a function that restores it.
+Markdown never writes these attributes. With reduced motion and no pause, every group uses time zero.
 
-## Acceptance examples for the proposal
+## How Folly draws it
 
-Use *seal* as a non-canon example from *The Shell*. Fix the font, size, accent and clock for each comparison.
+1. The first group draws the captured letters into a transparent image, with the same program as a plain stack. The letters land on whole pixels at the center.
+2. The image is larger than the capture by the reach of the later groups: blur radii, halos and travel. The limit is 96 CSS pixels on each side. The word does not move.
+3. Each later group reads the image before it and writes the other of two images. No pass reads its own target. Blur takes two passes per round and up to three rounds.
+4. The last pass is an ordinary [atlas](rendering.md#share-the-output-surface) draw. The presenter copies it as it copies any tile.
 
-1. Reverse the names in each current marker. Expect the same image. Round-trip both proposed three-group forms without losing a boundary.
-   Reject `glow>>blur`, `glow+float|blur>glitch`, `glow>cadence` and `drown:baked>blur` with a location.
-2. Compare both orders of Glow and Blur against separate reference passes. Inspect the colored halo outside the strokes.
-   For the three-group example, compare images A and B and the final edges. A sharp copy of the original seal must not reappear.
-3. Repeat on both backends at fractional and whole DPR, at reduced scale and beside a contrasting tile.
-   Check light and dark pages, a clipped line and moving edges. Look for fringes, cut halos and pixels from the other tile.
-4. Replace a pending preview, draw the new one, then finish the old one. Only the new result may appear.
-   Lose the device during a draw. Expect readable native text, intact keyboard focus and no late canvas.
-5. Compare [startup and frame cost](performance.md) with one material. Record the actual backend, passes, peak bytes, quality and frame gaps.
-   Check that a still result stops drawing and that closing the preview releases its targets.
+The images belong to the item. Folly allocates them at the first draw and again when the [budget](rendering.md#read-the-budget) changes the scale. The scale and rate apply to the whole sequence.
+A still result, a hidden target and a removed target release their images. All passes of a frame share one submission and one budget item.
+The [pass encoder](../src/gpu/sequence_passes.js) holds the limits. The images use the atlas format, so no program compiles twice.
+
+## Not done
+
+- The [book material rules](../crates/folly-core/src/lib.rs) and the chapter compiler reject `>`. The `book` dialect of `parse_sequence` checks names and separators only.
+- A sequence does not nest. Neither does it keep the image of a still first group between frames.
+
+## Check a change
+
+Run these after an edit to the grammar, the passes or a shader. Use the tools of [Text shaders](shaders.md#regenerate-and-check-a-change).
+
+```sh
+bun run glsl:build && bun run glsl:check && bun run wgsl:check
+bun test test/gpu test/webgl2
+```
+
+Then look at real pixels in a browser on both backends. Use *seal* at a fixed font, size, accent and `data-folly-time`.
+
+1. Reverse the names in `glow|blur`. Expect the same image. Round-trip `glow|float>blur>glitch` through `parse_sequence` and `format_sequence`.
+   Expect located faults for `glow>>blur`, `glow+float|blur>glitch`, `glow>cadence` and `drown:baked>blur`.
+2. Compare `glow>blur` with `blur>glow`. In the first, the colored halo outside the strokes is soft and no sharp letter shows. In the second, the halo follows the soft letters.
+   For the three-group example, draw the first one and two groups beside it. A sharp copy of the first image must not reappear.
+3. Repeat at fractional and whole DPR, at reduced scale and beside a contrasting tile, on light and dark pages. Look for fringes, cut halos and pixels from another tile.
+4. Change the attribute while a draw is pending. Only the new result may show. Lose the device. Expect native text, intact focus and `native`.
+5. Read `sequence_report(span)` for the backend, passes, bytes and scale. Check that a paused result stops drawing and that removal releases the images.

@@ -37,6 +37,7 @@
     "./contract": "./src/js/contract.js",
     "./text": "./src/js/text_effects.js",
     "./text/stack": "./src/js/text/stack.js",
+    "./sequence": "./src/js/text/sequence.js",
     "./interactions": "./src/js/interactions.js",
     "./gpu": "./src/gpu/runtime.js",
     "./scene": "./src/scene/index.js",

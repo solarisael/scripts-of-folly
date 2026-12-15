@@ -1,5 +1,13 @@
 import { EFFECT_SLOTS, EFFECT_SLOT_COUNT } from "./effect_slots.js";
 import { create_fence_meter } from "./fence_meter.js";
+import {
+  MASK_DRAWS,
+  SEQUENCE_PAGE_BYTES,
+  create_sequence,
+  sequence_layout,
+  sequence_refusal,
+  sequence_steps,
+} from "./sequence_passes.js";
 import { validated } from "./shared.js";
 import { load_text_shader } from "./text_shaders.generated.js";
 import { water_bank } from "./water_bank.js";
@@ -14,6 +22,7 @@ function program_key(kind, names, water) {
 }
 
 const ZERO = Object.freeze([0, 0, 0, 0]);
+const UNIT = Object.freeze([0, 0, 1, 1]);
 
 function finite(value, fallback = 0) {
   const number = Number(value);
@@ -76,6 +85,12 @@ function update_values(handle, entry, clock, now) {
   const drop = handle.water?.drop;
   const update_wave = drop || ripple?.[3];
 
+  // A paused draw keeps its own time. The rest of the frame is the page's.
+  if (handle.time !== undefined) {
+    values.frame.set(clock.frame);
+    values.frame[2] = handle.time;
+  }
+
   if (drop) {
     const age = Math.max(0, now - drop.started) / 1000;
     ripple[0] = drop.x;
@@ -96,7 +111,7 @@ function update_values(handle, entry, clock, now) {
     clip[0] === entry.clip.left && clip[1] === entry.clip.top &&
     clip[2] === entry.clip.right && clip[3] === entry.clip.bottom
   ) {
-    drawable.set(update_wave ? handle.wave_clock : clock);
+    drawable.set(update_wave ? handle.wave_clock : handle.clock ?? clock);
 
     return;
   }
@@ -281,14 +296,24 @@ export async function create_gpu_backend(
 
   const full = () => spare_count >= MAX_IDLE_DRAWS;
 
+  // An ink draw returns straight color. An image filter returns the
+  // premultiplied color that it read.
   const make_draw = (pool, kind) =>
     api.draw(gpu, {
       label: `folly-vgpu.${kind}`,
       shader: pool.shader,
       vertices: 6,
-      blend: "alpha",
+      blend: pool.blend ?? "alpha",
       depth: false,
     });
+
+  const take_draw = (pool, kind) => {
+    if (!pool.idle.length) return make_draw(pool, kind);
+
+    spare_count--;
+
+    return pool.idle.pop();
+  };
 
   const give_draw = (pool, drawable) => {
     if (disposed || full()) drawable.dispose?.();
@@ -358,30 +383,15 @@ export async function create_gpu_backend(
       usage: ["copy_dst", "texture_binding", "render_attachment"],
     });
 
-  const prepare = async (
-    captured,
-    effect_names = [],
-    parameter_sets = [],
-    kind = "text",
-    water,
-  ) => {
-    if (!alive()) throw new Error("vgpu backend is not alive");
-    if (!captured?.canvas)
-      throw new Error("vgpu prepare requires a captured canvas");
-
-    const [texture_width, texture_height] = physical_size(
-      captured.canvas,
-      captured,
-    );
-
-    const width = Math.max(1, finite(captured.width, texture_width));
-    const height = Math.max(1, finite(captured.height, texture_height));
-    const { soft_canvas } = captured;
-    const key = program_key(kind, effect_names, water);
+  // The pool of one program, with its shader loaded.
+  const open_pool = async (key) => {
     let pool = pools.get(key);
 
     if (!pool) {
       pool = { idle: [], loading: load_text_shader(key) };
+
+      if (key === "image_blur") pool.blend = "premultiplied";
+
       pools.set(key, pool);
     }
 
@@ -402,6 +412,42 @@ export async function create_gpu_backend(
       pool.shader = shader;
     }
 
+    return pool;
+  };
+
+  const linear_sampler = () =>
+    glyph_sampler ??= api.sampler(gpu, {
+      minFilter: "linear",
+      magFilter: "linear",
+      mipmapFilter: "nearest",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+      addressModeW: "clamp-to-edge",
+    });
+
+  // `time` pauses the draw at that many seconds, whatever the page clock says.
+  const prepare = async (
+    captured,
+    effect_names = [],
+    parameter_sets = [],
+    kind = "text",
+    water,
+    time,
+  ) => {
+    if (!alive()) throw new Error("vgpu backend is not alive");
+    if (!captured?.canvas)
+      throw new Error("vgpu prepare requires a captured canvas");
+
+    const [texture_width, texture_height] = physical_size(
+      captured.canvas,
+      captured,
+    );
+
+    const width = Math.max(1, finite(captured.width, texture_width));
+    const height = Math.max(1, finite(captured.height, texture_height));
+    const { soft_canvas } = captured;
+    const key = program_key(kind, effect_names, water);
+    const pool = await open_pool(key);
     let field;
 
     if (key === "water") {
@@ -426,27 +472,14 @@ export async function create_gpu_backend(
           ? create_texture("folly-vgpu.soft-capture", soft_canvas.width, soft_canvas.height)
           : texture;
 
-        glyph_sampler ??= api.sampler(gpu, {
-          minFilter: "linear",
-          magFilter: "linear",
-          mipmapFilter: "nearest",
-          addressModeU: "clamp-to-edge",
-          addressModeV: "clamp-to-edge",
-          addressModeW: "clamp-to-edge",
-        });
-
         const base_color = parameter_sets.find((values) => values?.base_color)
           ?.base_color ?? captured.base_color;
 
-        if (pool.idle.length) {
-          drawable = pool.idle.pop();
-          spare_count--;
-        } else drawable = make_draw(pool, kind);
-
+        drawable = take_draw(pool, kind);
         drawable.set({
           glyph: texture,
           soft_glyph: soft_texture,
-          glyph_sampler,
+          glyph_sampler: linear_sampler(),
           surface: [
             width,
             height,
@@ -476,7 +509,7 @@ export async function create_gpu_backend(
     // Do not retain the source canvases after upload. The draw owns its
     // constant bindings; only geometry and time change on a text frame.
     const values = {
-      frame,
+      frame: time === undefined ? frame : new Float32Array(4),
       rect: [0, 0, 0, 0],
       clip: [0, 0, 0, 0],
     };
@@ -503,15 +536,175 @@ export async function create_gpu_backend(
       },
     };
 
+    if (time !== undefined) {
+      handle.time = time;
+      handle.clock = { frame: values.frame };
+    }
     if (field) {
       values.ripple = new Float32Array(4);
       handle.water = water;
-      handle.wave_clock = { frame, ripple: values.ripple };
+      handle.wave_clock = { frame: values.frame, ripple: values.ripple };
     }
 
     handles.add(handle);
 
     if (kind === "text") last_text_pool = pool;
+
+    return handle;
+  };
+
+  // Bytes of sequence images that the live handles may allocate.
+  let sequence_bytes = 0;
+
+  // `groups` holds { names, parameter_sets } for each group of an ordered
+  // sequence, GPU names only. Throws a sequence refusal when the images
+  // would exceed a limit: nothing is allocated before that decision.
+  const prepare_sequence = async (captured, groups, time) => {
+    if (!alive()) throw new Error("vgpu backend is not alive");
+    if (!captured?.canvas)
+      throw new Error("vgpu prepare requires a captured canvas");
+
+    const [texture_width, texture_height] = physical_size(
+      captured.canvas,
+      captured,
+    );
+    const width = Math.max(1, finite(captured.width, texture_width));
+    const height = Math.max(1, finite(captured.height, texture_height));
+    const dpr = texture_width / width;
+    const layout = sequence_layout(
+      { width, height }, groups, dpr,
+      finite(gpu.device.limits?.maxTextureDimension2D, Infinity),
+    );
+
+    if (sequence_bytes + layout.bytes > SEQUENCE_PAGE_BYTES) {
+      throw sequence_refusal("limit",
+        `The sequences of this page already hold ${sequence_bytes} of ${SEQUENCE_PAGE_BYTES} image bytes.`);
+    }
+
+    const steps = sequence_steps(groups, dpr);
+    const filters = steps.some((step) => step.blur || step.masks);
+    // Every program loads before any GPU object exists.
+    const [blur_pool, ...ink_pools] = await Promise.all([
+      filters ? open_pool("image_blur") : null,
+      ...steps.map((step, index) =>
+        !index || step.names.length
+          ? open_pool(program_key("text", step.names))
+          : null),
+    ]);
+
+    if (!alive()) throw new Error("Shader load became stale");
+
+    const { soft_canvas } = captured;
+    const font_size = Math.max(1, finite(captured.font_size, 16));
+    const base_color = groups[0].parameter_sets.find((values) => values?.base_color)
+      ?.base_color ?? captured.base_color;
+    const base = [...color(base_color, [1, 1, 1]), 1];
+    const taken = [];
+    let texture, soft_texture, draws;
+
+    const take = (pool, bindings) => {
+      const drawable = take_draw(pool, "sequence");
+      taken.push([pool, drawable]);
+      drawable.set(bindings);
+
+      return drawable;
+    };
+
+    const compile_and_settle = async () => {
+      await Promise.all(taken.map(([, drawable]) =>
+        drawable.compile({ colors: [canvas_format] })));
+      await gpu.settled();
+    };
+
+    try {
+      await validated(gpu, () => {
+        texture = create_texture("folly-vgpu.capture", texture_width, texture_height);
+        soft_texture = soft_canvas
+          ? create_texture("folly-vgpu.soft-capture", soft_canvas.width, soft_canvas.height)
+          : texture;
+        const sampler = linear_sampler();
+        // A filter reads an image of the sequence. The capture stands in
+        // until the first draw allocates those images.
+        const filter = () => take(blur_pool, {
+          image: texture, image_sampler: sampler, source: UNIT, kernel: ZERO,
+        });
+
+        draws = steps.map((step, index) => ({
+          draw: ink_pools[index] ? take(ink_pools[index], {
+            glyph: texture,
+            soft_glyph: soft_texture,
+            glyph_sampler: sampler,
+            // The fourth value tells a later group that its glyph is an
+            // image with premultiplied color.
+            surface: index
+              ? [layout.width, layout.height, font_size, 2]
+              : [width, height, font_size, 0],
+            base,
+            ...pack_effects(step.names, step.parameter_sets),
+          }) : null,
+          blur: step.blur && {
+            intensity: step.blur.intensity,
+            draws: Array.from({ length: 2 * step.blur.rounds }, filter),
+          },
+          mask_draws: step.masks ? Array.from({ length: MASK_DRAWS }, filter) : null,
+        }));
+        copy_capture(gpu, texture, soft_texture, captured, texture_width, texture_height);
+      }, webgpu ? compile_and_settle : undefined);
+
+      if (!webgpu) await compile_and_settle();
+
+      if (!alive()) throw new Error("vgpu prepare became stale");
+    } catch (error) {
+      texture?.dispose();
+
+      if (soft_texture !== texture) soft_texture?.dispose();
+
+      for (const [, drawable] of taken) drawable.dispose?.();
+
+      throw error;
+    }
+
+    const values = {
+      frame: time === undefined ? frame : new Float32Array(4),
+      rect: [0, 0, 0, 0],
+      clip: [0, 0, 0, 0],
+    };
+    const sequence = create_sequence(
+      { api, gpu, format: canvas_format, span_of }, layout, { width, height }, draws,
+    );
+    const handle = {
+      // The draw of the last pass. encode_text sets it from the sequence.
+      drawable: undefined,
+      width: layout.width,
+      height: layout.height,
+      values,
+      sequence,
+      // Releases the images, not the capture. The next draw allocates again.
+      rest: sequence.rest,
+      dispose(reuse = true) {
+        if (!handles.delete(this)) return;
+
+        sequence_bytes -= layout.bytes;
+        texture.dispose();
+
+        if (soft_texture !== texture) soft_texture.dispose();
+
+        sequence.rest();
+
+        for (const [pool, drawable] of taken) {
+          if (reuse) give_draw(pool, drawable);
+          else drawable.dispose?.();
+        }
+      },
+    };
+
+    if (time !== undefined) {
+      handle.time = time;
+      handle.clock = { frame: values.frame };
+    }
+
+    handles.add(handle);
+    sequence_bytes += layout.bytes;
 
     return handle;
   };
@@ -544,6 +737,28 @@ export async function create_gpu_backend(
     if (direct) tiles = entries;
 
     submit(frame_time, (current_frame) => {
+      // The images of a sequence come from this frame. Encode them before
+      // the atlas pass that draws their last step.
+      for (const entry of entries) {
+        const handle = entry?.handle;
+
+        if (!handle?.sequence || !handles.has(handle)) continue;
+
+        try {
+          const last = handle.sequence.encode(current_frame, handle, entry, frame, current_density);
+
+          // A change of scale can change the last draw. Send it the tile again.
+          if (last !== handle.drawable) {
+            handle.drawable = last;
+            handle.values.rect[2] = 0;
+          }
+        } catch (error) {
+          if (!entry.item) throw error;
+
+          entry.item.fail(error);
+        }
+      }
+
       const options = { target: canvas_surface, clear: ZERO, viewport: area };
 
       if (budget?.source !== "timestamps") {
@@ -645,6 +860,7 @@ export async function create_gpu_backend(
     resize,
     fit,
     prepare,
+    prepare_sequence,
     render,
     warm,
     dispose,
