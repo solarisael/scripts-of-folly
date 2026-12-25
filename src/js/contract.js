@@ -46,6 +46,10 @@ const TEXT_FX_BLOCK_EFFECT_NAMES = Object.freeze([
 
 const TEXT_FX_INLINE_BLOCK_EFFECT_NAMES = Object.freeze(["combat_feed"]);
 
+// Blocks that take a named form, as in `plaque:remnant`. The host owns the
+// forms; Folly only carries the word.
+const TEXT_FX_FORMED_BLOCK_EFFECT_NAMES = Object.freeze(["plaque"]);
+
 const TEXT_FX_STACK_BLACKLIST_PAIRS = Object.freeze([
   Object.freeze(["rainbow", "gradient"]),
   Object.freeze(["shake", "float"]),
@@ -243,6 +247,7 @@ export {
   TEXT_FX_EFFECT_CLASS_MAP,
   TEXT_FX_EFFECT_KIND_MAP,
   TEXT_FX_EFFECT_NAMES,
+  TEXT_FX_FORMED_BLOCK_EFFECT_NAMES,
   TEXT_FX_INLINE_BLOCK_EFFECT_NAMES,
   TEXT_FX_INTENSITY_MAX,
   TEXT_FX_INTENSITY_MIN,

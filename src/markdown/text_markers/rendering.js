@@ -146,8 +146,11 @@ const build_block_fx_open_html = (effect_name, options = {}) => {
 
   const data_attributes = build_text_fx_data_attributes(options);
   const style_attribute = build_block_fx_style_attribute(options);
+  const form_attribute = options.form
+    ? ` data-text-fx-form="${escape_html(options.form)}"`
+    : "";
 
-  return `<div class="${TEXT_FX_BLOCK_BASE_CLASS} ${text_fx_block_class_for(safe_effect_name)}" data-text-fx="${safe_effect_name}"${data_attributes}${style_attribute}>`;
+  return `<div class="${TEXT_FX_BLOCK_BASE_CLASS} ${text_fx_block_class_for(safe_effect_name)}" data-text-fx="${safe_effect_name}"${form_attribute}${data_attributes}${style_attribute}>`;
 };
 
 const text_fx_nodes_to_html = (nodes = []) => {
