@@ -71,6 +71,20 @@ function line_runs(node, doc) {
   return runs;
 }
 
+// The space after a line break collapses to nothing on the page. Drawn, it
+// would push the whole line aside. Counts the characters to leave out.
+function collapsed_lead(node, run, doc) {
+  const lead = node.nodeValue.slice(run.start, run.end).search(/\S/u);
+
+  if (lead <= 0) return 0;
+
+  const range = doc.createRange();
+  range.setStart(node, run.start);
+  range.setEnd(node, run.start + lead);
+
+  return range.getBoundingClientRect().width > 0 ? 0 : lead;
+}
+
 function font_string(style) {
   return (
     style.font ||
@@ -225,7 +239,7 @@ function draw_native_text({
 
     for (const run of line_runs(node, doc)) {
       const value = display_text(
-        node.nodeValue.slice(run.start, run.end),
+        node.nodeValue.slice(run.start + collapsed_lead(node, run, doc), run.end),
         style,
       );
 
