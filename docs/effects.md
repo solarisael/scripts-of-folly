@@ -32,7 +32,7 @@ She held the shell up to the {{fx:glow+float}}light{{/fx}}.
 Use each name once in a stack. Do not combine `rainbow` with `gradient` or `shake` with `float`.
 The shader applies effects in a fixed order. Reversing a valid stack does not reverse the paint order.
 
-- **Website:** Use the [Folly remark plugin](../src/markdown/remark.js) or the [Markdown tree transform](../src/markdown/text_effects_markdown.js). The browser entry alone does not parse Markdown. The website accepts all 23 text effects, 13 block effects and the controls below.
+- **Website:** Use the [Folly remark plugin](../src/markdown/remark.js) or the [Markdown tree transform](../src/markdown/text_effects_markdown.js). The browser entry alone does not parse Markdown. The website accepts all 23 text effects, 14 block effects and the controls below.
 - **Book:** Use the exact lowercase text names below. Keep each run inside one paragraph. Do not nest markers. Do not use blocks, aliases, color values or numeric controls. The [chapter compiler](../crates/folly-compiler/src/compile.rs) and [material rules](../crates/folly-core/src/lib.rs) reject invalid runs.
 - **Book only:** Use `!fact` for a discovery and `?fact` for a condition. For example, `{{fx:whisper?letter}}Are you there?{{/fx}}` starts as plain text. `{{fx:plain?letter}}Dear me,{{/fx}}` starts hidden. See [The letter](../examples/book/letter.md) for the discovery.
 
@@ -181,6 +181,7 @@ These blocks format your content. They do not create game state or controls.
 | `admin_trace` | Dim monospace text against a dark background. |
 | `party_roster` | Outlined rows without bullets for names and roles. |
 | `map_ping` | A pool of light at the lower center for a location. |
+| `plaque` | Words carved into worn stone. A host can light the stone with its own shader. |
 
 Only `combat_feed` can join an inline text stack:
 
