@@ -48,6 +48,7 @@ const is_block_descriptor = (descriptor) => {
 const marker_wrapper_tags = (descriptor, is_block_effect) => {
   if (is_block_effect) {
     const opening_html = build_block_fx_open_html(descriptor.effect_names[0], {
+      form: descriptor.form,
       visual_intensity: descriptor.visual_intensity,
       motion_intensity: descriptor.motion_intensity,
       speed_intensity: descriptor.speed_intensity,

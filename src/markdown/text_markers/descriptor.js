@@ -1,6 +1,7 @@
 import {
   TEXT_FX_TEXT_EFFECT_NAMES,
   TEXT_FX_BLOCK_EFFECT_NAMES,
+  TEXT_FX_FORMED_BLOCK_EFFECT_NAMES,
   TEXT_FX_INLINE_BLOCK_EFFECT_NAMES,
   TEXT_FX_COLOR_CAPABLE_EFFECT_NAMES,
   normalize_text_fx_name,
@@ -159,6 +160,15 @@ const parse_sequence_descriptor = (raw_descriptor, { warn, warning_cache } = {})
   };
 };
 
+const block_form_regex = /^[a-z][a-z0-9_-]*$/;
+
+// The word right after the name: `plaque:remnant:1.2` has the form "remnant".
+const read_block_form = ([effect_name], segment = "") =>
+  TEXT_FX_FORMED_BLOCK_EFFECT_NAMES.includes(effect_name) &&
+  block_form_regex.test(segment)
+    ? segment
+    : null;
+
 // `options.warn` hears why a sequence stays as text. A stack reports its own
 // repairs through emit_sanitization_warning.
 const parse_marker_effect_descriptor = (raw_descriptor, options) => {
@@ -193,8 +203,9 @@ const parse_marker_effect_descriptor = (raw_descriptor, options) => {
     return null;
   }
 
+  const form = read_block_form(stack.effect_names, segments[1]);
   const values = classify_marker_value_segments(
-    segments.slice(1),
+    segments.slice(form ? 2 : 1),
     stack.warning_reasons,
     "",
   );
@@ -206,6 +217,7 @@ const parse_marker_effect_descriptor = (raw_descriptor, options) => {
   return {
     effect_names: stack.effect_names,
     effect_settings: stack.effect_settings,
+    form,
     visual_intensity: values.visual_intensity,
     motion_intensity: values.motion_intensity,
     speed_intensity: values.speed_intensity,

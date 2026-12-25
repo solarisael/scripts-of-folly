@@ -183,6 +183,9 @@ These blocks format your content. They do not create game state or controls.
 | `map_ping` | A pool of light at the lower center for a location. |
 | `plaque` | Words carved into worn stone. A host can light the stone with its own shader. |
 
+`plaque` can take one word after its name, before any numbers: `{{fx:plaque:remnant:1.2}}`.
+Folly writes the word to `data-text-fx-form` and gives it no meaning. The host decides what each form looks like.
+
 Only `combat_feed` can join an inline text stack:
 
 ```md
