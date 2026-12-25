@@ -41,6 +41,7 @@ const TEXT_FX_BLOCK_EFFECT_NAMES = Object.freeze([
   "admin_trace",
   "party_roster",
   "map_ping",
+  "plaque",
 ]);
 
 const TEXT_FX_INLINE_BLOCK_EFFECT_NAMES = Object.freeze(["combat_feed"]);

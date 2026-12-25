@@ -77,6 +77,7 @@ function make_panel_capture(element) {
 // `ignore_mutation(record)` lets an editor exclude nonvisual UI mutations.
 export { gpu_lifecycle } from "./admission.js";
 export { shared_gpu } from "./shared.js";
+export { capture_text } from "./text_capture.js";
 export { open_webgpu, webgpu_init_options, within as within_gpu_limit } from "./open_gpu.js";
 export function install_gpu_effects({
   root = document,
