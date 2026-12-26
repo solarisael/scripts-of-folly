@@ -61,6 +61,13 @@ export const TERMINAL_SHADER = {
   shader: "src/terminal/terminal_shader.js",
 };
 
+export const PLAYBOOK_SHADERS = ["plaque"].map((name) => ({
+  source: `src/playbooks/${name}/${name}.wgsl`,
+  name,
+  shader: `src/playbooks/${name}/wgsl.generated.js`,
+  glsl: `src/playbooks/${name}/glsl.generated.js`,
+}));
+
 const SHADERS = [
   ...TEXT_SHADERS,
   {
@@ -76,6 +83,7 @@ const SHADERS = [
     glsl: "src/scene/glsl.generated.js",
   },
   TERMINAL_SHADER,
+  ...PLAYBOOK_SHADERS,
 ];
 
 const run_naga = async (input, output, entry_point) => {

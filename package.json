@@ -4,6 +4,7 @@
   "type": "module",
   "repository": "https://github.com/solarisael/scripts-of-folly",
   "scripts": {
+    "check:playbook-shaders": "bun scripts/check_shader.js playbooks",
     "check:terminal-shader": "bun scripts/check_shader.js terminal",
     "check:text-shader": "bun scripts/check_shader.js text",
     "glsl:build": "bun scripts/build_glsl.js",
@@ -13,7 +14,7 @@
     "book:build": "bun scripts/build_book.js",
     "book:check": "bun scripts/check_book.js",
     "lint": "sg scan src && sg test",
-    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/wgsl.js vision/wgsl.js terminal/terminal.wgsl",
+    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/wgsl.js vision/wgsl.js terminal/terminal.wgsl playbooks/plaque/plaque.wgsl",
     "test": "bun test"
   },
   "dependencies": {
@@ -44,6 +45,9 @@
     "./webgl2": "./src/webgl2/index.js",
     "./webgl2/shader-module": "./src/webgl2/shader_module.js",
     "./terminal": "./src/terminal/runtime.js",
+    "./playbooks/plaque": "./src/playbooks/plaque/index.js",
+    "./playbooks/plaque/forms": "./src/playbooks/plaque/forms.js",
+    "./playbooks/plaque/styles.css": "./src/playbooks/plaque/styles.css",
     "./window": "./src/window/index.js",
     "./window/styles.css": "./src/window/styles.css",
     "./markdown": "./src/markdown/text_effects_markdown.js",

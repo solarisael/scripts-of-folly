@@ -66,7 +66,7 @@ export async function open_painting({
 
     if (restyled) {
       restyled = false;
-      Object.assign(uniforms, read_appearance(panel, definition.name));
+      Object.assign(uniforms, read_appearance(host, panel, definition.name));
     }
 
     const still = reduced_motion.matches;
@@ -106,7 +106,7 @@ export async function open_painting({
     });
     stay();
 
-    Object.assign(uniforms, read_appearance(panel, definition.name));
+    Object.assign(uniforms, read_appearance(host, panel, definition.name));
     // Motion can give its uniforms a first value. What Folly measures wins.
     motion = definition.motion?.(canvas, uniforms, wake) ?? NO_MOTION;
     fit();

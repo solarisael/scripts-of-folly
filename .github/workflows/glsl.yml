@@ -31,7 +31,7 @@ jobs:
         run: bun run lint
       - name: Check WGSL modules for bindings
         run: bun run wgsl:check
-      - name: Validate text and terminal shaders with software Vulkan
+      - name: Validate text, terminal and playbook shaders with software Vulkan
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers
@@ -39,6 +39,7 @@ jobs:
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           bun run check:text-shader
           bun run check:terminal-shader
+          bun run check:playbook-shaders
       - name: Test the compiler and reader
         run: cargo test --locked --workspace
       - name: Cache wasm-bindgen

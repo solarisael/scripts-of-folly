@@ -35,8 +35,8 @@ const TEXT_FX_BLOCK_EFFECT_NAMES = Object.freeze([
 
 const TEXT_FX_INLINE_BLOCK_EFFECT_NAMES = Object.freeze(["combat_feed"]);
 
-// Blocks that take a named form, as in `plaque:remnant`. The host owns the
-// forms; Folly only carries the word.
+// Blocks that take a named form, as in `plaque:remnant`. The marker carries any
+// word; the playbook of the block knows its forms.
 const TEXT_FX_FORMED_BLOCK_EFFECT_NAMES = Object.freeze(["plaque"]);
 
 text_conflicts.forEach(Object.freeze);

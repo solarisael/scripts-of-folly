@@ -35,11 +35,11 @@ export function measure_window(host, canvas) {
 
 // A page sets the look with CSS. Without any, the reader's own preferences
 // decide. The accent can follow the ink, so read it while the ink is native.
-export function read_appearance(panel, name) {
+export function read_appearance(host, panel, name) {
   const view = panel.ownerDocument.defaultView;
   const matches = (query) => view.matchMedia(query).matches;
 
-  return with_native_ink(panel, () => {
+  return with_native_ink(host, () => {
     const style = view.getComputedStyle(panel);
     const dark = matches("(prefers-color-scheme: dark)") ? 1 : 0;
     const motion =

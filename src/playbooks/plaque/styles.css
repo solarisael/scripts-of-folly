@@ -1,0 +1,66 @@
+/* The slab without its shader, and the room that the shader needs: it knows the
+   2.75rem above and below the words as 44 CSS pixels. */
+.sol__block_fx_plaque {
+  --plaque_side: clamp(1.5rem, 6vw, 4rem);
+
+  box-sizing: border-box;
+  width: fit-content;
+  min-width: min(100%, 26rem);
+  max-width: 100%;
+  margin-inline: auto;
+  padding: calc(2.75rem + var(--plaque_room_top, 0px))
+    calc(var(--plaque_side) + var(--plaque_room_right, 0px))
+    calc(2.75rem + var(--plaque_room_bottom, 0px))
+    calc(var(--plaque_side) + var(--plaque_room_left, 0px));
+  border: 0;
+  border-radius: 0.2rem;
+  background: #c9c4ba;
+  box-shadow: none;
+  color: #1d1a16;
+  font-family: var(--folly_plaque_font, inherit);
+  font-size: var(--folly_plaque_size, 1.6em);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.35;
+  text-align: center;
+  text-shadow: none;
+  text-wrap: balance;
+}
+
+.sol__block_fx_plaque > :not(canvas) {
+  max-width: none;
+  color: inherit;
+  font: inherit;
+  text-wrap: inherit;
+}
+
+/* Two short passages stand as two lines of one inscription. The canvas of the
+   window can be the first child. */
+.sol__block_fx_plaque > :first-child,
+.sol__block_fx_plaque > .folly-window-canvas + *,
+.sol__block_fx_plaque > :last-child {
+  margin-block: 0;
+}
+
+/* The panel is the window itself, or stands inside it. The slab is as large as
+   the window, so a window around the panel fits it closely. */
+[data-folly-window="plaque"] {
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+}
+
+[data-folly-window="plaque"] > .sol__block_fx_plaque {
+  margin: 0;
+}
+[data-folly-window="plaque"][data-folly-window-state="live"].sol__block_fx_plaque,
+[data-folly-window="plaque"][data-folly-window-state="live"] > .sol__block_fx_plaque {
+  background: none;
+}
+
+/* The stone shows the letters. They stay real text, and hide only while the
+   shader draws them. */
+[data-folly-window="plaque"][data-folly-window-state="live"]:not([data-folly-capture]).sol__block_fx_plaque,
+[data-folly-window="plaque"][data-folly-window-state="live"]:not([data-folly-capture]) > .sol__block_fx_plaque {
+  color: transparent;
+}

@@ -181,10 +181,10 @@ These blocks format your content. They do not create game state or controls.
 | `admin_trace` | Dim monospace text against a dark background. |
 | `party_roster` | Outlined rows without bullets for names and roles. |
 | `map_ping` | A pool of light at the lower center for a location. |
-| `plaque` | Words carved into worn stone. A host can light the stone with its own shader. |
+| `plaque` | Words carved into worn marble. Its [playbook](../src/playbooks/plaque/README.md) lights the stone. |
 
 `plaque` can take one word after its name, before any numbers: `{{fx:plaque:remnant:1.2}}`.
-Folly writes the word to `data-text-fx-form` and gives it no meaning. The host decides what each form looks like.
+Folly writes the word to `data-text-fx-form`. The playbook decides what each form looks like and warns about a word it does not know.
 
 Only `combat_feed` can join an inline text stack:
 

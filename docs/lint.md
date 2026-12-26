@@ -21,6 +21,7 @@ Run `bun run glsl:build` to regenerate them after a shader change.
 ```sh
 bun run check:text-shader
 bun run check:terminal-shader
+bun run check:playbook-shaders
 cargo test --locked --workspace
 bun run book:build
 CHROME_PATH="$(command -v google-chrome)" bun run book:check

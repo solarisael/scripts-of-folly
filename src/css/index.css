@@ -7,6 +7,8 @@
 @import "../terminal/styles.css";
 @import "../pretext/styles.css";
 @import "../vision/styles.css";
+@import "../window/styles.css";
+@import "../playbooks/plaque/styles.css";
 
 @media (prefers-reduced-motion: reduce) {
   .sol__text_fx,

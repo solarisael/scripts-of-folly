@@ -6,7 +6,7 @@ A window draws a scene behind the words of one element: a stone, a pane of glass
 The words stay in the page. They show whenever the scene does not.
 
 ```js
-import "scripts-of-folly/window/styles.css";
+import "scripts-of-folly/styles.css"; // or only "scripts-of-folly/window/styles.css"
 import { letters, open_window } from "scripts-of-folly/window";
 
 const slab = {
@@ -17,6 +17,8 @@ const slab = {
 };
 const opened = open_window(element, slab);
 ```
+
+The [plaque](../src/playbooks/plaque/README.md) is a complete window to copy.
 
 `open_window` returns at once. The window opens when the element comes near the screen.
 Call `dispose()` before you remove the element.
@@ -101,6 +103,7 @@ A window that draws the words itself hides the native ones. Hide them only while
 `motion` runs once for each opening. It returns `{ step(seconds), dispose() }`.
 Folly calls `step` once for each frame, before the first layer draws. Change the fields of `win` there.
 Return true while something still moves.
+`pointer_light` from `scripts-of-folly/window` is a ready one: `win.light` follows the pointer.
 
 A `still` window draws nothing after `step` returns false. Call `wake()` to start it again, for example from a pointer event.
 A window without `still` always moves. With reduced motion, no window moves and `step` does not run.

@@ -4,6 +4,7 @@ import { is_internal_node } from "../gpu/targets.js";
 import { scene_for } from "../scene/index.js";
 import { open_painting } from "./painting.js";
 
+export { pointer_light } from "./light.js";
 export { letters } from "./pictures.js";
 
 // How long a window keeps its GPU resources after it leaves the screen.
