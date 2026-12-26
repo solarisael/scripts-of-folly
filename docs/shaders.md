@@ -3,9 +3,9 @@
 [Manual](README.md) · [Effect catalogue](effects.md) · [Rendering](rendering.md) · [Performance checks](performance.md)
 
 Edit the WGSL source, not the generated modules. Start in [the program assembler](../src/gpu/wgsl.js).
-It defines the paint order, the bindings and the short effects. The [effect modules](../src/gpu/effects/) define the longer treatments.
+It defines the bindings and the short effects. The [effect modules](../src/gpu/effects/) define the longer treatments.
 For example, change the speed of a breath in [Whisper](../src/gpu/effects/whisper.wgsl.js).
-Change the order of Whisper and Veil in `FRAGMENT`, not in the author's marker.
+Change the order of Whisper and Veil in the [paint order](../src/gpu/paint_order.js), not in the author's marker.
 
 ## How Folly selects a program
 
@@ -34,13 +34,15 @@ The [book material rules](../crates/folly-core/src/lib.rs) exclude banked water 
 
 ## How the stages fit together
 
-At build time, `ink_program(key)` walks `MOTION` and `FRAGMENT` in source order.
-It keeps the shared strings and every stage with a matching key. `general` keeps all stages.
-Each stage supplies the WGSL parts it needs. A `Set` includes each shared part once.
-The assembler rejects a key without a stage. `water` and `transition` have separate entry points in the assembler.
+The [paint order](../src/gpu/paint_order.js) lists every stage by name: `MOTION_ORDER`, then `PAINT_ORDER`. No other file decides the order.
+At build time, `ink_program(key)` walks both lists. It keeps the shared stages and every stage of a matching effect. `general` keeps all stages.
+Each stage supplies the WGSL parts it needs. A program includes each part once.
+The assembler rejects a key without a stage, a stage that the lists do not name, and a name without a stage.
+`water` and `transition` have separate entry points in the assembler.
 
-A stage name can occur more than once. For example, Glitch moves the sample coordinates and later adds two displaced colors.
-Rift lays down pigment and later changes the letter color. Drown bends the sample coordinates before the ink lookup and shades the result later.
+An effect can have more than one stage. For example, Glitch moves the sample coordinates and later adds two displaced colors.
+Rift lays down pigment in `rift:plume` and changes the letter color in `rift:core`. Chroma paints between them.
+Drown bends the sample coordinates in `drown:motion`, before the ink lookup, and shades the result later.
 Keep both parts when you change one of these effects.
 
 ### Inputs
@@ -75,28 +77,22 @@ This includes pure black. Rift also checks its override flag before it replaces 
 5. The enabled stages add layers behind the letters or change the core. Blur replaces the core mask. It does not blur every layer.
 6. The shader multiplies the core mask by the core multiplier. Flicker can dim that result. The shader puts the core over the background. A panel can add light after this step.
 
-The motion order is Wiggle, Float, Shake, Glitch, then Sigil Pulse.
-After the Drown coordinate change and the glyph lookup, the fragment order is:
-
-```text
-shadow → rift pigment → glow → neon → chroma → rift contrast
-→ gradient → rainbow → blur → aura → etch → whisper → sigil_pulse
-→ veil → cadence_oracular → drown → glitch edges → flicker → core over → panel
-```
-
 For example, Flicker dims the letters but does not turn off a Glow behind them.
 A later stage that replaces the core color can cover an earlier tint.
 
 ### Shared math
 
-[Ink helpers](../src/gpu/ink.wgsl.js) keep geometry, coverage and color separate.
+Maths that reads no binding lives in [src/core/](../src/core/) as plain `.wgsl` modules. A shader takes it with a WGSL `import`, and the build leaves out what it does not use.
+Text programs, Vision and Terminal can all import it. A change there can move every shader that imports it, so compare the pictures of all of them.
+Share a function only when its body is the same. A shared name proves nothing.
+[Ink helpers](../src/gpu/ink.wgsl.js) read the bindings of a text program. They keep geometry, coverage and color separate.
 
 - **Distance:** `uv` runs from 0 to 1. `css_to_uv()` divides a CSS offset by the capture size. Multiply an offset in em by `surface.z` first. This keeps a ring proportional to the type.
 - **Coverage:** `soft_mask()` converts the requested radius to CSS pixels. It interpolates between the neighboring [blur radii](../src/gpu/blur_levels.js): 0, 2, 5, 12 and 28. Radius 0 reads sharp alpha. A request beyond 28 uses the widest mask. A sample outside the capture returns zero.
-- **Compositing:** `over()` uses straight RGB. For source alpha `a` and lower alpha `b`, the result has alpha `A = a + b * (1 - a)`. The RGB result is `(source * a + lower * b * (1 - a)) / max(A, 0.00001)`. The function clamps both input alphas.
+- **Compositing:** `over_straight()` uses straight RGB, not premultiplied. For source alpha `a` and lower alpha `b`, the result has alpha `A = a + b * (1 - a)`. The RGB result is `(source * a + lower * b * (1 - a)) / max(A, 0.00001)`. The function clamps both input alphas.
 - **Texture:** `ink_simplex()` evaluates four corners of a 3D simplex. An integer hash selects a gradient at each corner. `ink_fbm()` combines three samples at frequencies 1, 2 and 4, with weights 1, 0.5 and 0.25. It divides by 1.75. The third coordinate can move the field through time.
 - **Stable variation:** `hash21()` rounds the input to a 1/64 grid and uses an integer PCG hash. A sine hash can turn a small rounding difference between WebGPU and WebGL2 into a different phase.
-- **Page contrast:** Many effects estimate a dark page from light ink. They use `smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)))`. They do not sample the page background.
+- **Page contrast:** Many effects estimate a dark page from light ink with `dark_page(base.rgb)`. They do not sample the page background.
 
 The [frame loop](../src/gpu/frame_loop.js) supplies time in seconds. Reduced motion sets it to zero.
 The [runtime](../src/gpu/runtime.js) treats Blur, Chroma, Gradient, Rainbow and the panel as static. A moving stage makes a mixed stack move.
@@ -259,7 +255,7 @@ bun install --frozen-lockfile
 cargo install naga-cli --version 30.0.1
 ```
 
-After a change to a text stage, a shared helper, a binding or the manifest, run:
+After a change to a text stage, a shared module, the paint order, a binding or the manifest, run:
 
 ```sh
 bun run wgsl:check
@@ -269,10 +265,10 @@ bun run check:text-shader
 ```
 
 - [The WGSL source check](../scripts/check_wgsl_purity.js) keeps bindings in entry modules, not helper strings.
-- [The generator](../scripts/build_glsl.js) assembles each key. [Preparation](../scripts/prepared_shader.js) runs `prepareShader()` from `@vgpu/wgsl/prepare` at build time. vgpu 0.6 receives a frozen `ShaderSource` v2. The page does not load the WGSL parser.
-- Naga translates `vs_main` and `fs_main` to GLSL ES 3.00 for WebGL2. The generator also processes Scene and Vision.
+- [The generator](../scripts/build_glsl.js) assembles each key. [The resolver](../scripts/resolve_wgsl.js) replaces the imports. It names modules by their path in the repository, so the output is the same in every checkout. [Preparation](../scripts/prepared_shader.js) runs `prepareShader()` from `@vgpu/wgsl/prepare` at build time. vgpu 0.6 receives a frozen `ShaderSource` v2. The page does not load the WGSL parser.
+- Naga translates `vs_main` and `fs_main` to GLSL ES 3.00 for WebGL2. The generator also processes Scene, Vision and Terminal. Terminal reads a storage buffer, so it has no GLSL.
 - `glsl:check` compares fresh output with the repository files. It reports missing or stale files without updating them.
-- [The text validation script](../scripts/check_text_shader.js) runs `vgpu check --require-validation` for each text program. It needs a WebGPU device.
+- [The validation script](../scripts/check_shader.js) runs `vgpu check --require-validation` for each text program. It needs a WebGPU device.
 
 Commit each changed `wgsl.generated.js` and `glsl.generated.js` pair with the source.
 The `general` pair lives in `src/gpu/`. Each other key has its own directory there.
@@ -309,9 +305,10 @@ For a picture comparison on both backends or a Whisper startup comparison, use t
 The terminal does not use the text manifest. After you edit [terminal.wgsl](../src/terminal/terminal.wgsl), run:
 
 ```sh
-bun run build:terminal-shader
+bun run glsl:build
+bun run glsl:check
 bun run check:terminal-shader
 ```
 
-Both commands require a WebGPU device. The [terminal generator](../scripts/build_terminal_shader.js) resolves shader imports and prepares [terminal_shader.js](../src/terminal/terminal_shader.js).
-Commit that generated file with the source. The check reports drift without rewriting it.
+The generator writes [terminal_shader.js](../src/terminal/terminal_shader.js) with the other shaders. Commit it with the source.
+`check:terminal-shader` validates the resolved WGSL and needs a WebGPU device.

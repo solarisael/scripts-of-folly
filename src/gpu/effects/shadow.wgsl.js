@@ -17,7 +17,7 @@ fn shadow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let motion = settings[shadow_slot].y;
   let speed = max(settings[shadow_slot].z, 0.001);
   let em = surface.z;
-  let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+  let dark_page = dark_page(base.rgb);
 
   // The lantern swings on its own clock, so neighbouring shadows drift apart.
   let sway_phase = hash21(vec2f(surface.x, surface.y));
@@ -42,9 +42,9 @@ fn shadow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let tint = mix(paper_tint, ghost_tint, dark_page);
   let weights = mix(vec3f(0.5, 0.3, 0.15), vec3f(0.55, 0.45, 0.3), dark_page) * intensity;
 
-  out.behind = over(out.behind, tint, far * weights.z);
-  out.behind = over(out.behind, tint, middle * weights.y);
-  out.behind = over(out.behind, tint, near * weights.x);
+  out.behind = over_straight(out.behind, tint, far * weights.z);
+  out.behind = over_straight(out.behind, tint, middle * weights.y);
+  out.behind = over_straight(out.behind, tint, near * weights.x);
   return out;
 }
 `;

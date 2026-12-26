@@ -29,18 +29,18 @@ fn etch_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   // The upper-left wall faces away from the light and the lower-right wall faces into it.
   let near_step = css_to_uv(light_dir * (0.035 * em * intensity));
   let far_step = near_step * 2.0;
-  let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, etch_luma));
+  let dark_page = dark_page(base.rgb);
   let band_gain = clamp(0.55 + 0.45 * intensity, 0.5, 1.5);
   let shadow_alpha = min(0.6 * band_gain, 0.9);
   // A light glyph swallows a dim glint, so dark pages light the lower-right wall harder.
   let light_alpha = min(mix(0.5, 0.75, dark_page) * band_gain, 0.9);
 
   let dust = soft_mask(uv, css_to_uv(vec2f(em * 0.16)));
-  out.behind = over(out.behind, base.rgb, dust * 0.12);
-  out.behind = over(out.behind, etch_near_black, etch_band(uv, -far_step, center) * shadow_alpha * 0.5);
-  out.behind = over(out.behind, etch_warm_white, etch_band(uv, far_step, center) * light_alpha * 0.5);
-  out.behind = over(out.behind, etch_near_black, etch_band(uv, -near_step, center) * shadow_alpha);
-  out.behind = over(out.behind, etch_warm_white, etch_band(uv, near_step, center) * light_alpha);
+  out.behind = over_straight(out.behind, base.rgb, dust * 0.12);
+  out.behind = over_straight(out.behind, etch_near_black, etch_band(uv, -far_step, center) * shadow_alpha * 0.5);
+  out.behind = over_straight(out.behind, etch_warm_white, etch_band(uv, far_step, center) * light_alpha * 0.5);
+  out.behind = over_straight(out.behind, etch_near_black, etch_band(uv, -near_step, center) * shadow_alpha);
+  out.behind = over_straight(out.behind, etch_warm_white, etch_band(uv, near_step, center) * light_alpha);
 
   let base_luma = dot(base.rgb, etch_luma);
   let on_paper = mix(vec3f(base_luma), base.rgb, 0.82) * 0.86;

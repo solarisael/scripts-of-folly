@@ -13,7 +13,7 @@ fn glow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let motion = settings[glow_slot].y;
   let tempo = time * settings[glow_slot].z;
   let em = css_to_uv(vec2f(surface.z, surface.z));
-  let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+  let dark_page = dark_page(base.rgb);
 
   // Two phrases on one page share the clock, so each takes its own phase from its size.
   let seed = hash21(vec2f(surface.x, surface.y));
@@ -39,9 +39,9 @@ fn glow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let flame_field = ink_fbm(vec3f(uv.x * 2.6 - tempo * 0.05, uv.y * 0.5, tempo * 0.07 + seed * 17.0));
   let flame = clamp(1.0 + 0.45 * motion * flame_field, 0.4, 1.6);
 
-  out.behind = over(out.behind, outer_color, outer * 0.3 * intensity * breath * flame);
-  out.behind = over(out.behind, outer_color, middle * mix(0.4, 0.36, dark_page) * intensity * mix(1.0, flame, 0.7));
-  out.behind = over(out.behind, core_color, core * 0.5 * intensity * mix(1.0, flame, 0.35));
+  out.behind = over_straight(out.behind, outer_color, outer * 0.3 * intensity * breath * flame);
+  out.behind = over_straight(out.behind, outer_color, middle * mix(0.4, 0.36, dark_page) * intensity * mix(1.0, flame, 0.7));
+  out.behind = over_straight(out.behind, core_color, core * 0.5 * intensity * mix(1.0, flame, 0.35));
   return out;
 }
 `;

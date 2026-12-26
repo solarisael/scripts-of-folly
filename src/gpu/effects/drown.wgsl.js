@@ -47,10 +47,6 @@ fn drown_refract(uv: vec2f, bend: vec2f, state: DrownState) -> vec2f {
   return uv - css_to_uv((held + vec2f(0.0, sink)) * surface.z);
 }
 
-fn drown_dark_page() -> f32 {
-  return smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
-}
-
 fn drown_near(uv: vec2f) -> f32 {
   return smoothstep(0.02, 0.25, soft_mask(uv, css_to_uv(vec2f(0.4 * surface.z))));
 }
@@ -60,7 +56,7 @@ fn drown_ink(uv: vec2f, ink: Ink, state: DrownState, near: f32, fleck: f32, cres
   let intensity = state.intensity;
   let motion = state.motion;
   let depth = min(intensity, 1.5);
-  let dark_page = drown_dark_page();
+  let dark_page = dark_page(base.rgb);
   let sink = state.sink;
 
   // Uncolored water follows the page ink: black on light pages, white on dark pages.
@@ -76,12 +72,12 @@ fn drown_ink(uv: vec2f, ink: Ink, state: DrownState, near: f32, fleck: f32, cres
   let blur_em = (0.03 * intensity + 0.01) * (1.0 + 0.35 * sink);
   let haze = soft_mask(uv, css_to_uv(vec2f(blur_em * surface.z)));
   let deep = mix(out.core_color, water, clamp(steep * 1.6, 0.0, 0.9));
-  out.behind = over(out.behind, deep, haze * 0.6 * depth);
+  out.behind = over_straight(out.behind, deep, haze * 0.6 * depth);
 
   // Ring crests catch the light, but only within reach of the words.
   if (near * state.live > 0.0) {
     let glint = mix(water, mix(water, vec3f(1.0), 0.55), dark_page);
-    out.behind = over(out.behind, glint, crest * near * 0.15 * state.live);
+    out.behind = over_straight(out.behind, glint, crest * near * 0.15 * state.live);
   }
 
   let caustic_color = mix(river, vec3f(0.86, 0.97, 1.0), authored);
@@ -89,7 +85,7 @@ fn drown_ink(uv: vec2f, ink: Ink, state: DrownState, near: f32, fleck: f32, cres
 
   if (ink.glyph_alpha > 0.0) {
     shimmer = fleck * ink.glyph_alpha * mix(0.12, 0.3, dark_page) * min(intensity, 2.0) * (0.5 + 0.5 * min(motion, 1.5));
-    out.behind = over(out.behind, caustic_color, shimmer);
+    out.behind = over_straight(out.behind, caustic_color, shimmer);
   }
 
   // Light ink barely moves toward pale light, so dark pages lift it harder; paper keeps ink as ink.
@@ -244,10 +240,10 @@ fn drown_single(uv: vec2f, time: f32) -> Ink {
 
   if (tap_crest > 0.0) {
     // Color the strokes too: adding pale light alone reads as nothing on white ink.
-    let glint = mix(vec3f(0.02, 0.37, 0.49), vec3f(0.19, 0.72, 0.96), drown_dark_page());
+    let glint = mix(vec3f(0.02, 0.37, 0.49), vec3f(0.19, 0.72, 0.96), dark_page(base.rgb));
 
     if (near > 0.0) {
-      ink.behind = over(ink.behind, glint, tap_crest * near * 0.38);
+      ink.behind = over_straight(ink.behind, glint, tap_crest * near * 0.38);
     }
 
     ink.core_color = mix(ink.core_color, glint, tap_crest * 0.72);

@@ -21,7 +21,7 @@ fn cadence_oracular_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let em = css_to_uv(vec2f(surface.z));
   let css = uv * surface.xy;
   let phrase_width = max(surface.x - 2.0 * cadence_oracular_padding, 1.0);
-  let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+  let dark_page = dark_page(base.rgb);
 
   // Low motion fades the beam into one even lamplight; 0.2 is nearly still.
   let contrast = smoothstep(0.1, 1.0, motion);
@@ -50,20 +50,20 @@ fn cadence_oracular_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
       let smoke = ink_fbm(vec3f(smoke_point.x * 1.1 + sway, (smoke_point.y + drift) * 0.45, drift * 0.4));
       let wisps = smoothstep(-0.15, 0.55, smoke);
       let haze_color = mix(base.rgb, accent, 0.55);
-      out.behind = over(out.behind, haze_color, 0.10 * intensity * wisps * source * rising * thinning);
+      out.behind = over_straight(out.behind, haze_color, 0.10 * intensity * wisps * source * rising * thinning);
     }
   }
 
   // The lamp pools a little wider than the halo where it passes.
-  out.behind = over(out.behind, accent, soft_mask(uv, em * 0.75) * 0.16 * beam * intensity);
+  out.behind = over_straight(out.behind, accent, soft_mask(uv, em * 0.75) * 0.16 * beam * intensity);
 
   let halo = soft_mask(uv, em * 0.32);
-  out.behind = over(out.behind, accent, halo * lamp_level * intensity);
+  out.behind = over_straight(out.behind, accent, halo * lamp_level * intensity);
 
   // The inscription's weight: a stone shadow on paper, a faint glow on dark.
   let weight = soft_mask(uv - vec2f(0.0, em.y * 0.04), em * 0.1);
   let weight_color = mix(base.rgb * 0.45, accent, dark_page);
-  out.behind = over(out.behind, weight_color, weight * mix(0.18, 0.12, dark_page));
+  out.behind = over_straight(out.behind, weight_color, weight * mix(0.18, 0.12, dark_page));
 
   let lamp_white = mix(accent, vec3f(1.0), 0.5);
   out.core_color = mix(out.core_color, lamp_white, 0.2 * beam * min(intensity, 1.5));

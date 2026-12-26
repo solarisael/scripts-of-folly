@@ -9,7 +9,7 @@ const freeze = (value) => {
 
 export default /* @__PURE__ */ freeze({
   "version": 2,
-  "wgsl": "\nstruct Plane {\n  frame: vec4f,\n  rect: vec4f,\n  effect: vec4f,\n};\n@group(0) @binding(0) var<uniform> plane: Plane;\n@group(0) @binding(1) var backdrop: texture_2d<f32>;\n@group(0) @binding(2) var image: texture_2d<f32>;\n@group(0) @binding(3) var image_sampler: sampler;\nstruct Vertex {\n  @builtin(position) position: vec4f,\n  @location(0) uv: vec2f,\n};\n@vertex fn vs_main(@builtin(vertex_index) index: u32) -> Vertex {\n  let x = f32((index << 1u) & 2u);\n  let y = f32(index & 2u);\n  var out: Vertex;\n  out.position = vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);\n  out.uv = vec2f(x, y);\n  return out;\n}\nfn read_backdrop(uv: vec2f) -> vec4f {\n  let half_pixel = 0.5 / vec2f(textureDimensions(backdrop));\n  return textureSampleLevel(backdrop, image_sampler, clamp(uv, half_pixel, 1.0 - half_pixel), 0.0);\n}\nfn filtered(uv: vec2f) -> vec4f {\n  var sum = vec4f(0.0);\n  var weight_sum = 0.0;\n  let direction = plane.effect.yz / plane.frame.xy;\n  for (var index = -4; index <= 4; index += 1) {\n    let distance = f32(index);\n    let weight = exp(-distance * distance / 8.0);\n    sum += read_backdrop(uv + direction * distance * plane.frame.w / 4.0) * weight;\n    weight_sum += weight;\n  }\n  return sum / weight_sum;\n}\n@fragment fn fs_main(in: Vertex) -> @location(0) vec4f {\n  let mode = plane.frame.z;\n  var background = read_backdrop(in.uv);\n  if (mode > 1.5 && mode < 2.5) {\n    background = textureSampleLevel(image, image_sampler, in.uv, 0.0);\n  }\n  if (mode > 2.5 && mode < 3.5) { return background; }\n  if (mode > 0.5 && mode < 1.5) { return filtered(in.uv); }\n  let point = in.uv * plane.frame.xy;\n  let local = (point - plane.rect.xy) / plane.rect.zw;\n  if (any(local < vec2f(0.0)) || any(local >= vec2f(1.0))) { return background; }\n  if (mode > 5.5) {\n    let masks = textureSampleLevel(image, image_sampler, local, 0.0).rgb;\n    let halo = pow(masks.g, 1.6) * 0.9 + pow(masks.b, 1.4) * 0.45;\n    let alpha = clamp(masks.r + halo * (1.0 - masks.r), 0.0, 1.0);\n    let color = mix(vec3f(0.16, 0.88, 0.76), vec3f(0.91, 1.0, 0.96), masks.r);\n    let foreground = vec4f(color * alpha, alpha) * plane.effect.x;\n    return foreground + background * (1.0 - foreground.a);\n  }\n  let edge = sin(local.x * 3.14159265) * sin(local.y * 3.14159265);\n  if (mode > 3.5 && mode < 4.5) {\n    let ripple = vec2f(sin(local.y * 18.0), sin(local.x * 12.0)) * edge;\n    let refracted = read_backdrop(in.uv + ripple * plane.frame.w * 0.5 / plane.frame.xy);\n    return mix(background, refracted, plane.effect.x);\n  }\n  if (mode > 4.5) {\n    let offset = vec2f(plane.frame.w * edge / plane.frame.x, 0.0);\n    let red = read_backdrop(in.uv + offset);\n    let blue = read_backdrop(in.uv - offset);\n    let separated = vec4f(red.r, background.g, blue.b, max(background.a, max(red.a, blue.a)));\n    return mix(background, separated, plane.effect.x);\n  }\n  if (mode > 1.5) { return mix(background, filtered(in.uv), plane.effect.x); }\n  let foreground = textureSampleLevel(image, image_sampler, local, 0.0) * plane.effect.x;\n  return foreground + background * (1.0 - foreground.a);\n}\n",
+  "wgsl": "struct _vgsl_335c6cad__Plane {\n  frame: vec4f,\n  rect: vec4f,\n  effect: vec4f,\n};\n@group(0) @binding(0) var<uniform> plane: _vgsl_335c6cad__Plane;\n@group(0) @binding(1) var backdrop: texture_2d<f32>;\n@group(0) @binding(2) var image: texture_2d<f32>;\n@group(0) @binding(3) var image_sampler: sampler;\nstruct _vgsl_335c6cad__Vertex {\n  @builtin(position) position: vec4f,\n  @location(0) uv: vec2f,\n};\n@vertex fn vs_main(@builtin(vertex_index) index: u32) -> _vgsl_335c6cad__Vertex {\n  let x = f32((index << 1u) & 2u);\n  let y = f32(index & 2u);\n  var out: _vgsl_335c6cad__Vertex;\n  out.position = vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);\n  out.uv = vec2f(x, y);\n  return out;\n}\nfn _vgsl_335c6cad__read_backdrop(uv: vec2f) -> vec4f {\n  let half_pixel = 0.5 / vec2f(textureDimensions(backdrop));\n  return textureSampleLevel(backdrop, image_sampler, clamp(uv, half_pixel, 1.0 - half_pixel), 0.0);\n}\nfn _vgsl_335c6cad__filtered(uv: vec2f) -> vec4f {\n  var sum = vec4f(0.0);\n  var weight_sum = 0.0;\n  let direction = plane.effect.yz / plane.frame.xy;\n  for (var index = -4; index <= 4; index += 1) {\n    let distance = f32(index);\n    let weight = exp(-distance * distance / 8.0);\n    sum += _vgsl_335c6cad__read_backdrop(uv + direction * distance * plane.frame.w / 4.0) * weight;\n    weight_sum += weight;\n  }\n  return sum / weight_sum;\n}\n@fragment fn fs_main(in: _vgsl_335c6cad__Vertex) -> @location(0) vec4f {\n  let mode = plane.frame.z;\n  var background = _vgsl_335c6cad__read_backdrop(in.uv);\n  if (mode > 1.5 && mode < 2.5) {\n    background = textureSampleLevel(image, image_sampler, in.uv, 0.0);\n  }\n  if (mode > 2.5 && mode < 3.5) { return background; }\n  if (mode > 0.5 && mode < 1.5) { return _vgsl_335c6cad__filtered(in.uv); }\n  let point = in.uv * plane.frame.xy;\n  let local = (point - plane.rect.xy) / plane.rect.zw;\n  if (any(local < vec2f(0.0)) || any(local >= vec2f(1.0))) { return background; }\n  if (mode > 5.5) {\n    let masks = textureSampleLevel(image, image_sampler, local, 0.0).rgb;\n    let halo = pow(masks.g, 1.6) * 0.9 + pow(masks.b, 1.4) * 0.45;\n    let alpha = clamp(masks.r + halo * (1.0 - masks.r), 0.0, 1.0);\n    let color = mix(vec3f(0.16, 0.88, 0.76), vec3f(0.91, 1.0, 0.96), masks.r);\n    let foreground = vec4f(color * alpha, alpha) * plane.effect.x;\n    return foreground + background * (1.0 - foreground.a);\n  }\n  let edge = sin(local.x * 3.14159265) * sin(local.y * 3.14159265);\n  if (mode > 3.5 && mode < 4.5) {\n    let ripple = vec2f(sin(local.y * 18.0), sin(local.x * 12.0)) * edge;\n    let refracted = _vgsl_335c6cad__read_backdrop(in.uv + ripple * plane.frame.w * 0.5 / plane.frame.xy);\n    return mix(background, refracted, plane.effect.x);\n  }\n  if (mode > 4.5) {\n    let offset = vec2f(plane.frame.w * edge / plane.frame.x, 0.0);\n    let red = _vgsl_335c6cad__read_backdrop(in.uv + offset);\n    let blue = _vgsl_335c6cad__read_backdrop(in.uv - offset);\n    let separated = vec4f(red.r, background.g, blue.b, max(background.a, max(red.a, blue.a)));\n    return mix(background, separated, plane.effect.x);\n  }\n  if (mode > 1.5) { return mix(background, _vgsl_335c6cad__filtered(in.uv), plane.effect.x); }\n  let foreground = textureSampleLevel(image, image_sampler, local, 0.0) * plane.effect.x;\n  return foreground + background * (1.0 - foreground.a);\n}\n",
   "reflection": {
     "bindings": [
       {
@@ -19,14 +19,14 @@ export default /* @__PURE__ */ freeze({
         "mangledName": "plane",
         "type": {
           "kind": "identifier",
-          "name": "Plane",
-          "mangledName": "_vgsl_335c6cad__Plane"
+          "name": "_vgsl_335c6cad__Plane",
+          "mangledName": "_vgsl_335c6cad___vgsl_335c6cad__Plane"
         },
         "kind": "buffer",
         "addressSpace": "uniform",
         "struct": {
-          "name": "Plane",
-          "mangledName": "_vgsl_335c6cad__Plane",
+          "name": "_vgsl_335c6cad__Plane",
+          "mangledName": "_vgsl_335c6cad___vgsl_335c6cad__Plane",
           "members": [
             {
               "name": "frame",
@@ -69,8 +69,8 @@ export default /* @__PURE__ */ freeze({
           "layoutMode": "wgsl-host-shareable-v1",
           "type": {
             "kind": "identifier",
-            "name": "Plane",
-            "mangledName": "_vgsl_335c6cad__Plane"
+            "name": "_vgsl_335c6cad__Plane",
+            "mangledName": "_vgsl_335c6cad___vgsl_335c6cad__Plane"
           },
           "align": 16,
           "size": 48,
@@ -301,8 +301,8 @@ export default /* @__PURE__ */ freeze({
     "aliases": [],
     "structs": [
       {
-        "name": "Plane",
-        "mangledName": "_vgsl_335c6cad__Plane",
+        "name": "_vgsl_335c6cad__Plane",
+        "mangledName": "_vgsl_335c6cad___vgsl_335c6cad__Plane",
         "members": [
           {
             "name": "frame",
@@ -340,8 +340,8 @@ export default /* @__PURE__ */ freeze({
         ]
       },
       {
-        "name": "Vertex",
-        "mangledName": "_vgsl_335c6cad__Vertex",
+        "name": "_vgsl_335c6cad__Vertex",
+        "mangledName": "_vgsl_335c6cad___vgsl_335c6cad__Vertex",
         "members": [
           {
             "name": "position",
@@ -375,8 +375,8 @@ export default /* @__PURE__ */ freeze({
         "layoutMode": "wgsl-host-shareable-v1",
         "type": {
           "kind": "identifier",
-          "name": "Plane",
-          "mangledName": "_vgsl_335c6cad__Plane"
+          "name": "_vgsl_335c6cad__Plane",
+          "mangledName": "_vgsl_335c6cad___vgsl_335c6cad__Plane"
         },
         "align": 16,
         "size": 48,
@@ -472,6 +472,6 @@ export default /* @__PURE__ */ freeze({
       }
     ]
   },
-  "sourceChecksum": "fnv1a64-utf16le-v1:b3f7c4c365ec1b45",
+  "sourceChecksum": "fnv1a64-utf16le-v1:e1a8012aaa7651af",
   "producer": "@vgpu/wgsl/prepare-v2"
 });

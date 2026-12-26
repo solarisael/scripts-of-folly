@@ -35,12 +35,12 @@ fn sigil_pulse_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let lift = sin(phase * 3.14159265);
   let accent = effect_color(sigil_pulse_slot);
   // White ink vanishes on paper, so the answer only whitens on a dark page.
-  let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+  let dark_page = dark_page(base.rgb);
   let accent_white = mix(accent, vec3f(1.0), 0.3 * dark_page);
 
   let em = surface.z;
-  out.behind = over(out.behind, accent, soft_mask(uv, css_to_uv(vec2f(0.3 * em, 0.3 * em))) * 0.15 * intensity);
-  out.behind = over(out.behind, accent, soft_mask(uv, css_to_uv(vec2f(0.16 * em, 0.16 * em))) * 0.3 * intensity);
+  out.behind = over_straight(out.behind, accent, soft_mask(uv, css_to_uv(vec2f(0.3 * em, 0.3 * em))) * 0.15 * intensity);
+  out.behind = over_straight(out.behind, accent, soft_mask(uv, css_to_uv(vec2f(0.16 * em, 0.16 * em))) * 0.3 * intensity);
 
   let reach_px = min((0.25 + 0.9 * clamp(motion, 0.0, 1.5)) * em, ${WIDEST_BLUR});
   let ring_strength = 0.7 * intensity * motion;
@@ -48,7 +48,7 @@ fn sigil_pulse_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let trailing = sigil_pulse_ring(uv, fract(phase + 0.5), reach_px) * 0.5;
   // Keep the wave out of letter gaps so body text never reads struck through.
   let clearance = 1.0 - smoothstep(0.03, 0.15, soft_mask(uv, css_to_uv(vec2f(0.2 * em, 0.2 * em))));
-  out.behind = over(out.behind, accent_white, max(leading, trailing) * clearance * ring_strength);
+  out.behind = over_straight(out.behind, accent_white, max(leading, trailing) * clearance * ring_strength);
 
   let flash = clamp(0.5 * sigil_pulse_attack(phase) * motion, 0.0, 1.0);
   out.core_color = mix(out.core_color, accent_white, flash);

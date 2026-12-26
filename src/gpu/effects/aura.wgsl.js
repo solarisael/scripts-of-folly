@@ -43,7 +43,7 @@ fn aura_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let place_em = (uv - vec2f(0.5)) * surface.xy / em_px;
   let accent = effect_color(aura_slot);
   let white = vec3f(1.0);
-  let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+  let dark_page = dark_page(base.rgb);
 
   // On paper a wide accent wash turns to mud, so the field thins there and the ring carries the look.
   let reach = soft_mask(uv, em_uv * (1.2 * intensity));
@@ -52,7 +52,7 @@ fn aura_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
     let currents = aura_currents(place_em, time * 0.15 * speed);
     let field = smoothstep(0.0, 0.12, reach) * (1.0 + 0.35 * motion * currents);
     let field_color = mix(accent, white, 0.18 * dark_page * motion * max(currents, 0.0));
-    out.behind = over(out.behind, field_color, field * mix(0.035, 0.3, dark_page));
+    out.behind = over_straight(out.behind, field_color, field * mix(0.035, 0.3, dark_page));
   }
 
   // Thin strokes blurred by half an em never reach 0.2, so the isoline that hugs a word sits near 0.08.
@@ -65,7 +65,7 @@ fn aura_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let ring_color = mix(accent, white, 0.4 * dark_page);
   let ring_strength = min(0.35 * intensity * mix(1.2, 1.0, dark_page), 0.55);
   let ring_alpha = ring * (1.0 - near_glyph) * ring_strength * (1.0 + 0.35 * motion * shimmer);
-  out.behind = over(out.behind, ring_color, ring_alpha);
+  out.behind = over_straight(out.behind, ring_color, ring_alpha);
 
   let lively = smoothstep(0.2, 0.45, motion);
   // Motes keep to the shell outside the letters so they never read as stray punctuation.
@@ -77,7 +77,7 @@ fn aura_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
     // On paper the motes are ink specks, so they stay faint enough to read as light rather than dust.
     let mote_color = mix(accent, white, 0.65 * dark_page);
     let mote_strength = 0.6 * motion * intensity * mix(0.3, 1.0, dark_page);
-    out.behind = over(out.behind, mote_color, motes * band * lively * mote_strength);
+    out.behind = over_straight(out.behind, mote_color, motes * band * lively * mote_strength);
   }
   return out;
 }

@@ -11,7 +11,7 @@ fn veil_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let em = (uv - vec2f(0.5)) * surface.xy / max(surface.z, 1.0);
   let frost = clamp(intensity, 0.0, 1.6);
   let reach = clamp(sqrt(max(intensity, 0.0)), 0.5, 2.0);
-  let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+  let dark_page = dark_page(base.rgb);
 
   // Paper frosts toward an accent-kissed white; dark pages toward a cool one.
   let tint = accent / max(max(accent.r, max(accent.g, accent.b)), 0.05);
@@ -34,7 +34,7 @@ fn veil_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
 
   let pool = clamp(soft_mask(uv, unit * (0.7 * reach)) * 2.2, 0.0, 1.0);
   let bloom = mix(mix(accent, tint, 0.5), mix(veil_white, tint, 0.6), dark_page);
-  out.behind = over(out.behind, bloom, pool * 0.12 * min(frost, 1.2));
+  out.behind = over_straight(out.behind, bloom, pool * 0.12 * min(frost, 1.2));
 
   // Light on glass: a soft diagonal band crossing the phrase every ~11 s.
   let half_width = surface.x / max(surface.z, 1.0) * 0.5 + 3.0;
@@ -43,11 +43,11 @@ fn veil_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let band = 1.0 - smoothstep(0.0, 1.6, abs(em.x + em.y * 0.6 - band_center));
   let sheen = band * band;
   let sheen_color = mix(vec3f(1.0), tint, 0.5);
-  out.behind = over(out.behind, sheen_color, sheen * smoothstep(0.02, 0.4, pool) * 0.12 * frost);
+  out.behind = over_straight(out.behind, sheen_color, sheen * smoothstep(0.02, 0.4, pool) * 0.12 * frost);
 
   let milk_radius = unit * (mix(0.045, 0.12, thickness) * min(reach, 1.2));
   let milk = soft_mask(uv, milk_radius) * mix(0.35, 0.72, thickness) * min(frost, 1.0) * mix(0.8, 1.0, dark_page);
-  out.behind = over(out.behind, washed, milk);
+  out.behind = over_straight(out.behind, washed, milk);
 
   // Sheen lifts light ink toward white, but only tints dark ink on paper.
   let sheen_lift = mix(tint * 0.5, sheen_color, dark_page);

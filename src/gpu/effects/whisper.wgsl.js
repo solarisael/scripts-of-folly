@@ -41,7 +41,7 @@ fn whisper_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
     * 0.1 * (0.5 + 0.5 * min(motion, 1.0));
   let fog_uv = uv + vec2f(drift * em.x, 0.0);
 
-  let dark_page = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+  let dark_page = dark_page(base.rgb);
   let fog_color = mix(mix(base.rgb, whisper_page(dark_page), 0.5), effect_color(whisper_slot), 0.25);
   let reach = 0.8 + 0.2 * intensity;
   // Thin strokes blur to a weak mask; the lift gives the fog a body instead of a trace.
@@ -57,8 +57,8 @@ fn whisper_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   );
   let exhale = 1.0 + min(breath_reach, 1.0) * clamp(breath_band + 0.6 * breath_wake, 0.0, 1.0);
   let fog_amount = clamp(intensity, 0.0, 2.5) * condensation * exhale;
-  out.behind = over(out.behind, fog_color, far_fog * 0.12 * fog_amount);
-  out.behind = over(out.behind, fog_color, near_fog * 0.22 * fog_amount);
+  out.behind = over_straight(out.behind, fog_color, far_fog * 0.12 * fog_amount);
+  out.behind = over_straight(out.behind, fog_color, near_fog * 0.22 * fog_amount);
   return out;
 }
 `;

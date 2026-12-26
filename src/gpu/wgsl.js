@@ -5,14 +5,11 @@ import {
   CSS_TO_UV_WGSL,
   EFFECT_ACTIVE_WGSL,
   EFFECT_COLOR_WGSL,
-  INK_FBM_WGSL,
-  INK_PCG3_WGSL,
-  INK_SIMPLEX_WGSL,
   INK_STRUCT_WGSL,
-  OVER_WGSL,
   SAMPLE_RGBA_WGSL,
   SOFT_MASK_WGSL,
 } from "./ink.wgsl.js";
+import { MOTION_ORDER, PAINT_ORDER } from "./paint_order.js";
 import { TRANSITION_WGSL } from "./transition_wgsl.js";
 import { GLOW_WGSL } from "./effects/glow.wgsl.js";
 import { NEON_WGSL } from "./effects/neon.wgsl.js";
@@ -62,19 +59,6 @@ const WATER_BINDINGS = String.raw`
 @group(0) @binding(13) var<uniform> variation: vec4f;
 // Origin from the capture center in CSS px, elapsed seconds, strength.
 @group(0) @binding(14) var<uniform> ripple: vec4f;
-`;
-
-const HASH21_WGSL = String.raw`
-// A value in [0, 1) for a point. The point is rounded to 1/64 and hashed as
-// integers, so WebGPU and the WebGL2 leg give the same value. The old
-// fract(sin(dot(p, k)) * 43758.5) form diverged: at p = an effect size the dot
-// is ~84 000, one fp32 rounding step apart between shader compilers, and the
-// sin amplifies that into a different phase.
-fn hash21(point: vec2f) -> f32 {
-  let cell = vec2i(floor(point * 64.0 + vec2f(0.5)));
-  let hashed = ink_pcg3(vec3u(bitcast<vec2u>(cell), 2654435769u));
-  return f32(hashed.x >> 8u) * (1.0 / 16777216.0);
-}
 `;
 
 const MENU_SDR_WGSL = String.raw`
@@ -182,7 +166,31 @@ fn glitch_motion(phase: f32) -> vec2f {
 }
 `;
 
-const COMMON = [VERTEX_OUT, COMMON_BINDINGS, SAMPLE_RGBA_WGSL, OVER_WGSL];
+// Maths that reads no binding comes from ../core/. Each import names one
+// function, so join_program() keeps it once.
+const core = (file, name) => `import { ${name} } from "../core/${file}.wgsl";\n`;
+const DARK_PAGE = core("ink", "dark_page");
+const HASH = core("noise", "hash21");
+const SIMPLEX = core("noise", "ink_simplex");
+const FBM = core("noise", "ink_fbm");
+
+// Keeps each part once. WGSL takes imports only before the declarations.
+function join_program(parts) {
+  const unique = [...new Set(parts)];
+  const is_import = (part) => part.startsWith("import ");
+
+  return [
+    ...unique.filter(is_import),
+    ...unique.filter((part) => !is_import(part)),
+  ].join("");
+}
+
+const COMMON = [
+  core("ink", "over_straight"),
+  VERTEX_OUT,
+  COMMON_BINDINGS,
+  SAMPLE_RGBA_WGSL,
+];
 const INK = [
   EFFECT_ACTIVE_WGSL,
   INK_STRUCT_WGSL,
@@ -198,24 +206,25 @@ fn sample_ink(uv: vec2f) -> Ink {
 `,
 ];
 
-const HASH = [INK_PCG3_WGSL, HASH21_WGSL];
-const SIMPLEX = [INK_PCG3_WGSL, INK_SIMPLEX_WGSL];
-const FBM = [...SIMPLEX, INK_FBM_WGSL];
-const HALO = [EFFECT_COLOR_WGSL, SOFT_MASK_WGSL, CSS_TO_UV_WGSL];
+const HALO = [DARK_PAGE, EFFECT_COLOR_WGSL, SOFT_MASK_WGSL, CSS_TO_UV_WGSL];
 
-// The order here is the composition order, not slot order or author order.
-// Each stage carries its own dependencies. A single effect selects all of
-// its stages (for example Glitch moves the quad and later splits the ink).
-const stage = (key, code, ...parts) => ({ key, code, parts });
+// The code of each stage, by its name in ./paint_order.js. The order there is
+// the one that counts. Each stage carries its own dependencies. A single effect
+// selects all of its stages (for example Glitch moves the quad and later splits
+// the ink).
+const stage = (code, ...parts) => ({ code, parts });
 
-const shade = (key, ...parts) => stage(key, String.raw`
+// Runs in every ink program, including at zero intensity.
+const shared = (code) => ({ code, parts: [], shared: true });
+
+const shade = (key, ...parts) => stage(String.raw`
   if (effect_active(${key}_slot)) {
     ink = ${key}_shade(uv, frame.z, ink);
   }
 `, ...parts);
 
-const MOTION = [
-  stage("wiggle", String.raw`
+const MOTION = {
+  wiggle: stage(String.raw`
   if (effect_active(14u)) {
     let speed = max(settings[14].z, 0.001);
     let motion = wiggle_motion(time * speed / 1.3);
@@ -230,7 +239,7 @@ const MOTION = [
     uv.y += motion.y * amount * max(surface.z, 1.0) / max(surface.y, 1.0);
   }
 `, WIGGLE_MOTION_WGSL),
-  stage("float", String.raw`
+  float: stage(String.raw`
   if (effect_active(15u)) {
     let speed = max(settings[15].z, 0.001);
     let amount = settings[15].x * settings[15].y;
@@ -238,28 +247,28 @@ const MOTION = [
     uv.y -= sin(phase * 3.14159265) * amount * 0.4 * max(surface.z, 1.0) / max(surface.y, 1.0);
   }
 `),
-  stage("shake", String.raw`
+  shake: stage(String.raw`
   if (effect_active(16u)) {
     let speed = max(settings[16].z, 0.001);
     let amount = settings[16].x * settings[16].y * max(surface.z, 1.0) / max(surface.xy, vec2f(1.0));
     uv += shake_motion(time * speed / 0.7) * amount;
   }
 `, SHAKE_MOTION_WGSL),
-  stage("glitch", String.raw`
+  glitch: stage(String.raw`
   if (effect_active(17u)) {
     let speed = max(settings[17].z, 0.001);
     let amount = settings[17].x * settings[17].y * max(surface.z, 1.0) / max(surface.xy, vec2f(1.0));
     uv += glitch_motion(time * speed / 1.05) * amount;
   }
 `, GLITCH_MOTION_WGSL),
-  stage("sigil_pulse", String.raw`
+  sigil_pulse: stage(String.raw`
   if (effect_active(11u)) {
     let phase = fract(time * max(settings[11].z, 0.001) / 2.4);
     let pulse = sin(phase * 3.14159265);
     uv.y -= pulse * settings[11].x * settings[11].y * 0.075 * max(surface.z, 1.0) / max(surface.y, 1.0);
   }
 `),
-];
+};
 
 const CRUMBLE_RECT = String.raw`
   // Only crumbs expand beyond the draw rectangle.
@@ -312,23 +321,18 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
   }
 `;
 
-// Plain strings are shared by all ink programs, including at zero intensity.
-const FRAGMENT = [
-  FRAGMENT_START,
-  String.raw`
-  var uv = input.uv;
-`,
-  stage("drown", String.raw`
+const PAINT = {
+  "drown:motion": stage(String.raw`
   if (effect_active(drown_slot)) {
     uv = drown_motion(uv, frame.z);
   }
 `),
-  String.raw`
+  sample: shared(String.raw`
   var ink = sample_ink(uv);
   var core_mask = ink.glyph_alpha;
-`,
-  shade("shadow", ...HALO, ...HASH, SHADOW_WGSL),
-  stage("rift", String.raw`
+`),
+  shadow: shade("shadow", ...HALO, HASH, SHADOW_WGSL),
+  "rift:plume": stage(String.raw`
   var rift_pigment = 0.0;
 
   if (effect_active(19u)) {
@@ -365,45 +369,45 @@ const FRAGMENT = [
       + vec3f(0.002, 0.003, 0.004) * clamp(body_signal + 0.5, 0.0, 1.0);
     let radiance = mix(vec3f(0.72, 0.70, 0.63), vec3f(1.0, 0.98, 0.91),
       clamp(body_signal + 0.5 + wet_edge * 12.0, 0.0, 1.0));
-    let dark_scheme = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+    let dark_scheme = dark_page(base.rgb);
     let palette = menu_sdr(mix(shadow, radiance, dark_scheme));
     let color = select(palette, effect_color(19u), colors[19].a > 0.5);
-    ink.behind = over(ink.behind, color, pigment);
+    ink.behind = over_straight(ink.behind, color, pigment);
   }
-`, ...FBM, MENU_SDR_WGSL, EFFECT_COLOR_WGSL),
-  shade("glow", ...HALO, ...HASH, ...FBM, GLOW_WGSL),
-  shade("neon", ...HALO, ...HASH, ...SIMPLEX, NEON_WGSL),
-  stage("chroma", String.raw`
+`, DARK_PAGE, SIMPLEX, FBM, MENU_SDR_WGSL, EFFECT_COLOR_WGSL),
+  glow: shade("glow", ...HALO, HASH, SIMPLEX, FBM, GLOW_WGSL),
+  neon: shade("neon", ...HALO, HASH, SIMPLEX, NEON_WGSL),
+  chroma: stage(String.raw`
   if (effect_active(3u)) {
     let strength = settings[3].x;
     let shift = css_to_uv(vec2f(strength * surface.z * 0.05, 0.0));
-    ink.behind = over(ink.behind, vec3f(1.0, 0.32, 0.52), sample_mask(uv - shift) * 0.66);
-    ink.behind = over(ink.behind, vec3f(0.31, 0.78, 1.0), sample_mask(uv + shift) * 0.66);
+    ink.behind = over_straight(ink.behind, vec3f(1.0, 0.32, 0.52), sample_mask(uv - shift) * 0.66);
+    ink.behind = over_straight(ink.behind, vec3f(0.31, 0.78, 1.0), sample_mask(uv + shift) * 0.66);
   }
 `, CSS_TO_UV_WGSL, SAMPLE_MASK_WGSL),
-  stage("rift", String.raw`
+  "rift:core": stage(String.raw`
   if (effect_active(19u)) {
-    let dark_scheme = smoothstep(0.45, 0.75, dot(base.rgb, vec3f(0.21, 0.72, 0.07)));
+    let dark_scheme = dark_page(base.rgb);
     ink.core_color = select(ink.core_color,
       mix(vec3f(1.0, 0.98, 0.91), vec3f(0.002, 0.0025, 0.003), dark_scheme),
       rift_pigment >= 0.5);
   }
-`),
-  stage("gradient", String.raw`
+`, DARK_PAGE),
+  gradient: stage(String.raw`
   if (effect_active(7u)) {
     let gradient = mix(base.rgb, effect_color(7u), clamp(settings[7].x, 0.0, 1.0));
     let white = vec3f(1.0);
     ink.core_color = mix(mix(base.rgb, white, 0.14), gradient, uv.x);
   }
 `, EFFECT_COLOR_WGSL),
-  stage("rainbow", String.raw`
+  rainbow: stage(String.raw`
   if (effect_active(6u)) {
     let phase = uv.x * 6.2831853;
     let rainbow = 0.5 + 0.5 * cos(phase + vec3f(0.0, 2.094, 4.188));
     ink.core_color = mix(ink.core_color, rainbow, clamp(settings[6].x, 0.0, 1.0));
   }
 `),
-  stage("blur", String.raw`
+  blur: stage(String.raw`
   if (effect_active(4u)) {
     let dpr = max(frame.w, 1.0);
     let px = vec2f(dpr / max(surface.x, 1.0), dpr / max(surface.y, 1.0));
@@ -411,82 +415,109 @@ const FRAGMENT = [
     core_mask = soft_mask(uv, px * (1.0 + 2.0 * strength));
   }
 `, SOFT_MASK_WGSL),
-  shade("aura", ...HALO, ...HASH, ...FBM, AURA_WGSL),
-  shade("etch", ...HASH, ...SIMPLEX, CSS_TO_UV_WGSL, SAMPLE_MASK_WGSL, SOFT_MASK_WGSL, ETCH_WGSL),
-  shade("whisper", ...HALO, ...FBM, WHISPER_WGSL),
-  shade("sigil_pulse", ...HALO, SIGIL_PULSE_WGSL),
-  shade("veil", ...HALO, ...FBM, VEIL_WGSL),
-  shade("cadence_oracular", ...HALO, ...FBM, CADENCE_ORACULAR_WGSL),
-  shade("drown", ...HALO, ...HASH, ...FBM, DROWN_WGSL),
-  stage("glitch", String.raw`
+  aura: shade("aura", ...HALO, HASH, SIMPLEX, FBM, AURA_WGSL),
+  etch: shade("etch", DARK_PAGE, HASH, SIMPLEX, CSS_TO_UV_WGSL, SAMPLE_MASK_WGSL, SOFT_MASK_WGSL, ETCH_WGSL),
+  whisper: shade("whisper", ...HALO, SIMPLEX, FBM, WHISPER_WGSL),
+  sigil_pulse: shade("sigil_pulse", ...HALO, SIGIL_PULSE_WGSL),
+  veil: shade("veil", ...HALO, FBM, VEIL_WGSL),
+  cadence_oracular: shade("cadence_oracular", ...HALO, SIMPLEX, FBM, CADENCE_ORACULAR_WGSL),
+  drown: shade("drown", ...HALO, HASH, SIMPLEX, FBM, DROWN_WGSL),
+  glitch: stage(String.raw`
   if (effect_active(17u)) {
     let strength = settings[17].x;
     let shift = css_to_uv(vec2f(strength * surface.z * 0.04, 0.0));
-    ink.behind = over(ink.behind, vec3f(1.0, 0.32, 0.52), sample_mask(uv - shift) * 0.64);
-    ink.behind = over(ink.behind, vec3f(0.31, 0.78, 1.0), sample_mask(uv + shift) * 0.64);
+    ink.behind = over_straight(ink.behind, vec3f(1.0, 0.32, 0.52), sample_mask(uv - shift) * 0.64);
+    ink.behind = over_straight(ink.behind, vec3f(0.31, 0.78, 1.0), sample_mask(uv + shift) * 0.64);
   }
 `, CSS_TO_UV_WGSL, SAMPLE_MASK_WGSL),
-  String.raw`
+  alpha: shared(String.raw`
   var core_alpha = core_mask * ink.core_alpha;
-`,
-  stage("flicker", String.raw`
+`),
+  flicker: stage(String.raw`
   if (effect_active(5u)) {
     let speed = max(settings[5].z, 0.001);
     core_alpha *= flicker_alpha(frame.z * speed / 1.8, settings[5].y * 1.25);
   }
 `, FLICKER_ALPHA_WGSL),
-  String.raw`
-  var output = over(ink.behind, ink.core_color, core_alpha);
-`,
-  stage("panel", String.raw`
+  composite: shared(String.raw`
+  var output = over_straight(ink.behind, ink.core_color, core_alpha);
+`),
+  panel: stage(String.raw`
   if (surface.w > 0.5 && effect_active(18u)) {
     let panel_uv = (input.css - rect.xy) / rect.zw;
     let edge = min(min(panel_uv.x, 1.0 - panel_uv.x), min(panel_uv.y, 1.0 - panel_uv.y));
     let border = 1.0 - smoothstep(0.0, 0.025 + settings[18].x * 0.025, edge);
-    output = over(output, effect_color(18u), border * settings[18].x * 0.34);
+    output = over_straight(output, effect_color(18u), border * settings[18].x * 0.34);
     let glow = 1.0 - smoothstep(0.0, 0.48, distance(panel_uv, vec2f(0.5)));
-    output = over(output, effect_color(18u), glow * settings[18].x * 0.05);
+    output = over_straight(output, effect_color(18u), glow * settings[18].x * 0.05);
   }
 `, EFFECT_COLOR_WGSL),
-  String.raw`
+};
+
+const FRAGMENT_END = String.raw`
   return output;
 }
-`,
-];
+`;
+
+// A stage that only one side knows would draw nothing, and say nothing.
+function in_order(order, stages) {
+  const unlisted = Object.keys(stages).filter((name) => !order.includes(name));
+
+  if (unlisted.length || new Set(order).size !== order.length)
+    throw new Error(`paint_order.js must list each stage once: ${unlisted.join(", ")}`);
+
+  return order.map((name) => {
+    if (!stages[name]) throw new Error(`paint_order.js names no stage: ${name}`);
+
+    return { ...stages[name], effect: name.split(":")[0] };
+  });
+}
+
+const MOTION_STAGES = in_order(MOTION_ORDER, MOTION);
+const PAINT_STAGES = in_order(PAINT_ORDER, PAINT);
 
 function ink_program(key) {
-  const parts = new Set();
+  const parts = [];
   let matched = false;
 
   function assemble(stages) {
     let body = "";
 
-    for (const item of stages) {
-      if (typeof item === "string") {
-        body += item;
-      } else if (key === "general" || item.key === key) {
-        matched = true;
-        for (const part of item.parts) parts.add(part);
-        body += item.code;
-      }
+    for (const { code, effect, parts: needs, shared: always } of stages) {
+      const chosen = key === "general" || effect === key;
+
+      if (!chosen && !always) continue;
+
+      matched ||= chosen;
+      parts.push(...needs);
+      body += code;
     }
 
     return body;
   }
 
-  const motion = assemble(MOTION);
-  const fragment = assemble(FRAGMENT);
+  const motion = assemble(MOTION_STAGES);
+  const paint = assemble(PAINT_STAGES);
 
   if (!matched) throw new Error(`No ink stages for ${key}.`);
 
-  return [...COMMON, ...INK, ...parts, vertex(motion), fragment].join("");
+  return join_program([
+    ...COMMON,
+    ...INK,
+    ...parts,
+    vertex(motion),
+    FRAGMENT_START,
+    "\n  var uv = input.uv;\n",
+    paint,
+    FRAGMENT_END,
+  ]);
 }
 
 // Pretext owns the expanded quad. It has no text motion or shading hooks.
-const TRANSITION_SOURCE = [
+const TRANSITION_SOURCE = join_program([
   ...COMMON,
   TRANSITION_BINDINGS,
-  ...HASH,
+  HASH,
   TRANSITION_WGSL,
   vertex("", CRUMBLE_RECT),
   FRAGMENT_START,
@@ -497,13 +528,13 @@ const TRANSITION_SOURCE = [
 
   let pixel = sample_rgba(input.uv);
 
-  return over(vec4f(0.0), pixel.rgb, pixel.a);
+  return over_straight(vec4f(0.0), pixel.rgb, pixel.a);
 }
 `,
-].join("");
+]);
 
 // The bank replaces only the procedural field; the ink and sink stay live.
-export const WATER_WGSL_SOURCE = [
+export const WATER_WGSL_SOURCE = join_program([
   ...COMMON,
   WATER_BINDINGS,
   ...INK,
@@ -520,10 +551,10 @@ export const WATER_WGSL_SOURCE = [
     ink = sample_ink(input.uv);
   }
 
-  return over(ink.behind, ink.core_color, ink.glyph_alpha * ink.core_alpha);
+  return over_straight(ink.behind, ink.core_color, ink.glyph_alpha * ink.core_alpha);
 }
 `,
-].join("");
+]);
 
 const IMAGE_BLUR_BINDINGS = String.raw`
 @group(0) @binding(0) var<uniform> frame: vec4f;

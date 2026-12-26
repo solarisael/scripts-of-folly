@@ -4,9 +4,8 @@
   "type": "module",
   "repository": "https://github.com/solarisael/scripts-of-folly",
   "scripts": {
-    "build:terminal-shader": "bun scripts/build_terminal_shader.js",
-    "check:terminal-shader": "bun scripts/build_terminal_shader.js --check",
-    "check:text-shader": "bun scripts/check_text_shader.js",
+    "check:terminal-shader": "bun scripts/check_shader.js terminal",
+    "check:text-shader": "bun scripts/check_shader.js text",
     "glsl:build": "bun scripts/build_glsl.js",
     "glsl:check": "bun scripts/build_glsl.js --check",
     "gpu:compare": "bun scripts/gpu_compare.js",

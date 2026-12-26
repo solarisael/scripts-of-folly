@@ -9,7 +9,7 @@ const freeze = (value) => {
 
 export default /* @__PURE__ */ freeze({
   "version": 2,
-  "wgsl": "\nstruct VertexOut {\n  @builtin(position) position: vec4f,\n  @location(0) uv: vec2f,\n  @location(1) css: vec2f,\n};\n\n@group(0) @binding(0) var<uniform> frame: vec4f;\n@group(0) @binding(1) var<uniform> rect: vec4f;\n@group(0) @binding(2) var<uniform> clip: vec4f;\n// The part of the image to read, in texture coordinates: left, top, width, height.\n@group(0) @binding(3) var<uniform> source: vec4f;\n// One tap step in texture coordinates, along one axis.\n@group(0) @binding(4) var<uniform> kernel: vec4f;\n@group(0) @binding(7) var image: texture_2d<f32>;\n@group(0) @binding(8) var image_sampler: sampler;\n\n@vertex\nfn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {\n  var points = array<vec2f, 6>(\n    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),\n    vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0)\n  );\n  let uv = points[vertex_index];\n  let css = rect.xy + uv * rect.zw;\n  let ndc = vec2f(css.x / max(frame.x, 1.0) * 2.0 - 1.0,\n    1.0 - css.y / max(frame.y, 1.0) * 2.0);\n  var output: VertexOut;\n  output.position = vec4f(ndc, 0.0, 1.0);\n  output.uv = uv;\n  output.css = css;\n\n  return output;\n}\n\n@fragment\nfn fs_main(input: VertexOut) -> @location(0) vec4f {\n  if (input.css.x < clip.x || input.css.y < clip.y\n      || input.css.x > clip.z || input.css.y > clip.w) {\n    return vec4f(0.0);\n  }\n\n  let half_texel = 0.5 / vec2f(textureDimensions(image));\n  let low = source.xy + half_texel;\n  let high = source.xy + source.zw - half_texel;\n  let center = source.xy + input.uv * source.zw;\n  var sum = vec4f(0.0);\n  var total = 0.0;\n\n  // Twelve taps on each side reach three standard deviations of four steps.\n  for (var index = -12; index <= 12; index += 1) {\n    let offset = f32(index);\n    let weight = exp(-offset * offset / 32.0);\n    let point = center + kernel.xy * offset;\n    total += weight;\n\n    // A tap beyond the image adds transparent black, never a neighbor.\n    if (point.x >= source.x && point.y >= source.y\n        && point.x <= source.x + source.z && point.y <= source.y + source.w) {\n      sum += weight * textureSampleLevel(image, image_sampler, clamp(point, low, high), 0.0);\n    }\n  }\n\n  return sum / total;\n}\n",
+  "wgsl": "struct _vgsl_a8d4779c__VertexOut {\n  @builtin(position) position: vec4f,\n  @location(0) uv: vec2f,\n  @location(1) css: vec2f,\n};\n\n@group(0) @binding(0) var<uniform> frame: vec4f;\n@group(0) @binding(1) var<uniform> rect: vec4f;\n@group(0) @binding(2) var<uniform> clip: vec4f;\n// The part of the image to read, in texture coordinates: left, top, width, height.\n@group(0) @binding(3) var<uniform> source: vec4f;\n// One tap step in texture coordinates, along one axis.\n@group(0) @binding(4) var<uniform> kernel: vec4f;\n@group(0) @binding(7) var image: texture_2d<f32>;\n@group(0) @binding(8) var image_sampler: sampler;\n\n@vertex\nfn vs_main(@builtin(vertex_index) vertex_index: u32) -> _vgsl_a8d4779c__VertexOut {\n  var points = array<vec2f, 6>(\n    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),\n    vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0)\n  );\n  let uv = points[vertex_index];\n  let css = rect.xy + uv * rect.zw;\n  let ndc = vec2f(css.x / max(frame.x, 1.0) * 2.0 - 1.0,\n    1.0 - css.y / max(frame.y, 1.0) * 2.0);\n  var output: _vgsl_a8d4779c__VertexOut;\n  output.position = vec4f(ndc, 0.0, 1.0);\n  output.uv = uv;\n  output.css = css;\n\n  return output;\n}\n\n@fragment\nfn fs_main(input: _vgsl_a8d4779c__VertexOut) -> @location(0) vec4f {\n  if (input.css.x < clip.x || input.css.y < clip.y\n      || input.css.x > clip.z || input.css.y > clip.w) {\n    return vec4f(0.0);\n  }\n\n  let half_texel = 0.5 / vec2f(textureDimensions(image));\n  let low = source.xy + half_texel;\n  let high = source.xy + source.zw - half_texel;\n  let center = source.xy + input.uv * source.zw;\n  var sum = vec4f(0.0);\n  var total = 0.0;\n\n  // Twelve taps on each side reach three standard deviations of four steps.\n  for (var index = -12; index <= 12; index += 1) {\n    let offset = f32(index);\n    let weight = exp(-offset * offset / 32.0);\n    let point = center + kernel.xy * offset;\n    total += weight;\n\n    // A tap beyond the image adds transparent black, never a neighbor.\n    if (point.x >= source.x && point.y >= source.y\n        && point.x <= source.x + source.z && point.y <= source.y + source.w) {\n      sum += weight * textureSampleLevel(image, image_sampler, clamp(point, low, high), 0.0);\n    }\n  }\n\n  return sum / total;\n}\n",
   "reflection": {
     "bindings": [
       {
@@ -313,8 +313,8 @@ export default /* @__PURE__ */ freeze({
     "aliases": [],
     "structs": [
       {
-        "name": "VertexOut",
-        "mangledName": "_vgsl_a8d4779c__VertexOut",
+        "name": "_vgsl_a8d4779c__VertexOut",
+        "mangledName": "_vgsl_a8d4779c___vgsl_a8d4779c__VertexOut",
         "members": [
           {
             "name": "position",
@@ -430,6 +430,6 @@ export default /* @__PURE__ */ freeze({
       }
     ]
   },
-  "sourceChecksum": "fnv1a64-utf16le-v1:d36a6954e9c61792",
+  "sourceChecksum": "fnv1a64-utf16le-v1:a42b5ef7f24a8828",
   "producer": "@vgpu/wgsl/prepare-v2"
 });

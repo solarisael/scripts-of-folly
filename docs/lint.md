@@ -15,8 +15,8 @@ The last command needs naga-cli 30.0.1 on `PATH`.
 ## Shader and book checks
 
 [CI](../.github/workflows/glsl.yml) also validates the text and terminal shaders on Mesa's software Vulkan device.
-Both commands need a WebGPU device. The terminal check compares the generated module with `terminal.wgsl`.
-Run `bun run build:terminal-shader` to regenerate it after a shader change.
+Both commands need a WebGPU device. `glsl:check` compares every generated shader with its source, the terminal's too.
+Run `bun run glsl:build` to regenerate them after a shader change.
 
 ```sh
 bun run check:text-shader
