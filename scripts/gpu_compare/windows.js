@@ -191,13 +191,38 @@ export async function check_windows(browser, url, directory) {
       }, { reduced });
     }
 
-    await check("disposed while it opens", "fault=hold", async ({ state, run, snapshot }) => {
-      await state("opening");
-      await run("dispose");
-      await run("release");
-      await pause(600);
-      assert_native(await snapshot(), null);
-    });
+    for (const held of ["hold", "hold-picture"]) {
+      const what = held === "hold" ? "device" : "picture";
+
+      await check(`disposed while its ${what} hangs`, `fault=${held}`, async ({ state, run, snapshot }) => {
+        await state("opening");
+        await pause(300);
+        assert.deepEqual(await run("dispose"), { canvases: 0, style: 0 });
+        await run("release");
+        await pause(600);
+        assert_native(await snapshot(), null);
+      });
+
+      await check(`opened again while its old ${what} hangs`, `fault=${held}`, async ({ state, run, snapshot }) => {
+        await state("opening");
+        await pause(300);
+        await run("dispose");
+        await run("mount");
+        await run("release");
+        await state("live");
+        await pause(300);
+        const now = await snapshot();
+        assert.deepEqual([now.states.words, now.canvases, now.leases], ["live", 1, 1]);
+      });
+    }
+
+    for (const fault of ["scheme", "refresh"]) {
+      await check(`${fault} while it opens`, `fault=${fault}`, async ({ state, photo }) => {
+        await state("live");
+        await pause(300);
+        near(pixel(await photo(), 200, 105), [60, 54, 42]);
+      });
+    }
 
     await check("off the screen while it opens, then back", "fault=hold", async ({ state, run, scroll, snapshot, page }) => {
       await state("opening");

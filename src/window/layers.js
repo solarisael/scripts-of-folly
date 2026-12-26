@@ -17,12 +17,21 @@ function create_samplers(gpu, api, names, address) {
   return samplers;
 }
 
-function upload_all(gpu, names, images) {
-  return Object.fromEntries(names.map((name) => [name, upload_picture(gpu, name, images[name])]));
-}
-
 function dispose_all(resources) {
   for (const resource of Object.values(resources)) resource.dispose?.();
+}
+
+function upload_all(gpu, names, images) {
+  const textures = {};
+
+  try {
+    for (const name of names) textures[name] = upload_picture(gpu, name, images[name]);
+  } catch (error) {
+    dispose_all(textures);
+    throw error;
+  }
+
+  return textures;
 }
 
 // The shader says which bindings it has, and which fields of `win` it uses.
@@ -79,9 +88,9 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
           ...create_samplers(gpu, api, sampled(drawn_names), "clamp-to-edge"),
           ...create_samplers(gpu, api, sampled([...file_names, ...read_names]), "mirror-repeat"),
         };
-        const file_textures = upload_all(gpu, file_names, files);
+        let file_textures = {};
         const state = {
-          textures: upload_all(gpu, drawn_names, drawn()),
+          textures: {},
           effect: null,
 
           refit() {
@@ -101,6 +110,8 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
         };
 
         try {
+          file_textures = upload_all(gpu, file_names, files);
+          state.textures = upload_all(gpu, drawn_names, drawn());
           state.effect = api.effect(gpu, shader, {
             label: `folly-window-${definition.name}-${name ?? kind}`,
             set: {

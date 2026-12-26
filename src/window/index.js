@@ -61,7 +61,8 @@ export function open_window(host, definition, options = {}) {
   };
   let state = "waiting";
   let near = false;
-  let painting = null;
+  let painting = null, opening = null;
+  // Something changed that the painting has not read yet.
   let changed = false;
   let leave_timer = null, settle_timer = null;
 
@@ -83,6 +84,7 @@ export function open_window(host, definition, options = {}) {
     leave_timer = settle_timer = null;
     // Show the words before the scene leaves.
     enter(next);
+    opening?.abort();
     const old = painting;
     painting = null;
     old?.dispose();
@@ -103,10 +105,13 @@ export function open_window(host, definition, options = {}) {
   async function open() {
     enter("opening");
     changed = false;
+    opening = new AbortController();
+    let opened;
 
     try {
-      painting = await open_painting({
+      opened = await open_painting({
         host, panel, definition, pictures, uniforms, open_gpu, stay, fail,
+        signal: opening.signal,
         visible: () => near,
       });
     } catch (error) {
@@ -119,6 +124,10 @@ export function open_window(host, definition, options = {}) {
       return;
     }
 
+    // It can fail or leave between its first picture and this line.
+    if (state !== "opening") return opened.dispose();
+
+    painting = opened;
     enter("live");
 
     if (changed || !painting.fits()) refit();
@@ -141,9 +150,11 @@ export function open_window(host, definition, options = {}) {
 
   function refit() {
     settle_timer = null;
-    changed = false;
 
+    // An opening window reads every change when it becomes live.
     if (state !== "live") return;
+
+    changed = false;
 
     try {
       painting.refit();
@@ -166,7 +177,9 @@ export function open_window(host, definition, options = {}) {
   };
 
   const on_display = () => {
-    painting?.restyle();
+    if (painting) painting.restyle();
+    else changed = true;
+
     sync();
   };
 
@@ -206,7 +219,10 @@ export function open_window(host, definition, options = {}) {
     get state() { return state; },
 
     // For a change that Folly cannot see, such as a new rule in a stylesheet.
-    refresh: refit,
+    refresh() {
+      changed = true;
+      refit();
+    },
 
     dispose() {
       if (state === "disposed") return;
@@ -216,6 +232,8 @@ export function open_window(host, definition, options = {}) {
       windows.delete(host);
       delete host.dataset.follyWindow;
       delete host.dataset.follyWindowState;
+      host.style.removeProperty("--folly_window_inset_x");
+      host.style.removeProperty("--folly_window_inset_y");
     },
   };
 }

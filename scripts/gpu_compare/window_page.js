@@ -26,7 +26,15 @@ context.fillRect(8, 20, 40, 6);
 const paper = canvas.toDataURL();
 
 const gate = Promise.withResolvers();
-if (fault !== "hold") gate.resolve();
+if (!fault?.startsWith("hold")) gate.resolve();
+if (fault === "hold-picture") {
+  const { decode } = HTMLImageElement.prototype;
+  HTMLImageElement.prototype.decode = async function () {
+    await gate.promise;
+
+    return decode.call(this);
+  };
+}
 
 let lease = null;
 async function open(kind, request) {
@@ -55,6 +63,15 @@ const module_of = ({ shader, frag }) => shader_module(shader, { frag });
 let pointer = 0;
 let failing = false;
 let wake = () => {};
+const change_while_opening = {
+  resize: (host) => { host.style.width = "300px"; },
+  scheme: () => document.documentElement.style.setProperty("--folly_window_scheme", "1"),
+  // Folly cannot see a new rule. The page has to say so.
+  refresh() {
+    document.querySelector("style").sheet.insertRule("#words { --folly_window_scheme: 1 }");
+    windows.words.refresh();
+  },
+};
 const definitions = {
   words: {
     name: "words",
@@ -66,7 +83,7 @@ const definitions = {
         const picture = letters(host, uniforms);
 
         // After Folly measured the window, before its first picture.
-        if (fault === "resize" && counts.captures === 1) host.style.width = "300px";
+        if (counts.captures === 1) change_while_opening[fault]?.(host);
 
         return picture;
       },
@@ -102,11 +119,12 @@ const definitions = {
 };
 
 const windows = {};
-for (const name of (params.get("windows") ?? "words").split(",")) {
-  const host = document.querySelector(`#${name}`);
-  host.hidden = false;
-  windows[name] = open_window(host, definitions[name], { open_gpu: open });
-}
+const mount = (name) => {
+  const element = document.querySelector(`#${name}`);
+  element.hidden = false;
+  windows[name] = open_window(element, definitions[name], { open_gpu: open });
+};
+for (const name of (params.get("windows") ?? "words").split(",")) mount(name);
 
 const host = document.querySelector("#words");
 window.window_test = {
@@ -128,7 +146,13 @@ window.window_test = {
     return Math.abs(shown.width - box.width * devicePixelRatio) < 1 && Math.abs(shown.height - box.height * devicePixelRatio) < 1;
   },
   release: () => gate.resolve(),
-  dispose: (name = "words") => windows[name].dispose(),
+  // Returns what is left in the same task.
+  dispose(name = "words") {
+    windows[name].dispose();
+
+    return { canvases: document.querySelectorAll(".folly-window-canvas").length, style: host.style.length };
+  },
+  mount: (name = "words") => mount(name),
   words(text) { host.querySelector("p").textContent = text; },
   point(frames) { pointer = frames; wake(); },
   fail_next() { failing = true; },

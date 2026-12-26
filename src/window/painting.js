@@ -19,13 +19,18 @@ function create_canvas(host) {
 
 // One opening of a window: its canvas, its scene and its clock. It resolves
 // after the first picture is on the canvas. `stay` throws when the window no
-// longer needs it, `fail` hears every later failure.
+// longer needs it, `signal` takes the canvas away at once, even while a request
+// hangs, and `fail` hears every later failure.
 export async function open_painting({
-  host, panel, definition, pictures, uniforms, open_gpu, visible, stay, fail,
+  host, panel, definition, pictures, uniforms, open_gpu, visible, stay, fail, signal,
 }) {
   const doc = host.ownerDocument;
   const reduced_motion = doc.defaultView.matchMedia("(prefers-reduced-motion: reduce)");
+  const [files] = await Promise.all([load_pictures(doc, pictures), doc.fonts.ready]);
+  stay();
+
   const canvas = create_canvas(host);
+  signal.addEventListener("abort", () => canvas.remove(), { once: true });
   let compositor = null, render = null, layers = null;
   let motion = NO_MOTION;
   let drawn = {};
@@ -90,9 +95,6 @@ export async function open_painting({
   };
 
   try {
-    const [files] = await Promise.all([load_pictures(doc, pictures), doc.fonts.ready]);
-    stay();
-
     const scene = scene_for(doc);
     compositor = await scene.compose(canvas, {
       open_gpu,
