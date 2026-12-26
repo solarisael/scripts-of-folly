@@ -393,7 +393,7 @@ export function capture_text(
   });
 }
 
-function with_native_ink(element, read) {
+export function with_native_ink(element, read) {
   const ready_values = new Map();
 
   for (let current = element; current; current = current.parentElement) {

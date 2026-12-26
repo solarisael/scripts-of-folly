@@ -2,6 +2,18 @@ const MIN_CHANNEL = 0.2;
 const MAX_CHANNEL = 5;
 const color_contexts = new WeakMap();
 
+// The same name always starts an effect from the same place.
+export function effect_seed(name) {
+  let hash = 2166136261;
+
+  for (const character of name) {
+    hash ^= character.codePointAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+
+  return (hash >>> 0) / 4294967295;
+}
+
 function clamp_channel(value) {
   const numeric_value = Number(value);
 
@@ -10,7 +22,7 @@ function clamp_channel(value) {
   return Math.min(MAX_CHANNEL, Math.max(MIN_CHANNEL, numeric_value));
 }
 
-function channel_value(style, effect_name, channel_name) {
+export function channel_value(style, effect_name, channel_name) {
   return clamp_channel(
     style.getPropertyValue(`--text_fx_${effect_name}_${channel_name}`).trim() ||
       style.getPropertyValue(`--text_fx_marker_${channel_name}`).trim() ||
@@ -61,7 +73,7 @@ function color_probe(element, value) {
   }
 }
 
-function color_value(element, value, fallback_value = null) {
+export function color_value(element, value, fallback_value = null) {
   const document_value = element.ownerDocument;
   // Computed sRGB ink already has the three channels. Custom properties
   // may still depend on the owner's currentColor, variables or color scheme.

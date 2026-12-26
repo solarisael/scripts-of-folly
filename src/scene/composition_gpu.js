@@ -152,6 +152,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
 
     return {
       surface,
+      format,
       prepared,
       present(width, height, draw) {
         output[0] = width;

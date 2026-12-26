@@ -23,7 +23,7 @@ function layout(entries) {
 
 export async function create_compositor(
   canvas,
-  { backend = "auto", open_gpu, max_pixels = 1048576, share = 1, levels, wants_frame } = {},
+  { backend = "auto", open_gpu, max_pixels = 1048576, share = 1, levels, wants_frame, on_release } = {},
 ) {
   if (!["auto", "webgpu", "webgl2"].includes(backend))
     throw new RangeError("Unknown scene backend.");
@@ -70,6 +70,15 @@ export async function create_compositor(
       client.handle = {};
       const previous = resources;
       resources = null;
+
+      // A moving scene has no request that could reject. Tell its owner that
+      // the output is empty, after the page has let go of every client.
+      if (on_release && !disposed) {
+        queueMicrotask(() => {
+          if (!disposed) on_release(reason);
+        });
+      }
+
       previous?.dispose();
     },
     draw,
@@ -182,6 +191,8 @@ export async function create_compositor(
 
   return {
     get backend() { return lifecycle.renderer?.backend ?? null; },
+    // The format of the output, for the pipelines of a plane.
+    get format() { return resources?.format ?? null; },
     source: (layer, image, options) => add("source", layer, image, options),
     backdrop: (layer, options) => add("backdrop", layer, null, options),
     field: (layer, options) => add("field", layer, null, options),

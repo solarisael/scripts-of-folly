@@ -124,7 +124,8 @@ const read_source = async ({ source, name, key }) => {
 export const shader_wgsl = async (shader) =>
   resolve_wgsl(shader.source, await read_source(shader));
 
-const translate = async (shader, scratch) => {
+// Returns the text of the generated modules of one shader.
+export const translate = async (shader, scratch) => {
   const { source, key } = shader;
   const name = key ? `${shader.name}.${key}` : shader.name;
   const wgsl = await shader_wgsl(shader);
@@ -136,14 +137,17 @@ const translate = async (shader, scratch) => {
   const input = join(scratch, `${name}.wgsl`);
   await writeFile(input, wgsl);
   const frag = await run_naga(input, join(scratch, `${name}.frag`), "fs_main");
-  const vert = await run_naga(input, join(scratch, `${name}.vert`), "vs_main");
+  // Without its own vertex stage, a shader draws the leg's fullscreen triangle.
+  const vert = /@vertex\b/.test(wgsl)
+    ? await run_naga(input, join(scratch, `${name}.vert`), "vs_main")
+    : null;
 
   return {
     shader: prepared,
     glsl: [
       header,
       `export const FRAG = ${JSON.stringify(frag)};`,
-      `export const VERT = ${JSON.stringify(vert)};`,
+      ...(vert === null ? [] : [`export const VERT = ${JSON.stringify(vert)};`]),
       "",
     ].join("\n"),
   };

@@ -16,6 +16,7 @@ The reader remembers the discovery. The renderer only receives the text and its 
 | Understand the math or change a program | [Shaders](shaders.md) |
 | Handle navigation, cancellation, device loss or disposal | [Lifecycle](lifecycle.md) |
 | Compose images, fields, planes and backdrops | [Scene layers](scenes.md) |
+| Put a stone, a pane or another scene behind a block of words | [Windows](windows.md) |
 | Reveal a page or replace a sentence | [Transitions](transitions.md) |
 | Repeat a measurement or diagnose a pause | [Performance and verification](performance.md) |
 | Check JavaScript and WGSL rules | [Lint checks](lint.md) |

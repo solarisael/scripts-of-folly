@@ -1,5 +1,6 @@
 import { gpu_lifecycle } from "../gpu/admission.js";
-import { read_visual_intensity } from "../gpu/parameters.js";
+import { watch_display } from "../gpu/display_watch.js";
+import { effect_seed, read_visual_intensity } from "../gpu/parameters.js";
 
 const PANEL_SELECTOR = ".sol__block_fx_terminal";
 const TERMINAL_ELEMENT = "folly-terminal";
@@ -14,17 +15,6 @@ export const DEFAULT_TERMINAL_GLYPHS = Object.freeze(
 
 const clamp = (value, minimum, maximum) =>
   Math.min(maximum, Math.max(minimum, value));
-
-const effect_seed = (effect_name = "terminal") => {
-  let hash = 2166136261;
-
-  for (const character of effect_name) {
-    hash ^= character.codePointAt(0);
-    hash = Math.imul(hash, 16777619);
-  }
-
-  return (hash >>> 0) / 4294967295;
-};
 
 const frame_interval = (raw_limit) => {
   if (String(raw_limit).toLowerCase() === "display") return 0;
@@ -73,31 +63,6 @@ const create_frame_gate = (
   };
 };
 
-const display_watches = new WeakMap();
-
-const watch_display = (doc, invalidate) => {
-  let watch = display_watches.get(doc);
-
-  if (!watch) {
-    const listeners = new Set();
-    const observer = new MutationObserver(() => {
-      for (const listener of listeners) listener();
-    });
-    observer.observe(doc.documentElement, { attributes: true });
-    watch = { listeners, observer };
-    display_watches.set(doc, watch);
-  }
-
-  watch.listeners.add(invalidate);
-
-  return () => {
-    if (!watch.listeners.delete(invalidate) || watch.listeners.size) return;
-
-    watch.observer.disconnect();
-    display_watches.delete(doc);
-  };
-};
-
 const load_terminal_gpu = async (canvas, options) => {
   const { create_terminal_gpu } = await import("./gpu.js");
 
@@ -133,7 +98,8 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
     seed: effect_seed(
       host.dataset.follyTerminalSeed ??
         host.dataset.effectWindow ??
-        panel.dataset.textFx,
+        panel.dataset.textFx ??
+        "terminal",
     ),
     rune_count: 1,
     frame_inset: [16, 16],

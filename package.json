@@ -44,6 +44,8 @@
     "./webgl2": "./src/webgl2/index.js",
     "./webgl2/shader-module": "./src/webgl2/shader_module.js",
     "./terminal": "./src/terminal/runtime.js",
+    "./window": "./src/window/index.js",
+    "./window/styles.css": "./src/window/styles.css",
     "./markdown": "./src/markdown/text_effects_markdown.js",
     "./remark": "./src/markdown/remark.js",
     "./interaction-markdown": "./src/markdown/interaction_markdown.js",

@@ -212,6 +212,11 @@ Initialization and explicit render errors reach the caller.
 A failed frame clears and pauses only that composition. Other compositions and text keep drawing.
 The next explicit request rebuilds that composition's resources.
 
+Pass `on_release(reason)` to hear when the output is cleared: after a failed frame, or when the page loses its device.
+An automatic frame has no request that could reject, so this is the only notice for a moving composition.
+Show the native content again there. `dispose()` does not call it.
+The `format` property gives the texture format of the output.
+
 ## Backdrop treatments
 
 Set `effect` to `blur`, `refraction`, or `chroma` when you create a backdrop input.

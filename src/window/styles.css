@@ -1,0 +1,38 @@
+[data-folly-window] {
+  --folly_window_limit_x: 100vw;
+  --folly_window_limit_y: 100vh;
+
+  position: relative;
+  isolation: isolate;
+}
+
+/* Laid out while it opens, so that Folly can measure it. It reaches past the
+   words by the inset of the window, up to the limit that the page allows. */
+[data-folly-window] > .folly-window-canvas {
+  --reach_x: min(var(--folly_window_inset_x), var(--folly_window_limit_x));
+  --reach_y: min(var(--folly_window_inset_y), var(--folly_window_limit_y));
+
+  position: absolute;
+  z-index: -1;
+  inset-block-start: calc(-1 * var(--reach_y));
+  inset-inline-start: calc(-1 * var(--reach_x));
+  display: block;
+  width: calc(100% + 2 * var(--reach_x));
+  max-width: none;
+  height: calc(100% + 2 * var(--reach_y));
+  margin: 0;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+[data-folly-window-state="live"] > .folly-window-canvas {
+  visibility: visible;
+}
+
+/* A narrow page has no room beside its words. */
+@media (max-width: 768px) {
+  [data-folly-window] {
+    --folly_window_limit_x: 0.75rem;
+    --folly_window_limit_y: 1.5rem;
+  }
+}

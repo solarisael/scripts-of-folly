@@ -29,6 +29,8 @@
 //   --scenes <directory> Check compositor passes, blends and loss on both
 //                        backends and save visible before/after screenshots.
 //   --shared <directory> Check a mixed page, its quality levels and device loss.
+//   --windows <directory> Check the window host on both backends: what it shows,
+//                        when it rests, and how each failure ends.
 
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdirSync, statSync } from "node:fs";
@@ -37,6 +39,7 @@ import { join, resolve } from "node:path";
 import puppeteer from "puppeteer-core";
 import { catalogue_html, compare_catalogue } from "./gpu_compare/catalogue.js";
 import { compare_scenes, check_shared_page, scene_html } from "./gpu_compare/scenes.js";
+import { check_windows, window_html, write_shaders } from "./gpu_compare/windows.js";
 
 const here = import.meta.dir;
 const repository = resolve(here, "..");
@@ -50,12 +53,14 @@ const catalogue = flag("catalogue");
 const before = option("before", catalogue ? "archive/pre-next" : null);
 const backend = option("backend", null);
 const shared_directory = option("shared", null);
-if (!before && !shared_directory) {
+const window_directory = option("windows", null);
+if (!before && !shared_directory && !window_directory) {
   console.error("gpu:compare needs --before <revision or directory>.");
   process.exit(2);
 }
 const settle = Number(option("settle", "900"));
 const scene_directory = shared_directory ?? option("scenes", null);
+const both_backends = scene_directory ?? window_directory;
 const port = Number(option("port", "4399"));
 const stale_rounds = Number(option("stale", "0"));
 const bench_rounds = Number(option("bench", "0"));
@@ -64,9 +69,10 @@ const modes = option("motion", "reduced,full").split(",");
 
 if (backend !== null && !["webgpu", "webgl2"].includes(backend))
   throw new Error("--backend takes webgpu or webgl2.");
-if (scene_directory && backend) throw new Error("--scenes and --shared check both backends.");
-if (catalogue && (scene_directory || stale_rounds || bench_rounds))
-  throw new Error("Run --catalogue separately from --scenes, --shared, --stale and --bench.");
+if (both_backends && backend) throw new Error("--scenes, --shared and --windows check both backends.");
+if (window_directory && scene_directory) throw new Error("Run --windows separately from --scenes and --shared.");
+if (catalogue && (both_backends || stale_rounds || bench_rounds))
+  throw new Error("Run --catalogue separately from --scenes, --shared, --windows, --stale and --bench.");
 
 const work = mkdtempSync(join(tmpdir(), "folly-gpu-compare-"));
 
@@ -106,8 +112,10 @@ const trees = {
   after: resolve(option("after", repository)),
 };
 const fixtures = join(here, "gpu_compare");
-const html = catalogue ? catalogue_html : scene_directory ? scene_html : readFileSync(join(fixtures, "index.html"), "utf8");
-const script = catalogue ? "catalogue_page.js" : scene_directory ? "scene_page.js" : "page.js";
+const [html, script] = catalogue ? [catalogue_html, "catalogue_page.js"]
+  : window_directory ? [window_html, "window_page.js"]
+  : scene_directory ? [scene_html, "scene_page.js"]
+  : [readFileSync(join(fixtures, "index.html"), "utf8"), "page.js"];
 const page_script = readFileSync(join(fixtures, script), "utf8");
 
 for (const [name, tree] of Object.entries(trees)) {
@@ -115,6 +123,9 @@ for (const [name, tree] of Object.entries(trees)) {
   mkdirSync(source);
   writeFileSync(join(source, "index.html"), html);
   writeFileSync(join(source, "main.js"), page_script.replaceAll("__REPO__", tree));
+
+  if (window_directory) await write_shaders(source);
+
   const result = await Bun.build({
     entrypoints: [join(source, "index.html")],
     outdir: join(work, `dist-${name}`),
@@ -153,7 +164,7 @@ const browser = browser_url
       args: [
         "--no-sandbox",
         "--ignore-gpu-blocklist",
-        ...(scene_directory || backend
+        ...(both_backends || backend
           ? [
               "--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native",
               backend === "webgl2" ? "--disable-features=WebGPUService" : "--enable-unsafe-webgpu",
@@ -320,7 +331,7 @@ let failed = false;
 try {
   const requested = backend ?? (browser_url ? "auto" : "webgl2");
 
-  if (catalogue || backend) {
+  if (catalogue || backend || window_directory) {
     // Brave masks adapter names in page scripts. Ask Chromium itself.
     const session = await browser.target().createCDPSession();
     const { gpu } = await session.send("SystemInfo.getInfo");
@@ -328,7 +339,7 @@ try {
     const adapter = gpu.auxAttributes?.glRenderer ?? gpu.devices.map((d) => d.deviceString).join(", ");
     console.log(`${await browser.version()}: requested ${requested}, adapter ${adapter}`);
 
-    if (backend && (!adapter.trim() || /swiftshader|llvmpipe|lavapipe|softpipe|software/i.test(adapter)))
+    if ((backend || window_directory) && (!adapter.trim() || /swiftshader|llvmpipe|lavapipe|softpipe|software/i.test(adapter)))
       throw new Error(`Not hardware: ${adapter}`);
   }
 
@@ -336,6 +347,8 @@ try {
     await compare_catalogue(browser, `http://127.0.0.1:${server.port}`, modes, requested);
   } else if (shared_directory) {
     await check_shared_page(browser, `http://127.0.0.1:${server.port}/after/`, shared_directory);
+  } else if (window_directory) {
+    await check_windows(browser, `http://127.0.0.1:${server.port}/after/`, window_directory);
   } else if (scene_directory) {
     await compare_scenes(browser, `http://127.0.0.1:${server.port}`, scene_directory);
   } else if (stale_rounds > 0) {
