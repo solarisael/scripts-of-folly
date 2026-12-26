@@ -50,17 +50,18 @@ export function draw_pictures(pictures, host, uniforms) {
 }
 
 export function upload_picture(gpu, name, image) {
-  const size = [image.naturalWidth || image.width, image.naturalHeight || image.height];
+  const width = image.naturalWidth || image.width;
+  const height = image.naturalHeight || image.height;
   const texture = gpu.device.createTexture({
     kind: "2d",
-    size,
+    size: [width, height],
     format: "rgba8unorm",
     usage: ["texture_binding", "copy_dst", "render_attachment"],
     label: `folly-window-${name}`,
   });
 
   try {
-    gpu.queue.copyExternalImageToTexture({ source: image }, { texture: texture.gpu }, size);
+    gpu.queue.copyExternalImageToTexture({ source: image }, { texture: texture.gpu }, [width, height]);
   } catch (error) {
     texture.dispose();
     throw error;

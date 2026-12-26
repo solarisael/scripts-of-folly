@@ -1,6 +1,6 @@
 // Every plaque is a recipe, and the same recipe always cuts the same stone. To
-// add a form, add a line to PLAQUE_FORMS. `{{fx:plaque:name}}` uses it, and
-// Tear lists it.
+// add a form, add a line to PLAQUE_FORMS. `{{fx:plaque:name}}` uses it, and an
+// editor can list it.
 //
 // broken  how far each side is broken away, in CSS pixels. The words move
 //         clear of it.
