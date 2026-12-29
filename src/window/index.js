@@ -3,7 +3,7 @@ import { engine } from "../engine/index.js";
 import { effect_seed } from "../gpu/parameters.js";
 import { restore_snapshot, windows } from "../gpu/snapshot.js";
 import { observe_window } from "./observe.js";
-import { open_painting } from "./painting.js";
+import { open_painting, uses_awakening } from "./painting.js";
 
 export { pointer_light } from "./light.js";
 export { letters } from "./pictures.js";
@@ -89,6 +89,7 @@ function mount(host, definition, options, e, view) {
 
   const connected = () => host.isConnected && host.ownerDocument === doc;
 
+  const progressive = uses_awakening(definition);
   const pictures = { ...definition.pictures, ...options.pictures };
   const uniforms = {
     seed: effect_seed(host.dataset.follyWindowSeed ?? definition.name),
@@ -146,7 +147,7 @@ function mount(host, definition, options, e, view) {
 
     void open_painting({
       host, panel, definition, pictures, open_gpu, zone: options.zone, signal: controller.signal,
-      uniforms: { time: 0, ...uniforms }, stay, fail: reject,
+      uniforms: { time: 0, ...uniforms }, progressive, stay, fail: reject,
 
       token: () => job.token,
       visible: () => Boolean(api.window_visible(id, job.token)),
@@ -193,7 +194,7 @@ function mount(host, definition, options, e, view) {
     unsubscribe = e.on("transition", () => apply(api.window_take_actions(id)));
 
     unobserve = observe_window(host, ignore_mutation, {
-      connected, display,
+      connected, display, progressive,
       changed: () => apply(api.window_changed(id)),
       near: (near) => apply(api.window_update(id, near, connected(), Boolean(forced?.matches))),
 

@@ -31,7 +31,7 @@ jobs:
         run: bun run lint
       - name: Check WGSL modules for bindings
         run: bun run wgsl:check
-      - name: Validate text, terminal and playbook shaders with software Vulkan
+      - name: Validate text, terminal, atlas and playbook shaders with software Vulkan
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers
@@ -40,6 +40,7 @@ jobs:
           bun run check:text-shader
           bun run check:terminal-shader
           bun run check:playbook-shaders
+          bun run check:atlas-shader
       - name: Install the pinned Rust toolchain and WebAssembly target
         run: rustup toolchain install --no-self-update
       - name: Check the generated ABI, inline engine and compressed size

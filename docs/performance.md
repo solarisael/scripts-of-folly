@@ -64,6 +64,8 @@ bun run gpu:compare --catalogue --executable "$CHROME_PATH" --backend webgl2
 bun run gpu:compare --catalogue --executable "$CHROME_PATH" --backend webgpu
 bun run gpu:compare --before archive/pre-next --executable "$CHROME_PATH"
 bun run gpu:compare --shared dist/shared --executable "$CHROME_PATH"
+bun run gpu:compare --atlas --executable "$CHROME_PATH"
+cargo test --locked --release -p folly-engine spatial::tests::atlas_10k -- --nocapture --test-threads=1
 ```
 
 The ordinary replay changes text and styles, adds and removes effects, forces loss, refreshes and disposes the controller.

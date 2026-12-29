@@ -23,10 +23,12 @@ macro_rules! engine_api {
     };
 }
 
+mod awakening;
 mod budget;
 mod frame;
 mod page;
 mod route;
+mod spatial;
 mod table;
 use table::Table;
 mod window;
@@ -46,6 +48,8 @@ pub(crate) enum Event {
 }
 
 pub struct DocumentEngine {
+    spatial: spatial::State,
+    awakening: awakening::State,
     route: route::State,
     page: page::State,
     frame: frame::State,
@@ -62,6 +66,8 @@ pub struct DocumentEngine {
 impl DocumentEngine {
     fn new() -> Self {
         Self {
+            spatial: spatial::State::new(),
+            awakening: awakening::State::new(),
             route: route::State::new(),
             page: page::State::new(),
             frame: frame::State::new(),
@@ -80,6 +86,8 @@ impl DocumentEngine {
     // listener runs, even a reentrant one sees the new state everywhere.
     fn transition(&mut self, event: Event) {
         self.route.transition(event);
+        self.spatial.transition(event);
+        self.awakening.transition(event);
 
         self.frame.transition(event);
         self.budget.transition(event);

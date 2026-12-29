@@ -1,4 +1,5 @@
 import { create_gpu_input, create_input } from "./inputs.js";
+import { instanced_plane } from "./instanced.js";
 import { composition_gpu, dispose_input } from "./composition_gpu.js";
 import { composition_plan, scaled_size } from "./passes.js";
 import { draw_composition } from "./composition_frame.js";
@@ -26,6 +27,7 @@ function measure(canvas, dimensions, quality, max_pixels, renderer) {
 
   const full_density = Math.min(pixel_ratio, Math.sqrt(max_pixels / (width * height)));
   const density = full_density * quality.scale;
+
   const limit = renderer.gpu.device.limits?.maxTextureDimension2D ?? 8192;
   const size = scaled_size(width, height, density, max_pixels, limit);
 
@@ -77,10 +79,8 @@ export function create_composition(canvas, backend, max_pixels) {
   const counts = { frames: 0, uploads: 0, passes: 0 };
   const retired = [];
 
-  let resources = null;
-  let membership = 0;
-  let signature = null;
-  let rendering = false;
+  let resources = null, rendering = false;
+  let membership = 0, signature = null;
 
   function add(kind, layer, source, options = {}) {
     if (layer.disposed) throw new Error("Cannot compose a disposed layer.");
@@ -91,6 +91,11 @@ export function create_composition(canvas, backend, max_pixels) {
       throw new Error("Composition inputs must share the output document.");
     if (source === canvas)
       throw new Error("A compositor cannot sample its own output.");
+
+    if (kind === "instanced") {
+      kind = "plane";
+      options = instanced_plane(options, () => resources.format, counts);
+    }
 
     const input = kind === "field" || kind === "plane"
       ? create_gpu_input(kind, layer, options, entries, remove)

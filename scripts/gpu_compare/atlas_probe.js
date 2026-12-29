@@ -1,0 +1,187 @@
+// Installed in a fresh document per leg. Observe the driver entry points as
+// well as Folly's counters: counting render() calls misses autonomous frames.
+function watch(object, name, after) {
+  const original = object[name];
+  object[name] = function (...args) {
+    const result = original.apply(this, args);
+    after(this, args, result);
+    return result;
+  };
+}
+
+function pending_tasks() {
+  const frames = new Set(), timers = new Set();
+
+  function track(start, cancel, jobs, repeat = false) {
+    const schedule = window[start];
+
+    window[start] = (callback, ...args) => {
+      const id = schedule.call(window, (...values) => {
+        if (!repeat) jobs.delete(id);
+
+        callback.apply(window, values);
+      }, ...args);
+
+      jobs.add(id);
+      return id;
+    };
+    watch(window, cancel, (_, [id]) => jobs.delete(id));
+  }
+
+  track("requestAnimationFrame", "cancelAnimationFrame", frames);
+  track("setTimeout", "clearTimeout", timers);
+  track("setInterval", "clearInterval", timers, true);
+
+  return () => ({ raf: frames.size, timers: timers.size });
+}
+
+// A lone plaque has one 144-byte Window UBO. Identify it by its two CSS
+// insets and read the actual uploaded awake word, not the JS clock target.
+function observe_window(sample, data, offset = 0, length) {
+  const stride = data.BYTES_PER_ELEMENT ?? 1;
+  const size = length === undefined ? data.byteLength - offset * stride : length * stride;
+
+  if (size !== 144) return;
+
+  const words = new Float32Array(data.buffer ?? data, (data.byteOffset ?? 0) + offset * stride, 11);
+
+  if (words[4] !== 28 || words[5] !== 30) return;
+
+  sample(words[10]);
+}
+
+function webgpu(probe, sample) {
+  for (const resource of [GPUBuffer, GPUTexture, GPUQuerySet]) {
+    const name = resource.name.slice(3);
+    watch(GPUDevice.prototype, `create${name}`, (_, args, value) => probe.own(value, name));
+    watch(resource.prototype, "destroy", (value) => probe.drop(value));
+  }
+
+  watch(GPURenderPassEncoder.prototype, "draw", (_, [, instances]) => probe.draw(instances));
+  const queue = GPUQueue.prototype;
+
+  watch(queue, "submit", probe.submit);
+  watch(queue, "copyExternalImageToTexture", probe.upload);
+
+  watch(queue, "writeBuffer", (_, [, , data, offset, size]) => {
+    probe.upload();
+    observe_window(sample, data, offset, size);
+  });
+
+  watch(queue, "writeTexture", (_, [destination, , , size]) => {
+    probe.upload();
+    if (destination.texture.format === "rgba32float")
+      probe.transfer(size.width ?? size[0], size.height ?? size[1] ?? 1);
+  });
+}
+
+function webgl2(probe, sample) {
+  const gl = WebGL2RenderingContext.prototype;
+
+  // Linked programs and the one VAO live with the document context. The
+  // lifecycle stop must retire that context, not just clear its cache.
+  for (const name of ["Buffer", "Texture", "Framebuffer", "Renderbuffer", "Sampler", "Shader", "Query", "Sync"]) {
+    watch(gl, name === "Sync" ? "fenceSync" : `create${name}`, (_, args, value) => probe.own(value, name));
+    watch(gl, `delete${name}`, (_, [value]) => probe.drop(value));
+  }
+
+  watch(gl, "drawArraysInstanced", (_, [, , , instances]) => {
+    probe.submit();
+    probe.draw(instances);
+  });
+
+  for (const method of ["drawArrays", "drawElements", "drawElementsInstanced"]) watch(gl, method, probe.submit);
+  for (const method of ["texImage2D", "bufferData"]) watch(gl, method, probe.upload);
+  watch(gl, "bufferSubData", (context, [target, , bytes, offset, size]) => {
+    probe.upload();
+    if (target === context.UNIFORM_BUFFER) observe_window(sample, bytes, offset, size);
+  });
+
+  watch(gl, "texSubImage2D", (context, [, , , , width, height, , type]) => {
+    probe.upload();
+    if (type === context.FLOAT) probe.transfer(width, height);
+  });
+}
+
+export function observe(backend, open_gpu, sample) {
+  const pending = pending_tasks();
+  const live = new Map(), leases = new Set();
+  const calls = { submits: 0, uploads: 0, bytes: 0, transfers: 0, frames: 0 };
+  const cpu_ms = [], draws = [];
+
+  let device, adapter, awake, released = false;
+
+  const native = backend === "webgpu" ? webgpu : webgl2;
+
+  native({
+    own: (value, name) => live.set(value, name),
+    drop: (value) => live.delete(value),
+    draw(instances) { if (instances > 1) draws.push(instances); },
+
+    submit() { calls.submits++; },
+    upload() { calls.uploads++; },
+    transfer(width, height) { calls.transfers++; calls.bytes += width * height * 16; },
+  }, (value) => { awake = value; });
+
+  async function open(_, request) {
+    const opened = await open_gpu(backend, request);
+    const { api, gpu, kind } = opened;
+    const { gl } = gpu;
+
+    const info = gl?.getExtension("WEBGL_debug_renderer_info");
+    const driver = gpu.device.adapterInfo;
+
+    adapter = gl ? gl.getParameter(info?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER)
+      : driver && `${driver.vendor} ${driver.architecture} ${driver.description}`;
+
+    if (kind !== backend || gpu.isFallbackAdapter || /swiftshader|llvmpipe|lavapipe|software/i.test(adapter)) {
+      gpu.dispose();
+      throw new Error(`Requested hardware ${backend}, got ${kind}: ${adapter}`);
+    }
+
+    const next = gl ?? gpu.gpu;
+
+    if (device && next !== device) {
+      gpu.dispose();
+      throw new Error("Atlas and plaque did not share one physical device.");
+    }
+
+    device = next;
+    if (!gl) device.lost.then(({ reason }) => { released = reason === "destroyed"; });
+
+    gpu.onError((error) => console.error(String(error)));
+    leases.add(gpu);
+    watch(gpu, "dispose", () => leases.delete(gpu));
+
+    const frame = api.frame;
+
+    api.frame = (...args) => {
+      // Ignore initialization writes before the first draw. Presentation is
+      // synchronous just after encoding, before the next microtask.
+      awake = undefined;
+      const start = performance.now();
+      const result = frame(...args);
+
+      cpu_ms.push(performance.now() - start);
+      calls.frames++;
+
+      if (awake !== undefined) {
+        const value = awake;
+        queueMicrotask(() => sample(value));
+      }
+
+      return result;
+    };
+
+    return opened;
+  }
+
+  return {
+    open, calls, draws, cpu_ms,
+    snapshot: () => ({
+      adapter, ...pending(), leases: leases.size, resources: [...live.values()],
+      released: backend === "webgpu" ? released : device?.isContextLost(),
+      ...calls,
+    }),
+  };
+}

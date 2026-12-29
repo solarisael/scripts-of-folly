@@ -90,6 +90,7 @@ function make_panel_capture(element) {
 // default. `request.timing` asks for GPU timing; webgpu_init_options turns it
 // into vgpu init options.
 // `ignore_mutation(record)` lets an editor exclude nonvisual UI mutations.
+// `instant` skips the entrance without pausing the effect's own clock.
 export { gpu_lifecycle } from "./admission.js";
 export { shared_gpu } from "./shared.js";
 export { capture_text } from "./text_capture.js";
@@ -113,6 +114,7 @@ export function install_gpu_effects({
   backend = "auto",
   open_gpu = undefined,
   ignore_mutation = undefined,
+  instant = false,
   water,
 } = {}) {
   const document_value = root?.nodeType === 9 ? root : root?.ownerDocument;
@@ -209,6 +211,11 @@ export function install_gpu_effects({
   function restore_target(target) {
     const item = items.get(target);
 
+    if (item?.bloom) {
+      item.bloom.dispose();
+      item.bloom = null;
+      item.awake = 0;
+    }
     if (item?.presented === false) return;
 
     target.removeAttribute(TEXT_READY_ATTRIBUTE);
@@ -563,9 +570,12 @@ export function install_gpu_effects({
 
     const kind = panel ? "panel" : "text";
     const time = paused_time(target);
+    // A decorative panel has a transparent 1px capture, not native text.
+    const progressive = !panel && !instant && time === undefined &&
+      !frame.motion?.matches && previous?.awake !== 1;
     const handle = sequence
       ? await lifecycle.renderer.prepare_sequence(
-          captured, sequence_parameters(target, sequence.groups, captured), time)
+          captured, sequence_parameters(target, sequence.groups, captured), time, progressive)
       : await lifecycle.renderer.prepare(captured, names, parameter_sets, kind, water?.get(target), time);
     const item = {
       target, names, kind, layout_key, handle, dpr, sequence,
@@ -573,6 +583,7 @@ export function install_gpu_effects({
       width: sequence ? handle.width : captured.width,
       height: sequence ? handle.height : captured.height,
       presentation: null,
+      awake: progressive ? 0 : 1,
       animated: time === undefined && names.some((name) => !STATIC_EFFECTS.has(name)),
       fail: fail_draw,
     };
@@ -599,6 +610,14 @@ export function install_gpu_effects({
           return false;
 
         previous.handle.dispose();
+        // A replacement capture inherits the entrance, even if it finished
+        // during the upload. Pausing instead settles it immediately.
+        if (progressive) {
+          item.bloom = previous.bloom;
+          item.awake = previous.awake;
+        } else {
+          previous.bloom?.dispose();
+        }
         item.presentation = previous.presentation;
         previous.presentation = null;
       } else {

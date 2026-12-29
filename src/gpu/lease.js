@@ -1,3 +1,5 @@
+import { DataTexture } from "../scene/data_texture.js";
+
 export const scoped = new WeakSet();
 
 export function release(resource, end = "dispose") {
@@ -155,7 +157,7 @@ export function lease({ kind, api, gpu: owner }, gpu, borrowed, leases, check_de
     }
   };
 
-  const local = { ...api };
+  const local = { ...api, DataTexture };
 
   for (const name of ["surface", "target", "sampler", "draw", "effect", "compute", "bundle", "timer", "frame"]) {
     const factory = api[name];

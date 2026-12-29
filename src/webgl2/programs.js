@@ -5,7 +5,12 @@
 // and the fullscreen triangle below puts uv.y = 0 on row 0; only present
 // (./surfaces.js) flips.
 
-import { GLSL_BINDING, block_layout, bind_block } from "./uniforms.js";
+import {
+  GLSL_BINDING,
+  block_layout,
+  merge_block_layout,
+  bind_block,
+} from "./uniforms.js";
 import { bind_texture } from "./textures.js";
 import { shader_glsl } from "./shader_module.js";
 
@@ -85,10 +90,15 @@ const reflect_program = (gl, handle, bindings, label) => {
     const layout = block_layout(gl, handle, block, label);
     const name = binding_name(bindings, layout.first_member, label);
 
-    if (!blocks.has(name))
-      blocks.set(name, { name, point: blocks.size, layout });
+    let binding = blocks.get(name);
+    if (binding) {
+      merge_block_layout(binding.layout, layout);
+    } else {
+      binding = { name, point: blocks.size, layout };
+      blocks.set(name, binding);
+    }
 
-    gl.uniformBlockBinding(handle, block, blocks.get(name).point);
+    gl.uniformBlockBinding(handle, block, binding.point);
   }
 
   gl.useProgram(handle);

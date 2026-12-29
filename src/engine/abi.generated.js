@@ -65,6 +65,22 @@ export const SESSION_ACTION = Object.freeze({
   STALE: 0,
 });
 
+export const SPATIAL_FLAG = Object.freeze({
+  HIDDEN: 1,
+});
+
+export const SPATIAL_LAYOUT = Object.freeze({
+  EDGE_FLOATS: 8,
+  NODE_FLOATS: 12,
+  ROW_FLOATS: 4096,
+});
+
+export const SPATIAL_LOD = Object.freeze({
+  MACRO: 0,
+  MESO: 1,
+  MICRO: 2,
+});
+
 export const WINDOW_ACTION = Object.freeze({
   CANCEL_LEAVE: 32,
   CLOSE: 2,

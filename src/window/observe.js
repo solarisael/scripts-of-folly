@@ -61,7 +61,7 @@ function watch_attachment(doc, view, connected, changed) {
   };
 }
 
-export function observe_window(host, ignore, { changed, resize, near, connected, display }) {
+export function observe_window(host, ignore, { changed, resize, near, connected, display, progressive }) {
   const doc = host.ownerDocument;
   const view = doc.defaultView ?? globalThis;
   const scene = scene_for(doc);
@@ -71,9 +71,10 @@ export function observe_window(host, ignore, { changed, resize, near, connected,
   });
 
   const size = new view.ResizeObserver(resize);
+  // A progressive window must not finish its bloom just below the fold.
   const screen = new view.IntersectionObserver((entries) => {
     near(entries.at(-1).isIntersecting);
-  }, { rootMargin: "240px" });
+  }, { rootMargin: progressive ? "0px" : "240px" });
 
   words.observe(host, {
     attributes: true, attributeOldValue: true, characterData: true, childList: true, subtree: true,

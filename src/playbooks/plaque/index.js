@@ -21,5 +21,6 @@ export const plaque = Object.freeze({
   max_pixels: 2 ** 22,
   levels: [0, 1],
   values: cut_plaque,
+  still: true,
   motion: pointer_light,
 });

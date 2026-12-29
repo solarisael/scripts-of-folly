@@ -1,7 +1,7 @@
 # Plaque
 
 Words carved into a slab of worn marble. Old gold survives in some of the letters.
-One light falls across the stone. It follows the pointer. Without a pointer it is the morning, low and slow.
+One light falls across the stone. It follows the pointer and comes to rest when the pointer stops.
 
 ```md
 {{fx:plaque:remnant}}
@@ -19,7 +19,9 @@ import { plaque } from "scripts-of-folly/playbooks/plaque";
 for (const panel of document.querySelectorAll(".sol__block_fx_plaque")) open_window(panel, plaque);
 ```
 
-Without a GPU, the words stand on a plain slab of the same colour and size.
+The page shows the words on a plain slab first. When the slab comes into view, the marble and gold appear around the same letters.
+If the reader prefers reduced motion, the first GPU picture shows the finished carving.
+Without a GPU, the plain slab stays in place.
 
 ## What is in this folder
 

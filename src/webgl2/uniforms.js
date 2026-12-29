@@ -40,13 +40,17 @@ export const block_layout = (gl, program, block, label) => {
       gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES,
     ),
   ];
+
   const read = (pname) => gl.getActiveUniforms(program, members, pname);
   const types = read(gl.UNIFORM_TYPE);
   const counts = read(gl.UNIFORM_SIZE);
+
   const offsets = read(gl.UNIFORM_OFFSET);
   const array_strides = read(gl.UNIFORM_ARRAY_STRIDE);
   const matrix_strides = read(gl.UNIFORM_MATRIX_STRIDE);
+
   const shapes = uniform_shapes(gl);
+
   const fields = members.map((member, index) => {
     const name = gl.getActiveUniform(program, member).name;
     const shape = shapes.get(types[index]);
@@ -77,6 +81,21 @@ export const block_layout = (gl, program, block, label) => {
     ),
     fields,
   };
+};
+
+// Naga emits a block per stage for one WGSL binding. Both use the same
+// std140 offsets, but the driver can report different active fields, array
+// lengths and block sizes. Merge at link time so set() packs each field once.
+export const merge_block_layout = (layout, stage) => {
+  layout.bytes = Math.max(layout.bytes, stage.bytes);
+  const by_offset = new Map();
+  for (const field of layout.fields) by_offset.set(field.offset, field);
+
+  for (const field of stage.fields) {
+    const shared = by_offset.get(field.offset);
+    if (shared) shared.count = Math.max(shared.count, field.count);
+    else layout.fields.push(field);
+  }
 };
 
 const read_path = (root, path) => {
@@ -140,6 +159,7 @@ const same_words = (packed, uploaded) => {
 const create_uniform_buffer = (gl, layout) => {
   const bytes = new ArrayBuffer(layout.bytes);
   const handle = gl.createBuffer();
+
   gl.bindBuffer(gl.UNIFORM_BUFFER, handle);
   gl.bufferData(gl.UNIFORM_BUFFER, layout.bytes, gl.DYNAMIC_DRAW);
 

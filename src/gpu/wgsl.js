@@ -454,8 +454,31 @@ const PAINT = {
 `, EFFECT_COLOR_WGSL),
 };
 
+// Ink draws blend straight color into the atlas. Cross-fade premultiplied
+// colors so moving a letter away from its native position cannot darken it.
+// base.w is the entrance amount; at rest, preserve the original output and
+// do not sample the capture again. Motion affects input.uv, never input.css.
+const AWAKEN_INK = String.raw`
+fn awaken_ink(css: vec2f, shaded: vec4f) -> vec4f {
+  let awake = base.w;
+  if (awake >= 1.0) {
+    return shaded;
+  }
+
+  let original = sample_rgba((css - rect.xy) / rect.zw);
+  if (awake <= 0.0) {
+    return original;
+  }
+
+  let alpha = mix(original.a, shaded.a, awake);
+  let rgb = mix(original.rgb * original.a, shaded.rgb * shaded.a, awake);
+
+  return vec4f(rgb / max(alpha, 0.000001), alpha);
+}
+`;
+
 const FRAGMENT_END = String.raw`
-  return output;
+  return awaken_ink(input.css, output);
 }
 `;
 
@@ -505,6 +528,7 @@ function ink_program(key) {
     ...COMMON,
     ...INK,
     ...parts,
+    AWAKEN_INK,
     vertex(motion),
     FRAGMENT_START,
     "\n  var uv = input.uv;\n",
@@ -540,6 +564,7 @@ export const WATER_WGSL_SOURCE = join_program([
   ...INK,
   ...HALO,
   WATER_WGSL,
+  AWAKEN_INK,
   vertex(),
   FRAGMENT_START,
   String.raw`
@@ -551,7 +576,8 @@ export const WATER_WGSL_SOURCE = join_program([
     ink = sample_ink(input.uv);
   }
 
-  return over_straight(ink.behind, ink.core_color, ink.glyph_alpha * ink.core_alpha);
+  let shaded = over_straight(ink.behind, ink.core_color, ink.glyph_alpha * ink.core_alpha);
+  return awaken_ink(input.css, shaded);
 }
 `,
 ]);
@@ -604,10 +630,38 @@ const IMAGE_BLUR_SOURCE = [
 `,
 ].join("");
 
+// Only while a multi-group sequence wakes. The image is premultiplied,
+// whereas the unmodified letters in its center are a straight capture.
+const IMAGE_MIX_SOURCE = [
+  VERTEX_OUT,
+  String.raw`
+@group(0) @binding(0) var<uniform> frame: vec4f;
+@group(0) @binding(1) var<uniform> rect: vec4f;
+@group(0) @binding(2) var<uniform> clip: vec4f;
+@group(0) @binding(3) var<uniform> letters: vec4f;
+@group(0) @binding(4) var<uniform> amount: vec4f;
+@group(0) @binding(7) var glyph: texture_2d<f32>;
+@group(0) @binding(8) var glyph_sampler: sampler;
+@group(0) @binding(9) var image: texture_2d<f32>;
+`,
+  SAMPLE_RGBA_WGSL,
+  vertex(),
+  FRAGMENT_START,
+  String.raw`
+  let original = sample_rgba((input.uv * rect.zw - letters.xy) / letters.zw);
+  let native_ink = vec4f(original.rgb * original.a, original.a);
+  let shaded = textureSampleLevel(image, glyph_sampler, input.uv, 0.0);
+
+  return mix(native_ink, shaded, amount.x);
+}
+`,
+].join("");
+
 export const TEXT_WGSL = Object.fromEntries(TEXT_PROGRAMS.map((key) => {
   if (key === "transition") return [key, TRANSITION_SOURCE];
   if (key === "water") return [key, WATER_WGSL_SOURCE];
   if (key === "image_blur") return [key, IMAGE_BLUR_SOURCE];
+  if (key === "image_mix") return [key, IMAGE_MIX_SOURCE];
 
   return [key, ink_program(key)];
 }));

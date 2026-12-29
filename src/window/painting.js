@@ -1,3 +1,4 @@
+import { awakening } from "../engine/awakening.js";
 import { create_render_queue, scene_for } from "../scene/index.js";
 import { surfaces } from "../gpu/snapshot.js";
 import { measure_window, read_appearance } from "./appearance.js";
@@ -20,14 +21,22 @@ function create_canvas(host) {
   return canvas;
 }
 
-function create_clock({ host, panel, definition, uniforms, visible }, request) {
+// Like other window uniforms, the shader opts in by declaring the field.
+export function uses_awakening(definition) {
+  return definition.layers?.some((layer) =>
+    layer?.shader?.reflection?.bindings?.some(({ name, layout }) =>
+      name === "win" && layout?.members?.some((member) => member.name === "awake")));
+}
+
+export function create_clock({ host, panel, definition, uniforms, visible, progressive }, request) {
   const view = host.ownerDocument.defaultView ?? globalThis;
   const reduced_motion = view.matchMedia?.("(prefers-reduced-motion: reduce)");
 
+  let bloom = progressive ? awakening(host) : null;
   let motion = NO_MOTION;
+
   let restyled = false;
   let moving = true, resting = false;
-
   let last = null, seconds = 0;
 
   const wants_frame = () => {
@@ -49,6 +58,16 @@ function create_clock({ host, panel, definition, uniforms, visible }, request) {
     request();
   };
 
+  const awaken = (now, still) => {
+    if (!bloom || !visible()) return;
+
+    uniforms.awake = bloom.sample(now, still || uniforms.motion === 0);
+    if (uniforms.awake < 1) return;
+
+    bloom.dispose();
+    bloom = null;
+  };
+
   // Every layer of one frame gets the same time. The first one advances.
   const advance = (now) => {
     if (now === last) return;
@@ -63,9 +82,11 @@ function create_clock({ host, panel, definition, uniforms, visible }, request) {
 
     const still = reduced_motion?.matches;
 
+    awaken(now, still);
+
     seconds = still ? 0 : seconds + step;
     uniforms.time = seconds;
-    moving = !still && (motion.step(step) || !definition.still);
+    moving = !still && (motion.step(step) || bloom !== null || !definition.still);
   };
 
   return {
@@ -73,6 +94,8 @@ function create_clock({ host, panel, definition, uniforms, visible }, request) {
 
     attach(canvas) {
       Object.assign(uniforms, read_appearance(host, panel, definition.name));
+      if (bloom) uniforms.awake = uniforms.motion === 0 ? 1 : 0;
+
       motion = definition.motion?.(canvas, uniforms, wake) ?? NO_MOTION;
     },
 
@@ -92,7 +115,10 @@ function create_clock({ host, panel, definition, uniforms, visible }, request) {
       request();
     },
 
-    dispose: () => motion.dispose(),
+    dispose() {
+      bloom?.dispose();
+      motion.dispose();
+    },
   };
 }
 
@@ -116,14 +142,11 @@ function compose(scene, canvas, options, clock, release, recover) {
 export async function open_painting(options) {
   const { host, definition, pictures, uniforms, stay, fail, signal, token, present } = options;
   const doc = host.ownerDocument;
-  const [files] = await Promise.all([load_pictures(doc, pictures), doc.fonts?.ready]);
-
-  if (!stay()) return;
-
-  const canvas = create_canvas(host);
+  // Register the visible batch before image decoding or pipeline compilation
+  // can reorder it. The clock starts on the first draw, not on registration.
   const clock = create_clock(options, () => render?.(false));
 
-  let compositor = null, render = null, layers = null;
+  let canvas, compositor = null, render = null, layers = null;
   let drawn = {};
   let disposed = false;
 
@@ -147,8 +170,10 @@ export async function open_painting(options) {
     try {
       clock.dispose();
     } finally {
-      surfaces.delete(canvas);
-      canvas.remove();
+      if (canvas) {
+        surfaces.delete(canvas);
+        canvas.remove();
+      }
       compositor?.dispose();
     }
   }
@@ -209,17 +234,17 @@ export async function open_painting(options) {
     start();
   }
 
-  signal.addEventListener("abort", dispose, { once: true });
+  async function prepare() {
+    const [files] = await Promise.all([load_pictures(doc, pictures), doc.fonts?.ready]);
 
-  try {
+    if (!stay()) return dispose();
+
+    canvas = create_canvas(host);
     const scene = scene_for(doc);
 
     compositor = await compose(scene, canvas, options, clock, release, recover);
 
-    if (!stay()) {
-      dispose();
-      return;
-    }
+    if (!stay()) return dispose();
 
     // Motion can give its uniforms a first value. What Folly measures wins.
     clock.attach(canvas);
@@ -228,7 +253,14 @@ export async function open_painting(options) {
     layers = add_layers(compositor, scene.layer(host), {
       definition, files, uniforms, advance: clock.advance, drawn: () => drawn,
     });
+
     start();
+  }
+
+  signal.addEventListener("abort", dispose, { once: true });
+
+  try {
+    await prepare();
   } catch (error) {
     dispose();
     throw error;

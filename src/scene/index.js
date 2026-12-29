@@ -2,6 +2,7 @@ import { create_layer } from "./layer.js";
 import { ignores_composition } from "./mutations.js";
 import { create_layer_stack } from "./stack.js";
 export { create_render_queue } from "./render_queue.js";
+export { DataTexture } from "./data_texture.js";
 
 const scenes = new WeakMap();
 

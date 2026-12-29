@@ -16,6 +16,7 @@ The reader remembers the discovery. The renderer only receives the text and its 
 | Understand the math or change a program | [Shaders](shaders.md) |
 | Handle navigation, cancellation, device loss or disposal | [Lifecycle](lifecycle.md) |
 | Compose images, fields, planes and backdrops | [Scene layers](scenes.md) |
+| Draw and pick nodes and edges in 3D | [Spatial scenes](spatial.md) |
 | Put a stone, a pane or another scene behind a block of words | [Windows](windows.md) |
 | See how one effect is made, and copy it | [Plaque playbook](../src/playbooks/plaque/README.md) |
 | Reveal a page or replace a sentence | [Transitions](transitions.md) |

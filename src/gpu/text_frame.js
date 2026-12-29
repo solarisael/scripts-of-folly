@@ -66,7 +66,12 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
     // or the last visible ripple expires.
     const settle = item.handle.settle_at !== undefined && now >= item.handle.settle_at;
 
-    if (item.presented && !settle && !budget.due(item, now)) continue;
+    if (item.presented && !settle) {
+      if (item.awake === 0 && item.painted_awake === 0) continue;
+      // Deliver the final picture even when the budget has frozen a tile.
+      const finishing = item.awake === 1 && item.painted_awake < 1;
+      if (!finishing && !budget.due(item, now)) continue;
+    }
 
     const level = budget.level_of(item);
     const marker = String(LEVELS.indexOf(level));
@@ -111,7 +116,8 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
       // backend, native ink stays visible until the submission has settled.
       for (const { item } of batch.tiles) {
         // A still picture needs its presenter, not the images behind it.
-        if (!item.animated) item.handle.rest?.();
+        item.painted_awake = item.awake;
+        if (!item.animated && item.awake === 1) item.handle.rest?.();
         if (item.presented || !presentation_is_attached(item)) continue;
 
         item.presentation.canvas.style.visibility = "visible";

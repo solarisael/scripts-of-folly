@@ -42,6 +42,7 @@ A layer has a `kind`, `field` or `plane`, and a prepared `shader`. A field also 
 A plane can read fields: `reads: { sea_field: "sea" }` binds the field `sea` as `sea_field`.
 `blend`, `scale` and `format` are the options of a [field or a plane](scenes.md#gpu-fields-and-planes).
 Leave `format` out. A plane then follows the output, which differs between machines.
+A layer with a vertex shader can set `vertices` and `instances` to draw repeated geometry. Omit both to use a full-screen effect.
 
 `letters` draws the words of the element. Use it as a picture to press, tear or light them.
 Folly reads the words again when the words, their look, their size or a font changes.
@@ -66,6 +67,7 @@ A shader gets the bindings that it declares, by name:
 | `scheme` | `f32` | 0 on a light page, 1 on a dark page. |
 | `accent` | `vec4f` | A colour and its strength. |
 | `seed` | `f32` | The same for each window of this name. Set `data-folly-window-seed` to change it. |
+| `awake` | `f32` | Declare this field to blend from native ink at 0 to the complete effect at 1. With reduced motion the first value is 1. |
 | `ink_box` | `vec4f` | With `letters`: the padding around the words on both axes, then the size of the picture, in CSS pixels. |
 
 ## Style
@@ -105,7 +107,8 @@ Folly calls `step` once for each frame, before the first layer draws. Change the
 Return true while something still moves.
 `pointer_light` from `scripts-of-folly/window` is a ready one: `win.light` follows the pointer.
 
-A `still` window draws nothing after `step` returns false. Call `wake()` to start it again, for example from a pointer event.
+Windows that declare `win.awake` wait for viewport entry. Folly starts visible effects near the center first.
+A `still` window rests when the blend is complete and `step` returns false. Call `wake()` to start it again, for example from a pointer event.
 A window without `still` always moves. With reduced motion, no window moves and `step` does not run.
 
 ## States

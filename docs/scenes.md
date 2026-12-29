@@ -171,6 +171,19 @@ Create effects and draws with the `api` from `build(gpu, api)` so the compositor
 
 A plane draws into the shared open pass with `frame.draw(drawable, options)` and cannot open another pass.
 Use a field for an intermediate pass, then read its texture from a plane.
+
+### Instanced planes
+
+Use `sky.instanced(layer, { shader, stride, vertices, read })` for repeated geometry.
+Supply a positive byte `stride` divisible by 16. `vertices` defaults to six.
+On each draw, `read(frame)` returns `{ data, generation, set }`. `data` is a `Float32Array` of complete records. `set` supplies other shader bindings.
+Change the unsigned `generation` whenever the data or the count changes. A clean generation reuses its texture. Empty input skips the draw.
+
+If you pad the final row to a multiple of 1024 texels, also return `instances` with the number of records before padding. The renderer then sends the complete rectangle in one transfer.
+
+The default binding `data_tex` is a samplerless `texture_2d<f32>`. Use `textureLoad` to read a texel by index at `(i & 1023, i >> 10)`.
+For direct uploads use `DataTexture(gpu, { size })` from `scripts-of-folly/scene`, with `size` in bytes. `write(data)` clears unused words. `write_prefix(data)` writes complete texels without clearing the tail. Call `dispose()` when finished.
+See [Spatial scenes](spatial.md) for a built-in node and edge plane.
 Adjacent GPU planes need no extra render pass, including after an image or backdrop draw.
 The highest image or backdrop and the planes above it draw directly into the output.
 A composition with only GPU inputs draws all its visible planes directly into the output.

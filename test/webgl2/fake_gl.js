@@ -1,7 +1,7 @@
 // A WebGL2 context for the leg in ../../src/webgl2/. It keeps its calls, and
 // its driver finishes a link at a status query or when the test calls
-// finish(). Each reflected block has one vec4f member. By default this is
-// `frame` behind binding 0 of group 0. Source `failing` does not compile.
+// finish(). Block fields default to vec4f. `uniforms` names the uniforms
+// outside blocks. Source `failing` does not compile.
 // A constant of the context reads as its name.
 const MEMBER = {
   UNIFORM_TYPE: "FLOAT_VEC4",
@@ -13,16 +13,31 @@ const MEMBER = {
 
 export function fake_gl({
   failing = null,
-  uniform_names = ["_group_0_binding_0_fs.frame"],
+  blocks = [{ bytes: 16, fields: [{ name: "_group_0_binding_0_fs.frame" }] }],
+  uniforms = [],
 } = {}) {
+  const active = [];
+  const indices = blocks.map(({ fields }, block) =>
+    fields.map((field) => {
+      const index = active.length;
+
+      active.push({ ...MEMBER, ...field, UNIFORM_BLOCK_INDEX: block });
+      return index;
+    }),
+  );
+  for (const name of uniforms) active.push({ name, UNIFORM_BLOCK_INDEX: -1 });
+
   const calls = [];
   const programs = [];
   const buffers = new Set();
+
   let lost = false;
   const fails = (shader) => shader.source === failing;
+
   const driver = {
     isContextLost: () => lost,
     getError: () => "NO_ERROR",
+
     getExtension: (name) =>
       name === "WEBGL_lose_context"
         ? {
@@ -51,17 +66,20 @@ export function fake_gl({
         return !program.shaders.some(fails);
       }
 
-      return uniform_names.length;
+      return name === "ACTIVE_UNIFORM_BLOCKS" ? blocks.length : active.length;
     },
     getShaderParameter: (shader) => !fails(shader),
     getShaderInfoLog: (shader) => `${shader.stage} log`,
     getProgramInfoLog: () => "link log",
-    getActiveUniformBlockParameter: (program, block, name) =>
-      name === "UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES" ? [block] : 16,
-    getActiveUniforms: (program, members, name) =>
-      members.map((member) => name === "UNIFORM_BLOCK_INDEX" ? member : MEMBER[name]),
-    getActiveUniform: (_program, member) => ({ name: uniform_names[member] }),
-    getUniformLocation: () => null,
+    getActiveUniformBlockParameter: (_program, block, name) =>
+      name === "UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES"
+        ? indices[block]
+        : blocks[block].bytes,
+    getActiveUniforms: (_program, members, name) =>
+      members.map((member) => active[member][name]),
+    getActiveUniform: (_program, member) => active[member],
+    getUniformLocation: (_program, name) =>
+      uniforms.includes(name) ? name : null,
     createBuffer() {
       const buffer = {};
       buffers.add(buffer);

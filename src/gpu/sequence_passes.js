@@ -160,7 +160,7 @@ export const MASK_DRAWS = 2 * MASK_SIGMAS.length;
  * `mask_draws`. Images are allocated at the first draw and whenever the
  * scale changes, and released by `rest()`.
  */
-export function create_sequence({ api, gpu, format, span_of }, layout, capture, steps) {
+export function create_sequence({ api, gpu, format, span_of }, layout, capture, steps, mix) {
   const inner = new Float32Array(4);
   const quad = { frame: new Float32Array([1, 1, 0, 1]), rect: UNIT, clip: UNIT };
   const last = steps.at(-1);
@@ -238,21 +238,19 @@ export function create_sequence({ api, gpu, format, span_of }, layout, capture, 
     // The letters land on whole pixels at the center, as in a plain tile.
     const letters_width = Math.min(width, Math.ceil(capture.width * density));
     const letters_height = Math.min(height, Math.ceil(capture.height * density));
-    steps[0].draw.set({
-      frame: inner,
-      rect: [
-        Math.floor((width - letters_width) / 2) / density,
-        Math.floor((height - letters_height) / 2) / density,
-        letters_width / density,
-        letters_height / density,
-      ],
-      clip: full,
-    });
+    const letters = [
+      Math.floor((width - letters_width) / 2) / density,
+      Math.floor((height - letters_height) / 2) / density,
+      letters_width / density,
+      letters_height / density,
+    ];
+    steps[0].draw.set({ frame: inner, rect: letters, clip: full });
     pass(pair[0], steps[0].draw);
 
     // pair[at] holds the finished image of the group before this one.
     let at = 0;
     let final;
+    const awake = tile.item?.awake ?? 1;
 
     function blur(step) {
       const rounds = blur_rounds(blur_sigma(step.blur.intensity, clock[3]) * density)
@@ -266,7 +264,7 @@ export function create_sequence({ api, gpu, format, span_of }, layout, capture, 
         pass(pair[1 - at], horizontal);
         vertical.set({ image: pair[1 - at].color, source: UNIT, kernel: [0, stride / height, 0, 0] });
 
-        if (step === last && !step.draw && index === rounds.length - 1) {
+        if (awake === 1 && step === last && !step.draw && index === rounds.length - 1) {
           final = vertical;
         } else {
           vertical.set(quad);
@@ -312,13 +310,20 @@ export function create_sequence({ api, gpu, format, span_of }, layout, capture, 
         soft_glyph: step.mask_draws ? masks[0].color : pair[at].color,
       });
 
-      if (step === last) {
+      if (awake === 1 && step === last) {
         final = step.draw;
       } else {
         step.draw.set({ frame: inner, rect: full, clip: full });
         pass(pair[1 - at], step.draw);
         at = 1 - at;
       }
+    }
+
+    // A chain of partial effects is not a fade of the finished image.
+    // Reuse the pair for the final step until it can draw directly again.
+    if (awake < 1) {
+      mix.set({ image: pair[at].color, letters, amount: [awake, 0, 0, 0] });
+      final = mix;
     }
 
     stats.passes = passes + 1;

@@ -804,6 +804,41 @@ test("an intersection is only a wake-up: clipping, page visibility and disposal 
   expect(page.frames.size).toBe(0);
 });
 
+test("nested static text wakes from its own native ink and stops at full color", async () => {
+  const page = make_page();
+  page.panel.remove();
+  page.document.documentElement.setAttribute("data-site-fps", "display");
+  const owner = add_text(page, "outer");
+  const child = add_text(page, "inner", owner);
+  owner.rect.top = 270;
+  const uploads = [];
+  page.leg.opened.gpu.gpu.queue.copyExternalImageToTexture = ({ source }) => {
+    uploads.push(source.getContext("2d").runs);
+  };
+
+  const runtime = page.install();
+  await page.idle();
+  expect(uploads).toEqual([["inner"], ["outer"]]);
+  expect(ready(child)).toBeNull();
+  expect(ready(owner)).toBeNull();
+
+  const { passes } = page.leg.record;
+  for (let tick = 0; tick < 10 && page.frames.size; tick++) {
+    page.clock += 80;
+    page.run_frame();
+    await page.idle();
+  }
+
+  expect(ready(child)).toBe("ready");
+  expect(ready(owner)).toBe("ready");
+  expect(passes[0].draws.map((draw) => draw.awake)).toEqual([0, 0]);
+  const amounts = passes.flatMap((pass) => pass.draws.map((draw) => draw.awake));
+  expect(amounts.some((amount) => amount > 0 && amount < 1)).toBe(true);
+  expect(amounts.filter((amount) => amount === 1)).toHaveLength(2);
+  expect(page.frames.size).toBe(0);
+  runtime.dispose();
+});
+
 test("entry of a nested effect transfers its runs from the visible owner", async () => {
   const page = make_page({ reduced_motion: true });
   page.panel.remove();
@@ -822,6 +857,7 @@ test("entry of a nested effect transfers its runs from the visible owner", async
   expect(ready(owner)).toBe("ready");
   expect(presenter(child)).toBeNull();
   expect(uploads).toEqual([["outer", "inner"]]);
+  expect(page.leg.record.passes[0].draws[0].awake).toBe(1);
 
   child.rect.top = 40;
   page.scroll();

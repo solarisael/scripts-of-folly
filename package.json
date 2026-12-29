@@ -4,6 +4,7 @@
   "type": "module",
   "repository": "https://github.com/solarisael/scripts-of-folly",
   "scripts": {
+    "check:atlas-shader": "bun scripts/check_shader.js atlas",
     "check:playbook-shaders": "bun scripts/check_shader.js playbooks",
     "check:terminal-shader": "bun scripts/check_shader.js terminal",
     "check:text-shader": "bun scripts/check_shader.js text",
@@ -16,7 +17,7 @@
     "book:build": "bun scripts/build_book.js",
     "book:check": "bun scripts/check_book.js",
     "lint": "sg scan src && sg test",
-    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/wgsl.js vision/wgsl.js terminal/terminal.wgsl playbooks/plaque/plaque.wgsl",
+    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/wgsl.js vision/wgsl.js terminal/terminal.wgsl playbooks/plaque/plaque.wgsl spatial/atlas.wgsl",
     "test": "bun test"
   },
   "dependencies": {
@@ -44,6 +45,7 @@
     "./gpu": "./src/gpu/runtime.js",
     "./scene": "./src/scene/index.js",
     "./scene/compositor": "./src/scene/compositor.js",
+    "./spatial": "./src/spatial/index.js",
     "./webgl2": "./src/webgl2/index.js",
     "./webgl2/shader-module": "./src/webgl2/shader_module.js",
     "./terminal": "./src/terminal/runtime.js",

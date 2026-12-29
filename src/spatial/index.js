@@ -1,0 +1,174 @@
+import { gpu_lifecycle } from "../gpu/admission.js";
+import { scene_for } from "../scene/index.js";
+import { add_atlas_planes } from "./planes.js";
+import { create_spatial } from "./world.js";
+import { SPATIAL_LAYOUT } from "../engine/abi.generated.js";
+
+export { create_spatial };
+export { SPATIAL_FLAG, SPATIAL_LOD, SPATIAL_LAYOUT } from "../engine/abi.generated.js";
+
+function presentation(world, view, options) {
+  const clock = view.performance ?? globalThis.performance;
+  const stats = { uploads: 0, bytes: 0, packs: 0, pack_ms: 0, last_pack_ms: 0, nodes: 0, edges: 0 };
+
+  let previous, timestamp, generation, packet;
+
+  function wants_frame(now) {
+    timestamp = now;
+    packet = null;
+    if (!world.awake) {
+      previous = undefined;
+      return false;
+    }
+
+    const elapsed = previous === undefined ? 0 : Math.max(0, now - previous);
+    previous = now;
+
+    const changed = world.step(elapsed);
+    if (!world.awake) previous = undefined;
+    return changed || world.awake;
+  }
+
+  function read() {
+    if (packet) {
+      // An intervening allocation may have detached both borrowed views.
+      if (!packet.nodes.buffer.byteLength) packet = world.pack();
+      return packet;
+    }
+
+    const start = clock.now();
+    packet = world.pack();
+    if (options.on_frame) queueMicrotask(options.on_frame.bind(null, timestamp));
+
+    if (generation === packet.generation) return packet;
+    generation = packet.generation;
+
+    stats.packs++;
+    stats.last_pack_ms = clock.now() - start;
+    stats.pack_ms += stats.last_pack_ms;
+
+    stats.nodes = packet.nodes.length / SPATIAL_LAYOUT.NODE_FLOATS;
+    stats.edges = packet.edges.length / SPATIAL_LAYOUT.EDGE_FLOATS;
+    return packet;
+  }
+
+  function upload(bytes) {
+    stats.uploads++;
+    stats.bytes += bytes;
+    if (options.on_upload) queueMicrotask(options.on_upload.bind(null, bytes));
+  }
+
+  return { wants_frame, read, upload, stats };
+}
+
+// Only explicit edits enqueue a render. Motion uses the compositor's shared
+// browser tick. A write during an in-flight draw gets one trailing render.
+function requests(signal, options) {
+  let output, pending, dirty = false;
+
+  async function drain() {
+    try {
+      while (dirty && !signal.aborted) {
+        dirty = false;
+        await output.render(options);
+      }
+      return !signal.aborted;
+    } catch (error) {
+      if (signal.aborted) return false;
+      throw error;
+    } finally {
+      pending = undefined;
+    }
+  }
+
+  function request() {
+    if (signal.aborted) return Promise.resolve(false);
+    dirty = true;
+
+    if (!pending) {
+      pending = Promise.resolve().then(drain);
+      // An automatic wake may have no caller awaiting its result.
+      pending.catch((error) => console.error("[Folly] Atlas render failed.", error));
+    }
+
+    return pending;
+  }
+
+  return { request, attach(value) { output = value; }, get pending() { return Boolean(pending); } };
+}
+
+export async function create_atlas(canvas, options = {}) {
+  const doc = canvas.ownerDocument;
+  const view = doc.defaultView ?? globalThis;
+  const size = {
+    width: options.width ?? (canvas.clientWidth || canvas.width),
+    height: options.height ?? (canvas.clientHeight || canvas.height),
+    pixel_ratio: options.dpr ?? (view.devicePixelRatio || 1),
+  };
+
+  const controller = new AbortController();
+  const signal = gpu_lifecycle(doc).signalFor({
+    signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
+  });
+  signal.throwIfAborted();
+
+  const queue = requests(signal, size);
+  const world = create_spatial({ doc, width: size.width, height: size.height, dpr: size.pixel_ratio }, queue.request);
+  const frame = presentation(world, view, options);
+  const scene = scene_for(doc);
+
+  const layer = scene.layer(doc.createElement("div"));
+  const dispose = () => controller.abort();
+  let surface;
+
+  signal.addEventListener("abort", () => {
+    surface?.disown(dispose);
+    try { layer.dispose(); } finally { world.dispose(); }
+  }, { once: true });
+
+  try {
+    const output = await scene.compose(canvas, {
+      backend: options.backend, open_gpu: options.open_gpu, zone: options.zone, signal,
+      max_pixels: options.max_pixels, share: options.share, levels: [0, 1, 2],
+      wants_frame: frame.wants_frame,
+      on_release: options.on_release,
+      on_recover: queue.request,
+    });
+    signal.throwIfAborted();
+
+    surface = scene.layer(canvas, { surface: true });
+    surface.own(dispose);
+    queue.attach(output);
+    add_atlas_planes(output, layer, frame.read, frame.upload);
+
+    return atlas_controls(world, output, size, frame, queue, dispose);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
+function atlas_controls(world, output, size, frame, queue, dispose) {
+  return {
+    node: world.node, edge: world.edge, territory: world.territory, anchor: world.anchor,
+    remove_node: world.remove_node, remove_edge: world.remove_edge, remove_territory: world.remove_territory,
+    target: world.target, highlight: world.highlight, slice: world.slice,
+    orbit: world.orbit, pan: world.pan, zoom: world.zoom, fly_to: world.fly_to,
+    hit: world.hit, ray: world.ray, render: queue.request, dispose,
+    get stats() { return { ...frame.stats, frames: output.stats.frames }; },
+    get disposed() { return world.disposed; },
+    get backend() { return output.backend; },
+    get awake() { return queue.pending || world.awake; },
+    get lod() { return world.lod; },
+    get view_proj() { return world.view_proj; },
+    viewport(width, height, dpr = size.pixel_ratio) {
+      if (!world.viewport(width, height, dpr)) return false;
+
+      size.width = width;
+      size.height = height;
+      size.pixel_ratio = dpr;
+
+      return true;
+    },
+  };
+}

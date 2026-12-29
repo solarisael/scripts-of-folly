@@ -40,6 +40,7 @@ export function fake_leg() {
                 frame: [...values.frame],
                 rect: [...values.rect],
                 clip: [...values.clip],
+                awake: values.base?.[3] ?? values.amount?.[0],
               });
             },
           });

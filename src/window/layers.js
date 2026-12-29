@@ -1,3 +1,4 @@
+import { draw_count } from "../scene/instanced.js";
 import { upload_picture } from "./pictures.js";
 
 const FIELD_FORMAT = "rgba8unorm";
@@ -59,6 +60,15 @@ function window_values(fields, uniforms, size = uniforms.resolution) {
   return values;
 }
 
+function layer_counts(vertices, instances) {
+  if (vertices === undefined && instances === undefined) return null;
+
+  return {
+    vertices: draw_count("vertices", vertices === undefined ? 3 : vertices),
+    instances: draw_count("instances", instances === undefined ? 1 : instances),
+  };
+}
+
 // Adds the layers of a definition to a compositor, in their order. A shader
 // gets what it declares: `win`, the pictures of the window by name, the fields
 // that the layer reads, and `<name>_sampler` for each of those.
@@ -66,7 +76,8 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
   const fields = new Map();
   const built = new Set();
 
-  for (const { kind, name, shader, reads = {}, format, ...options } of definition.layers) {
+  for (const { kind, name, shader, reads = {}, format, vertices, instances, ...options } of definition.layers) {
+    const counts = layer_counts(vertices, instances);
     const needs = shader_needs(shader);
     const read_names = Object.keys(reads);
     const sources = Object.values(reads).map((field) => {
@@ -88,6 +99,7 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
           ...create_samplers(gpu, api, sampled(drawn_names), "clamp-to-edge"),
           ...create_samplers(gpu, api, sampled([...file_names, ...read_names]), "mirror-repeat"),
         };
+
         let file_textures = {};
         const state = {
           textures: {},
@@ -95,14 +107,23 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
 
           refit() {
             const old = state.textures;
-            state.textures = upload_all(gpu, drawn_names, drawn());
-            state.effect.set(state.textures);
+            const next = upload_all(gpu, drawn_names, drawn());
+
+            try {
+              state.effect.set(next);
+            } catch (error) {
+              dispose_all(next);
+              throw error;
+            }
+
+            state.textures = next;
             dispose_all(old);
           },
 
           dispose() {
             built.delete(state);
             state.effect?.dispose?.();
+
             dispose_all(state.textures);
             dispose_all(file_textures);
             dispose_all(samplers);
@@ -112,13 +133,19 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
         try {
           file_textures = upload_all(gpu, file_names, files);
           state.textures = upload_all(gpu, drawn_names, drawn());
-          state.effect = api.effect(gpu, shader, {
+
+          const draw_options = {
             label: `folly-window-${definition.name}-${name ?? kind}`,
             set: {
               ...(needs.win && { win: window_values(needs.win, uniforms) }),
               ...file_textures, ...state.textures, ...samplers,
             },
-          });
+          };
+
+          state.effect = counts
+            ? api.draw(gpu, { shader, ...counts, ...draw_options })
+            : api.effect(gpu, shader, draw_options);
+
           // The replacement device may present to a different canvas format.
           const target = kind === "field" ? field_format : format ?? compositor.format;
           await state.effect.compile({ colors: [target] });
@@ -137,6 +164,7 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
 
         const values = needs.win ? { win: window_values(needs.win, uniforms, size) } : {};
         read_names.forEach((read, index) => { values[read] = textures[index]; });
+
         state.effect.set(values);
         pass.draw(state.effect);
       },

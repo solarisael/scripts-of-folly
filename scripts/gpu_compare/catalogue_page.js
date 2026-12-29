@@ -91,7 +91,8 @@ window.catalogue = {
     });
   },
   install() {
-    text = install_gpu_effects({ root: grid, ...options });
+    // Compare the finished shaders, not how far each device got into its bloom.
+    text = install_gpu_effects({ root: grid, instant: true, ...options });
   },
   pending() {
     return cases.filter(({ effects, target, panel }) => effects.length &&

@@ -84,6 +84,9 @@ function update_values(handle, entry, clock, now) {
   const { rect, clip, ripple } = values;
   const drop = handle.water?.drop;
   const update_wave = drop || ripple?.[3];
+  const awake = entry.item?.awake ?? 1;
+  const fading = values.base && values.base[3] !== awake;
+  if (fading) values.base[3] = awake;
 
   // A paused draw keeps its own time. The rest of the frame is the page's.
   if (handle.time !== undefined) {
@@ -105,7 +108,7 @@ function update_values(handle, entry, clock, now) {
   // VGPU packs every supplied binding. Stable tiles need only a clock
   // update unless the reader has disturbed this part of the water.
   if (
-    !values.transition &&
+    !values.transition && !fading &&
     rect[0] === entry.rect.left && rect[1] === entry.rect.top &&
     rect[2] === entry.rect.width && rect[3] === entry.rect.height &&
     clip[0] === entry.clip.left && clip[1] === entry.clip.top &&
@@ -431,7 +434,7 @@ export async function create_gpu_backend(
     if (!pool) {
       pool = { idle: [], loading: load_text_shader(key) };
 
-      if (key === "image_blur") pool.blend = "premultiplied";
+      if (key === "image_blur" || key === "image_mix") pool.blend = "premultiplied";
 
       pools.set(key, pool);
     }
@@ -498,7 +501,7 @@ export async function create_gpu_backend(
       if (!alive()) throw new Error("Water upload became stale");
     }
 
-    let texture, soft_texture, drawable;
+    let texture, soft_texture, drawable, base;
 
     // Compilation needs the draw and target format, not the glyph upload.
     const compile_and_settle = async () => {
@@ -516,6 +519,7 @@ export async function create_gpu_backend(
         const base_color = parameter_sets.find((values) => values?.base_color)
           ?.base_color ?? captured.base_color;
 
+        base = [...color(base_color, [1, 1, 1]), 1];
         drawable = take_draw(pool, kind);
         drawable.set({
           glyph: texture,
@@ -527,7 +531,7 @@ export async function create_gpu_backend(
             Math.max(1, finite(captured.font_size, 16)),
             kind === "panel" ? 1 : 0,
           ],
-          base: [...color(base_color, [1, 1, 1]), 1],
+          base,
           ...pack_effects(kind === "transition" ? [] : effect_names, parameter_sets),
           ...(kind === "transition" && { transition: ZERO, travel: ZERO }),
           ...(field && { water_bank: field, variation: water.variation, ripple: ZERO }),
@@ -558,6 +562,8 @@ export async function create_gpu_backend(
     if (kind === "transition") {
       values.transition = new Float32Array(4);
       values.travel = new Float32Array(4);
+    } else {
+      values.base = base;
     }
 
     const handle = {
@@ -600,7 +606,7 @@ export async function create_gpu_backend(
   // `groups` holds { names, parameter_sets } for each group of an ordered
   // sequence, GPU names only. Throws a sequence refusal when the images
   // would exceed a limit: nothing is allocated before that decision.
-  const prepare_sequence = async (captured, groups, time) => {
+  const prepare_sequence = async (captured, groups, time, progressive = true) => {
     if (!alive()) throw new Error("vgpu backend is not alive");
     if (!captured?.canvas)
       throw new Error("vgpu prepare requires a captured canvas");
@@ -625,8 +631,9 @@ export async function create_gpu_backend(
     const steps = sequence_steps(groups, dpr);
     const filters = steps.some((step) => step.blur || step.masks);
     // Every program loads before any GPU object exists.
-    const [blur_pool, ...ink_pools] = await Promise.all([
+    const [blur_pool, mix_pool, ...ink_pools] = await Promise.all([
       filters ? open_pool("image_blur") : null,
+      progressive && steps.length > 1 ? open_pool("image_mix") : null,
       ...steps.map((step, index) =>
         !index || step.names.length
           ? open_pool(program_key("text", step.names))
@@ -641,7 +648,7 @@ export async function create_gpu_backend(
       ?.base_color ?? captured.base_color;
     const base = [...color(base_color, [1, 1, 1]), 1];
     const taken = [];
-    let texture, soft_texture, draws;
+    let texture, soft_texture, draws, mix;
 
     const take = (pool, bindings) => {
       const drawable = take_draw(pool, "sequence");
@@ -669,6 +676,12 @@ export async function create_gpu_backend(
         const filter = () => take(blur_pool, {
           image: texture, image_sampler: sampler, source: UNIT, kernel: ZERO,
         });
+
+        if (mix_pool) {
+          mix = take(mix_pool, {
+            glyph: texture, glyph_sampler: sampler, image: texture, letters: UNIT, amount: ZERO,
+          });
+        }
 
         draws = steps.map((step, index) => ({
           draw: ink_pools[index] ? take(ink_pools[index], {
@@ -710,8 +723,9 @@ export async function create_gpu_backend(
       rect: [0, 0, 0, 0],
       clip: [0, 0, 0, 0],
     };
+    if (steps.length === 1) values.base = base;
     const sequence = create_sequence(
-      { api, gpu, format: canvas_format, span_of }, layout, { width, height }, draws,
+      { api, gpu, format: canvas_format, span_of }, layout, { width, height }, draws, mix,
     );
     const handle = {
       // The draw of the last pass. encode_text sets it from the sequence.

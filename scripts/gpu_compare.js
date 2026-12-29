@@ -33,9 +33,11 @@
 //                        when it rests, and how each failure ends.
 //   --routes <rounds>    Check animated swaps, history, BFCache and recovery
 //                        under CSP on both backends. Requires BFCache enabled.
+//   --atlas [directory]  Exercise 10,000 nodes, 5,000 edges and a live plaque
+//                        on both hardware backends. Optionally save screenshots.
 
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { mkdirSync, statSync } from "node:fs";
+import { copyFileSync, mkdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import puppeteer from "puppeteer-core";
@@ -43,6 +45,7 @@ import { catalogue_html, compare_catalogue } from "./gpu_compare/catalogue.js";
 import { compare_scenes, check_shared_page, scene_html } from "./gpu_compare/scenes.js";
 import { check_windows, window_html, write_shaders } from "./gpu_compare/windows.js";
 import { check_routes } from "./gpu_compare/routes.js";
+import { atlas_html, check_atlas } from "./gpu_compare/atlas.js";
 
 const here = import.meta.dir;
 const repository = resolve(here, "..");
@@ -58,18 +61,20 @@ const backend = option("backend", null);
 const shared_directory = option("shared", null);
 const window_directory = option("windows", null);
 const routes = flag("routes");
+const atlas = flag("atlas");
+const standalone = routes || atlas;
 const rounds = Number(option("routes", "0"));
 if (routes && (!Number.isSafeInteger(rounds) || rounds < 1))
   throw new Error("--routes takes a positive number of rounds.");
-if (!before && !shared_directory && !window_directory && !routes) {
+if (!before && !shared_directory && !window_directory && !standalone) {
   console.error("gpu:compare needs --before <revision or directory>.");
   process.exit(2);
 }
 const settle = Number(option("settle", "900"));
 const scene_directory = shared_directory ?? option("scenes", null);
-const both_backends = scene_directory ?? window_directory ?? routes;
-if (routes && (window_directory || scene_directory || before || flag("bench") || flag("stale")))
-  throw new Error("Run --routes separately from other comparisons.");
+const both_backends = scene_directory ?? window_directory ?? standalone;
+if (standalone && [routes && atlas, window_directory, scene_directory, before, flag("bench"), flag("stale")].some(Boolean))
+  throw new Error("Run --routes and --atlas separately from other comparisons.");
 const port = Number(option("port", "4399"));
 const stale_rounds = Number(option("stale", "0"));
 const bench_rounds = Number(option("bench", "0"));
@@ -78,7 +83,7 @@ const modes = option("motion", "reduced,full").split(",");
 
 if (backend !== null && !["webgpu", "webgl2"].includes(backend))
   throw new Error("--backend takes webgpu or webgl2.");
-if (both_backends && backend) throw new Error("--scenes, --shared, --windows and --routes check both backends.");
+if (both_backends && backend) throw new Error("--scenes, --shared, --windows, --routes and --atlas check both backends.");
 if (window_directory && scene_directory) throw new Error("Run --windows separately from --scenes and --shared.");
 if (catalogue && (both_backends || stale_rounds || bench_rounds))
   throw new Error("Run --catalogue separately from --scenes, --shared, --windows, --stale and --bench.");
@@ -122,6 +127,7 @@ const trees = {
 };
 const fixtures = join(here, "gpu_compare");
 const [html, script] = catalogue ? [catalogue_html, "catalogue_page.js"]
+  : atlas ? [atlas_html, "atlas_page.js"]
   : routes ? [window_html, "route_page.js"]
   : window_directory ? [window_html, "window_page.js"]
   : scene_directory ? [scene_html, "scene_page.js"]
@@ -135,6 +141,7 @@ for (const [name, tree] of Object.entries(trees)) {
   writeFileSync(join(source, "main.js"), page_script.replaceAll("__REPO__", tree));
 
   if (window_directory || routes) await write_shaders(source);
+  if (atlas) copyFileSync(join(fixtures, "atlas_probe.js"), join(source, "atlas_probe.js"));
 
   const result = await Bun.build({
     entrypoints: [join(source, "index.html")],
@@ -144,6 +151,8 @@ for (const [name, tree] of Object.entries(trees)) {
     console.error(result.logs);
     throw new Error(`The page of the ${name} tree does not build.`);
   }
+  // The plaque resolves its marble relative to import.meta.url at run time.
+  if (atlas) copyFileSync(join(tree, "src/playbooks/plaque/stone.webp"), join(work, `dist-${name}`, "stone.webp"));
 }
 
 const server = Bun.serve({
@@ -165,6 +174,13 @@ const server = Bun.serve({
     if (!(await file.exists())) return new Response("not found", { status: 404 });
 
     const response = new Response(file);
+
+    if (atlas) {
+      // High-resolution performance.now() for short CPU and WASM timings.
+      response.headers.set("Cross-Origin-Opener-Policy", "same-origin");
+      response.headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+    }
+
     if (routes)
       response.headers.set("Content-Security-Policy", url.searchParams.has("block-wasm")
         ? "script-src 'self'"
@@ -357,7 +373,8 @@ let failed = false;
 try {
   const requested = both_backends ? "webgpu + webgl2" : backend ?? (browser_url ? "auto" : "webgl2");
 
-  if (catalogue || backend || window_directory || routes) {
+  const hardware = backend || window_directory || standalone;
+  if (catalogue || hardware) {
     // Brave masks adapter names in page scripts. Ask Chromium itself.
     const session = await browser.target().createCDPSession();
     const { gpu } = await session.send("SystemInfo.getInfo");
@@ -365,11 +382,13 @@ try {
     const adapter = gpu.auxAttributes?.glRenderer ?? gpu.devices.map((d) => d.deviceString).join(", ");
     console.log(`${await browser.version()}: requested ${requested}, adapter ${adapter}`);
 
-    if ((backend || window_directory || routes) && (!adapter.trim() || /swiftshader|llvmpipe|lavapipe|softpipe|software/i.test(adapter)))
+    if (hardware && (!adapter.trim() || /swiftshader|llvmpipe|lavapipe|softpipe|software/i.test(adapter)))
       throw new Error(`Not hardware: ${adapter}`);
   }
 
-  if (routes) {
+  if (atlas) {
+    await check_atlas(browser, `http://127.0.0.1:${server.port}/after/`, option("atlas"));
+  } else if (routes) {
     await check_routes(browser, `http://127.0.0.1:${server.port}/after/`, rounds);
   } else if (catalogue) {
     await compare_catalogue(browser, `http://127.0.0.1:${server.port}`, modes, requested);

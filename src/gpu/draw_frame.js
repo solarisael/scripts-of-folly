@@ -1,4 +1,5 @@
 import { FRAME_STATE } from "../engine/abi.generated.js";
+import { awakening } from "../engine/awakening.js";
 import { draw_text } from "./text_frame.js";
 import { create_visible_clip } from "./visibility.js";
 
@@ -26,7 +27,7 @@ function active_scenes(compositions, now) {
   return scenes;
 }
 
-function visible_text(texts, still, request, doc, view) {
+function visible_text(texts, still, request, doc, view, now) {
   const items = [];
   let clip;
 
@@ -34,15 +35,19 @@ function visible_text(texts, still, request, doc, view) {
 
   for (const client of texts) {
     for (const item of client.items.values()) {
-      if (request === FRAME_STATE.CLEAN && !item.animated) continue;
+      const waking = item.awake < 1;
+      if (request === FRAME_STATE.CLEAN && !item.animated && !waking) continue;
 
       clip ??= create_visible_clip(doc, view);
 
       try {
-        if (!clip(item)) {
+        const visible = clip(item);
+        if (!visible) {
           client.restore_target(item.target);
           continue;
         }
+
+        if (waking) item.bloom ??= awakening(item.target, doc, visible);
       } catch (error) {
         clip = null;
         item.fail(error);
@@ -50,10 +55,19 @@ function visible_text(texts, still, request, doc, view) {
       }
 
       // DOM scrolling moves the presenter, not the pixels in it.
-      if (item.presented && (!item.animated || (still && request === FRAME_STATE.VISIBILITY))) continue;
+      if (!waking && item.presented && (!item.animated || (still && request === FRAME_STATE.VISIBILITY))) continue;
 
       items.push(item);
     }
+  }
+
+  // Register the entire visible batch before sampling: distance controls
+  // delay, not draw order, and a nested capture precedes its owner.
+  for (const item of items) {
+    if (!item.bloom) continue;
+
+    item.awake = item.bloom.sample(now, still);
+    if (item.awake === 1) item.bloom = null;
   }
 
   return items;
@@ -82,7 +96,7 @@ export async function draw_frame(page, renderer, now, token, live) {
   const { api, texts, compositions, budget, document_value, view, motion, clock, dispatch } = page;
 
   const still = motion?.matches === true;
-  const items = visible_text(texts, still, api.frame_take_text(), document_value, view);
+  const items = visible_text(texts, still, api.frame_take_text(), document_value, view, now);
   const scenes = active_scenes(compositions, now);
 
   if (!live()) return false;
@@ -97,7 +111,8 @@ export async function draw_frame(page, renderer, now, token, live) {
     return false;
   }
 
-  const again = (!still && items.some((item) => item.animated)) || scenes.some((scene) => scene.continues);
+  const again = (!still && items.some((item) => item.animated || item.awake < 1)) ||
+    scenes.some((scene) => scene.continues);
 
   dispatch(api.frame_submit(token, still, again));
   const frame_ms = api.frame_period();

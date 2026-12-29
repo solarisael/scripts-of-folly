@@ -4,8 +4,7 @@ import { simplex3d } from "@vgpu/wgsl-std/noise/simplex";
 // Words carved into a slab of worn marble. The veins are a baked picture inside
 // the stone, the words are the page's own letters pressed in, and old gold leaf
 // survives in some of them. The stone is honed and not polished: only the gold
-// glints. One light falls across it. The light follows the pointer; with no
-// pointer it is the morning, low and slow.
+// glints. The light follows the pointer, then settles into low morning sun.
 struct Window {
   resolution: vec2f,
   pixel_ratio: f32,
@@ -15,6 +14,7 @@ struct Window {
   motion: f32,
   scheme: f32,
   seed: f32,
+  awake: f32,
   // The captured letters in CSS pixels: the padding on two axes, then the size.
   ink_box: vec4f,
   // The pointer in canvas CSS pixels, then its presence from 0 to 1.
@@ -63,6 +63,19 @@ fn letters(point: vec2f) -> f32 {
   let inside = step(vec2f(0.0), uv) * step(uv, vec2f(1.0));
 
   return textureSampleLevel(ink, ink_sampler, uv, 0.0).a * inside.x * inside.y;
+}
+
+// The flat panel in styles.css, with the same captured strokes as the cut.
+// Keep the inset transparent until the shadow arrives with the stone.
+fn plain_panel(point: vec2f, slab: Slab) -> vec4f {
+  let paper = vec3f(201.0, 196.0, 186.0) / 255.0;
+  let words = vec3f(29.0, 26.0, 22.0) / 255.0;
+  let radius = 3.2;
+  let corner = abs(point - slab.center) - slab.half_size + vec2f(radius);
+  let distance = length(max(corner, vec2f(0.0))) - radius;
+  let coverage = clamp(0.5 - distance * win.pixel_ratio, 0.0, 1.0);
+
+  return vec4f(mix(paper, words, letters(point)), 1.0) * coverage;
 }
 
 // The chisel leaves a sloped wall, and the years round it.
@@ -229,6 +242,14 @@ fn gleam(normal: vec3f, toward: vec3f, tightness: f32) -> f32 {
   var slab: Slab;
   slab.center = size * 0.5;
   slab.half_size = size * 0.5 - win.frame_inset;
+
+  let bloom = smoothstep(0.0, 1.0, win.awake);
+  var plain = vec4f(0.0);
+  if (bloom < 1.0) {
+    plain = plain_panel(point, slab);
+    if (bloom <= 0.0) { return plain; }
+  }
+
   let broken = wound(point, slab);
   let distance = slab_distance(point, slab, broken);
   let inside = 1.0 - smoothstep(-0.6, 0.6, distance);
@@ -242,7 +263,7 @@ fn gleam(normal: vec3f, toward: vec3f, tightness: f32) -> f32 {
     * smoothstep(0.0, 12.0, margin);
 
   if (inside <= 0.0) {
-    return vec4f(0.0, 0.0, 0.0, shade);
+    return mix(plain, vec4f(0.0, 0.0, 0.0, shade), bloom);
   }
 
   let step_px = 0.8;
@@ -311,5 +332,5 @@ fn gleam(normal: vec3f, toward: vec3f, tightness: f32) -> f32 {
   let shown = pow(clamp(lit, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
   let alpha = inside + shade * (1.0 - inside);
 
-  return vec4f(shown * inside, alpha);
+  return mix(plain, vec4f(shown * inside, alpha), bloom);
 }

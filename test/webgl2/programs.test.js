@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { effect } from "../../src/webgl2/index.js";
+import { draw, effect } from "../../src/webgl2/index.js";
 import { encode } from "../../src/webgl2/programs.js";
 import { shader_module } from "../../src/webgl2/shader_module.js";
 import { calls_of, fake_gl } from "./fake_gl.js";
@@ -111,9 +111,105 @@ test("without KHR_parallel_shader_compile a compile still resolves", async () =>
 const uploads = (calls) =>
   calls_of(calls, "bufferSubData").map(([, , bytes]) => [...new Float32Array(bytes)]);
 
+const vertex_block = {
+  bytes: 16,
+  fields: [
+    { name: "_group_0_binding_0_vs.viewport", UNIFORM_TYPE: "FLOAT_VEC2" },
+    { name: "_group_0_binding_0_vs.pixel", UNIFORM_TYPE: "FLOAT", UNIFORM_OFFSET: 8 },
+    { name: "_group_0_binding_0_vs.edges", UNIFORM_TYPE: "FLOAT", UNIFORM_OFFSET: 12 },
+  ],
+};
+const fragment_block = {
+  bytes: 32,
+  fields: [
+    { name: "_group_0_binding_0_fs.edges", UNIFORM_TYPE: "FLOAT", UNIFORM_OFFSET: 12 },
+    { name: "_group_0_binding_0_fs.tint", UNIFORM_OFFSET: 16 },
+  ],
+};
+
+for (const first of ["vertex", "fragment"]) {
+  test(`an instanced draw packs both stages into one UBO (${first} reflected first)`, () => {
+    const texture_name = "_group_0_binding_1_vs";
+    const { gpu, calls, programs, buffers } = make_gpu({
+      blocks: first === "vertex"
+        ? [vertex_block, fragment_block]
+        : [fragment_block, vertex_block],
+      uniforms: [texture_name, "naga_vs_first_instance"],
+    });
+    const source = shader_module(
+      {
+        version: 2,
+        wgsl: `@group(0) @binding(0) var<uniform> plane: Plane;
+               @group(0) @binding(1) var data_tex: texture_2d<f32>;`,
+      },
+      { vert: "#version 300 es\n// vertex", frag: FRAG },
+    );
+    const data_tex = { gpu: { handle: {}, format: "rgba32float" } };
+    const plane = {
+      viewport: [640, 480],
+      pixel: 0.5,
+      edges: 1,
+      tint: [1, 0.5, 0, 0.75],
+    };
+    const drawable = draw(gpu, { shader: source, vertices: 6 });
+
+    drawable.set({ plane, data_tex });
+    encode(drawable, { instances: 10_000, firstInstance: 3 });
+
+    expect(buffers.size).toBe(1);
+    expect(calls_of(calls, "uniformBlockBinding")).toEqual([
+      [programs[0], 0, 0],
+      [programs[0], 1, 0],
+    ]);
+    expect(calls_of(calls, "bufferData")).toEqual([["UNIFORM_BUFFER", 32, "DYNAMIC_DRAW"]]);
+    expect(uploads(calls)).toEqual([[640, 480, 0.5, 1, 1, 0.5, 0, 0.75]]);
+    expect(calls_of(calls, "uniform1i")).toEqual([[texture_name, 0]]);
+    expect(calls_of(calls, "bindTexture")).toEqual([["TEXTURE_2D", data_tex.gpu.handle]]);
+    expect(calls_of(calls, "bindSampler")).toEqual([[0, null]]);
+    expect(calls_of(calls, "uniform1ui")).toEqual([["naga_vs_first_instance", 3]]);
+    expect(calls_of(calls, "drawArraysInstanced")).toEqual([["TRIANGLES", 0, 6, 10000]]);
+
+    calls.length = 0;
+    plane.tint[3] = 0.25;
+    encode(drawable.set({ plane }), { instances: 2 });
+    expect(uploads(calls)).toEqual([[640, 480, 0.5, 1, 1, 0.5, 0, 0.25]]);
+    expect(calls_of(calls, "uniform1ui")).toEqual([["naga_vs_first_instance", 0]]);
+
+    calls.length = 0;
+    encode(drawable.set({ plane }), { instances: 1 });
+    expect(uploads(calls)).toEqual([]);
+  });
+}
+
+test("a shared array packs the longest active prefix once, with its std140 stride", () => {
+  const block = (stage, count) => ({
+    bytes: 48,
+    fields: [{
+      name: `_group_0_binding_0_${stage}.points[0]`,
+      UNIFORM_TYPE: "FLOAT_VEC2",
+      UNIFORM_ARRAY_STRIDE: 16,
+      UNIFORM_SIZE: count,
+    }],
+  });
+  const { gpu, calls } = make_gpu({ blocks: [block("fs", 1), block("vs", 3)] });
+  let reads = 0;
+  const plane = {
+    get points() {
+      reads += 1;
+      return [[1, 2], [3, 4], [5, 6]];
+    },
+  };
+  encode(effect(gpu, shader(), { set: { plane } }));
+  expect(uploads(calls)).toEqual([[1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0]]);
+  expect(reads).toBe(1);
+});
+
 test("updating a clock uploads only changed uniform bytes, including mutations of omitted bindings", () => {
   const { gpu, calls } = make_gpu({
-    uniform_names: ["_group_0_binding_0_fs.frame", "_group_0_binding_1_fs.time"],
+    blocks: [
+      { bytes: 16, fields: [{ name: "_group_0_binding_0_fs.frame" }] },
+      { bytes: 16, fields: [{ name: "_group_0_binding_1_fs.time" }] },
+    ],
   });
   const plane = { frame: new Float32Array([0, 1, 3, 4]) };
   const clock = { time: [1, 0, 0, 0] };

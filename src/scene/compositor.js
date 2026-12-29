@@ -1,62 +1,52 @@
 import { scene_for } from "./index.js";
 import { create_composition } from "./composition_draw.js";
 import { engine } from "../engine/index.js";
-import { join_gpu_page, zone_id } from "../gpu/lifecycle.js";
+import { join_gpu_page } from "../gpu/lifecycle.js";
 import { surfaces } from "../gpu/snapshot.js";
-import { accepted_levels } from "../gpu/budget.js";
+import { composition_options } from "./composition_options.js";
 
 const active_outputs = new WeakSet();
 
-function options_for(canvas, options) {
-  const { backend = "auto", max_pixels = 1048576, share = 1, wants_frame, on_release, on_recover } = options;
-
-  if (!["auto", "webgpu", "webgl2"].includes(backend))
-    throw new RangeError("Unknown scene backend.");
-  if (!Number.isSafeInteger(max_pixels) || max_pixels < 1)
-    throw new RangeError("The scene pixel budget must be positive.");
-  if (!Number.isFinite(share) || share <= 0)
-    throw new RangeError("A composition share must be positive.");
-
-  if (wants_frame !== undefined && typeof wants_frame !== "function")
-    throw new TypeError("wants_frame must be a function.");
-  if (on_release !== undefined && typeof on_release !== "function")
-    throw new TypeError("on_release must be a function.");
-  if (on_recover !== undefined && typeof on_recover !== "function")
-    throw new TypeError("on_recover must be a function.");
+function claim_output(canvas, signal) {
   if (active_outputs.has(canvas)) throw new Error("This canvas already has a compositor.");
 
-  options.signal?.throwIfAborted();
-  const accepted = accepted_levels(options.levels);
-  const id = zone_id(options.zone);
-
+  signal?.throwIfAborted();
   const doc = canvas.ownerDocument;
   const owner = engine(doc);
 
   if (owner.stopped) throw owner.failure ?? new Error("The page GPU is unavailable.");
 
-  const output = scene_for(doc).layer(canvas, { surface: true });
-
-  return { accepted, id, doc, output, backend, max_pixels, share };
+  return scene_for(doc).layer(canvas, { surface: true });
 }
 
-function bind_inputs(add) {
+function compositor_handle(lifecycle, composition, add, dispose, render) {
   return {
+    get backend() { return lifecycle.renderer?.backend ?? null; },
+    get format() { return composition.format; },
+    get stats() { return composition.stats; },
+
+    dispose, render,
     source: (layer, image, options) => add("source", layer, image, options),
     backdrop: (layer, options) => add("backdrop", layer, null, options),
     field: (layer, options) => add("field", layer, null, options),
     plane: (layer, options) => add("plane", layer, null, options),
+    instanced: (layer, options) => add("instanced", layer, null, options),
   };
 }
 
 export async function create_compositor(canvas, options = {}) {
   const { open_gpu, wants_frame, on_release, on_recover, signal } = options;
-  const { accepted, id, doc, output, backend, max_pixels, share } = options_for(canvas, options);
+  const { accepted, id, backend, max_pixels, share } = composition_options(options);
+  const doc = canvas.ownerDocument;
+
+  const output = claim_output(canvas, signal);
   const composition = create_composition(canvas, backend, max_pixels);
   const owns_surface = !surfaces.has(canvas);
 
   let lifecycle, frame, budget, leave;
   let disposed = false, paused = true, opening = true;
   let retry = null, pending = null, flight = null;
+
   let dimensions = {};
 
   const client = {
@@ -69,9 +59,7 @@ export async function create_compositor(canvas, options = {}) {
 
       return this.requested || this.continues;
     },
-    release,
-    recover,
-    draw,
+    release, recover, draw,
   };
 
   function release(reason, recoverable = false) {
@@ -98,6 +86,7 @@ export async function create_compositor(canvas, options = {}) {
     paused = true;
     client.continues = false;
     client.handle = {};
+
     composition.release();
   }
 
@@ -272,12 +261,5 @@ export async function create_compositor(canvas, options = {}) {
     throw error;
   }
 
-  return {
-    get backend() { return lifecycle.renderer?.backend ?? null; },
-    get format() { return composition.format; },
-    ...bind_inputs(add),
-    get stats() { return composition.stats; },
-    dispose,
-    render,
-  };
+  return compositor_handle(lifecycle, composition, add, dispose, render);
 }

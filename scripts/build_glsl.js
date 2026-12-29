@@ -68,8 +68,16 @@ export const PLAYBOOK_SHADERS = ["plaque"].map((name) => ({
   glsl: `src/playbooks/${name}/glsl.generated.js`,
 }));
 
+export const ATLAS_SHADER = {
+  source: "src/spatial/atlas.wgsl",
+  name: "atlas",
+  shader: "src/spatial/wgsl.generated.js",
+  glsl: "src/spatial/glsl.generated.js",
+};
+
 const SHADERS = [
   ...TEXT_SHADERS,
+  ATLAS_SHADER,
   {
     source: "src/vision/wgsl.js",
     name: "BANNER_WGSL",

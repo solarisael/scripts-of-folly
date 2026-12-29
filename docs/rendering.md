@@ -102,7 +102,9 @@ It does not start a second concurrent draw. Capture requests can still use the n
 
 `data-site-fps` selects the target rate. Use a positive number or `display` for the display rate. The default is 60 frames per second.
 The cap applies to draws and copies during scrolling. A static effect such as Gradient keeps its picture between changes.
-Reduced motion sets the text clock to zero. A composition controls its own motion with `wants_frame`.
+Visible text blends from native ink into the shader treatment. Folly starts near the viewport center but still captures a nested target before its parent.
+Reduced motion skips the blend and sets the text clock to zero. A composition controls its own motion with `wants_frame`.
+Set `instant: true` on `install_gpu_effects()` to skip only the entrance and keep the effect clock running.
 
 | Change | Work that follows |
 | --- | --- |
