@@ -6,10 +6,11 @@
 //   ./presentation.js  the presenter canvas of an item
 //   ./frame_loop.js    when a frame draws, and the frame itself
 //   ./lifecycle.js     the renderer: boot, loss and disposal
+import { engine } from "../engine/index.js";
 import { WIDE_CAPTURE_PADDING } from "./blur_levels.js";
 import { capture_text, resize_key } from "./text_capture.js";
 import { read_effect_parameters } from "./parameters.js";
-import { join_gpu_page } from "./lifecycle.js";
+import { join_gpu_page, zone_id } from "./lifecycle.js";
 import { create_visible_clip } from "./visibility.js";
 import {
   PANEL_READY_ATTRIBUTE,
@@ -93,6 +94,7 @@ export { capture_text } from "./text_capture.js";
 export { open_webgpu, webgpu_init_options, within as within_gpu_limit } from "./open_gpu.js";
 export function install_gpu_effects({
   root = document,
+  zone,
   backend = "auto",
   open_gpu = undefined,
   ignore_mutation = undefined,
@@ -128,11 +130,29 @@ export function install_gpu_effects({
   let refresh_epoch = null;
   let queued_again = false;
   let disposed = false;
-  const { budget, frame, lifecycle, leave } = join_gpu_page(document_value, { backend, open_gpu }, {
+  const { budget, frame, lifecycle, leave } = join_gpu_page(document_value, { backend, open_gpu, zone: zone_id(zone) }, {
     root, items, restore_target, restore_all_targets,
-    release: release_targets,
+    release: release_targets, recover: refresh,
   }, "text");
-  const alive = (token) => !disposed && lifecycle.is_alive(token);
+  const e = engine(document_value);
+  const alive = (token) => !disposed && lifecycle.is_alive(token.device) &&
+    e.step(122, token.route, e.epoch, token.device, lifecycle.epoch);
+
+  cleanup.push(e.on("swap", () => {
+    capture_requested = queued_again = recheck_deferred = false;
+    refresh_promise = refresh_epoch = null;
+
+    view.clearTimeout(settle_timer);
+    settle_timer = null;
+    cancel_warm();
+  }));
+  cleanup.push(e.on("swapped", () => {
+    if (refresh_epoch?.route !== e.epoch && !lifecycle.failed) {
+      full_refresh = true;
+      schedule_refresh();
+    }
+  }));
+
   // The frame that each pause holds, by the element that carries the pause.
   const held_times = new WeakMap();
 
@@ -680,15 +700,13 @@ export function install_gpu_effects({
       frame.cancel_capture(schedule_refresh);
       capture_requested = false;
     }
-    const token = lifecycle.epoch;
-
-    if (refresh_promise && refresh_epoch === token) {
+    if (refresh_promise && alive(refresh_epoch)) {
       queued_again = true;
       return;
     }
 
     // A lost device's outstanding upload might never settle.
-    refresh_epoch = token;
+    const token = refresh_epoch = { device: lifecycle.epoch, route: e.epoch };
     refresh_promise = Promise.resolve().then(async () => {
       do {
         if (!alive(token)) break;
@@ -710,7 +728,7 @@ export function install_gpu_effects({
 
       refresh_promise = null;
 
-      if (disposed || capture_requested) return;
+      if (!alive(token) || capture_requested) return;
 
       // The loader waits for visible ink, not speculation or later scrolling.
       if (mode === "refresh")

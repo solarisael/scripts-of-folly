@@ -63,7 +63,7 @@ test("the first caller can leave mid-request without taking a document client or
   expect(device.count()).toEqual([1, 1]);
 });
 
-test("last cancellation retires the late answer before another device is admitted", async () => {
+test("last cancellation releases admission before the late device arrives", async () => {
   const doc = {};
   const started = Promise.withResolvers();
   const gate = Promise.withResolvers();
@@ -78,13 +78,11 @@ test("last cancellation retires the late answer before another device is admitte
   await started.promise;
   controller.abort();
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-  const next = shared_gpu(doc, () => {
-    expect(device.count()).toEqual([1, 1]);
-
-    return device.start();
-  });
+  const lease = await shared_gpu(doc, device.start);
+  expect(device.count()).toEqual([1, 0]);
   gate.resolve();
-  const lease = await next;
+  await gpu_lifecycle(doc).open(() => {});
+  expect(device.count()).toEqual([2, 1]);
   expect(lease.gpu.disposed).toBe(false);
   gpu_lifecycle(doc).stop();
   expect(device.count()).toEqual([2, 2]);
@@ -153,7 +151,12 @@ test("async validation reaches only the issuing lease; a real loss closes all ac
   expect(a.gpu.disposed).toBe(true);
   expect(b.gpu.disposed).toBe(true);
   expect(device.count()).toEqual([1, 1]);
-  await expect(shared_gpu(doc, device.start)).rejects.toThrow(/this visit/);
+  await expect(shared_gpu(doc, device.start)).rejects.toThrow(/recovering/);
+
+  const replacement = physical();
+  const fresh = await gpu_lifecycle(doc).swap(() => shared_gpu(doc, replacement.start));
+  expect(fresh.gpu.gpu).toBe(replacement.native);
+  gpu_lifecycle(doc).stop();
 });
 
 test("overlapping page submissions claim only their own validation, even after a throw", async () => {
@@ -416,7 +419,7 @@ test("WebGL shares its driver but does not resize, destroy or report a sibling's
   expect(calls_of(calls, "deleteTexture")).toHaveLength(2);
   expect(gl.isContextLost()).toBe(false);
   gl.getExtension("WEBGL_lose_context").loseContext();
-  expect(() => b.api.frame(b.gpu, () => {})).toThrow(/this visit/);
+  expect(() => b.api.frame(b.gpu, () => {})).toThrow(/device lost/);
   expect(b.gpu.disposed).toBe(true);
 });
 

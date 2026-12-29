@@ -247,8 +247,8 @@ function make_page({ reduced_motion = false } = {}) {
       return next_frame;
     },
     cancelAnimationFrame: (id) => frames.delete(id),
-    setTimeout(callback) {
-      timers.set(++next_frame, { callback, resize: dispatching_resize });
+    setTimeout(callback, delay) {
+      timers.set(++next_frame, { callback, delay, resize: dispatching_resize });
 
       return next_frame;
     },
@@ -263,6 +263,7 @@ function make_page({ reduced_motion = false } = {}) {
     visibilityState: "visible",
     defaultView: view,
     createElement: (tag) => new FakeElement(tag),
+    querySelectorAll: (selector) => page.document.body.querySelectorAll(selector),
     createRange: () => ({
       selectNodeContents(node) { this.node = node; },
       getClientRects: () => [],
@@ -317,6 +318,14 @@ function make_page({ reduced_motion = false } = {}) {
     for (const listener of view_listeners.get("resize") ?? []) listener();
     dispatching_resize = false;
   };
+  page.advance = (delay) => {
+    for (const [id, timer] of [...timers]) {
+      if (timer.delay !== delay) continue;
+
+      timers.delete(id);
+      timer.callback();
+    }
+  };
   page.settle_resize = () => {
     for (const [id, timer] of timers) {
       if (!timer.resize) continue;
@@ -340,6 +349,26 @@ function make_page({ reduced_motion = false } = {}) {
 
   return page;
 }
+
+test("history remount restores native ink before asynchronous GPU boot", () => {
+  const page = make_page();
+  const host = page.panel;
+  host.setAttribute("data-folly-window-state", "live");
+  host.setAttribute("data-folly-gpu-text", "ready");
+  host.setAttribute("data-folly-gpu-panel", "ready");
+  for (const name of ["folly-window-canvas", "folly-gpu-presenter"]) {
+    const canvas = page.document.createElement("canvas");
+    canvas.className = name;
+    host.append(canvas);
+  }
+
+  const runtime = page.install();
+  expect(host.hasAttribute("data-folly-window-state")).toBe(false);
+  expect(host.hasAttribute("data-folly-gpu-text")).toBe(false);
+  expect(host.hasAttribute("data-folly-gpu-panel")).toBe(false);
+  expect(host.querySelector(".folly-window-canvas, .folly-gpu-presenter")).toBeNull();
+  runtime.dispose();
+});
 
 test("closed details retain summary ink and wait to capture the body until open", async () => {
   const page = make_page({ reduced_motion: true });
@@ -1276,7 +1305,46 @@ test("lease loss restores all native ink and retires a host build that finishes 
   runtime.dispose();
 });
 
-test("device loss releases page work until an explicit refresh", async () => {
+test("an expired page aborts admission and discards a late renderer after replacement", async () => {
+  const page = make_page();
+  const delayed = Promise.withResolvers();
+  const old = fake_leg();
+  let signal, releases = 0;
+  old.opened.gpu.dispose = () => releases++;
+  const runtime = install_gpu_effects({
+    root: page.document,
+    open_gpu(_, request) {
+      signal = request.signal;
+
+      return delayed.promise;
+    },
+  });
+  await page.idle();
+  runtime.dispose();
+  expect(signal.aborted).toBe(false);
+  page.advance(1500);
+  expect(signal.aborted).toBe(true);
+
+  const clone = page.document.createElement("canvas");
+  clone.className = "folly-gpu-canvas";
+  page.document.body.append(clone);
+  const next = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  const canvas = page.document.body.querySelector(".folly-gpu-canvas");
+  expect(canvas).toBeTruthy();
+  expect(clone.parentElement).toBeNull();
+
+  delayed.resolve(old.opened);
+  await page.idle();
+  expect(releases).toBe(1);
+  expect(page.document.body.querySelectorAll(".folly-gpu-canvas")).toEqual([canvas]);
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  next.dispose();
+});
+
+test("device loss restores native ink and retries after backoff", async () => {
   const page = make_page();
   const loss = Promise.withResolvers();
   page.leg.opened.gpu.gpu.lost = loss.promise;
@@ -1291,12 +1359,13 @@ test("device loss releases page work until an explicit refresh", async () => {
   await page.idle();
   page.resize();
   expect(page.frames.size).toBe(0);
-  expect(page.timers.size).toBe(0);
+  expect(page.timers.size).toBe(1);
   expect(page.panel.children).toHaveLength(0);
   expect(page.panel.getAttribute("data-folly-gpu-panel")).toBeNull();
 
   page.leg = fake_leg();
-  await runtime.refresh();
+  page.advance(250);
+  await page.idle();
   page.run_frame();
   await page.idle();
   expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
@@ -1390,11 +1459,52 @@ test("a leaving client releases only its own capture; the last one cancels all w
   second.dispose();
   page.scroll();
   page.visibility("visible");
+  expect(releases).toBe(0);
+  expect(page.frames.size).toBe(0);
+
+  const replacement = page.install(other);
+  await page.idle();
+  page.advance(1500);
+  expect(page.opened).toBe(1);
+  expect(releases).toBe(0);
+
+  replacement.dispose();
+  page.advance(1500);
   expect(releases).toBe(1);
   expect(page.frames.size).toBe(0);
   expect(page.timers.size).toBe(0);
   expect(other.children).toHaveLength(0);
   expect(other.getAttribute("data-folly-gpu-panel")).toBeNull();
+});
+
+test("a swapped route captures without waiting for the old upload or publishing it later", async () => {
+  const page = make_page({ reduced_motion: true });
+  const entered = Promise.withResolvers();
+  const upload = Promise.withResolvers();
+  const gpu = page.leg.opened.gpu;
+  const settle = gpu.settled;
+  gpu.settled = () => {
+    gpu.settled = settle;
+    entered.resolve();
+
+    return upload.promise;
+  };
+
+  const runtime = page.install();
+  await entered.promise;
+  gpu_lifecycle(page.document).swap(() => {});
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(page.settled).toBe(1);
+  const presenter = page.panel.children[0];
+
+  upload.resolve();
+  await page.idle();
+  expect(page.panel.children[0]).toBe(presenter);
+  expect(page.settled).toBe(1);
+  runtime.dispose();
 });
 
 test("an edit during upload survives the capture; disposal abandons a later upload", async () => {

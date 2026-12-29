@@ -1,18 +1,19 @@
-import { gpu_lifecycle } from "./admission.js";
+import { engine } from "../engine/index.js";
+import { gpu_lifecycle, report } from "./admission.js";
 import { draw_text } from "./text_frame.js";
 import { create_visible_clip } from "./visibility.js";
 
 // One clock for the page. Capture requests use the next display tick, even
 // when a timer is pacing the GPU or the previous submission is in flight.
 export function create_frame_loop({ view, document_value, texts, compositions, budget, lifecycle }) {
-  let phase = "idle"; // idle | waiting | queued | drawing
+  const e = engine(document_value);
   let tick = null, timer = null, drawing = null;
-  let requested = false;
-  let text_request = "draw"; // draw | visibility | null
-  let previous = null, seconds = 0, probe = null, continuous = false;
-  let generation = 0, motion_generation = 0;
-  const display_gaps = [];
   const captures = new Set();
+  const unsubscribe = e.on("swap", () => {
+    captures.clear();
+    cancel_work();
+    e.step(109);
+  });
   const scheduler = gpu_lifecycle(document_value);
   const motion = view.matchMedia?.("(prefers-reduced-motion: reduce)");
 
@@ -40,99 +41,74 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
     return 60;
   }
 
-  function request_tick() {
-    if (tick === null) tick = scheduler.requestFrame(on_tick);
+  function period() {
+    const fps = current_fps();
+
+    return fps ? Math.min(0xffffffff, Math.max(1, Math.round(1e6 / fps))) : 0;
+  }
+
+  function dispatch(actions) {
+    if (actions & 32) view.clearTimeout(timer);
+    if (actions & 2) {
+      const token = e.step(119);
+      timer = view.setTimeout(() => dispatch(e.step(102, token)), e.step(120) / 1000);
+    }
+    if ((actions & 1) && tick === null) tick = scheduler.requestFrame(on_tick, { route: true });
   }
 
   function request_capture(capture) {
     captures.add(capture);
 
-    if (document_value.visibilityState !== "hidden") request_tick();
+    if (document_value.visibilityState !== "hidden") dispatch(e.step(101, 0, 0, 0, 1));
   }
 
   function on_tick(now) {
     tick = null;
+    if (document_value.visibilityState === "hidden") return stop();
 
-    if (document_value.visibilityState === "hidden") {
-      stop();
-      return;
+    const route = e.epoch;
+    e.step(121, now * 1000);
+
+    // A callback can cancel a sibling, enqueue itself or swap the route.
+    if (captures.size) {
+      for (const capture of [...captures]) {
+        if (!captures.delete(capture)) continue;
+
+        try {
+          capture()?.catch?.(report);
+        } catch (error) {
+          report(error);
+        }
+
+        if (route !== e.epoch) return;
+      }
     }
 
-    if (probe !== null) {
-      const interval = now - probe;
+    const interval = period();
+    const actions = e.step(103, now * 1000, interval);
 
-      if (interval > 2 && interval < 100) display_gaps.push(interval);
-      if (display_gaps.length > 60) display_gaps.shift();
+    dispatch(actions);
+    if (actions & 4) draw_frame(now, interval).catch(report);
+  }
 
-      probe = null;
-    }
-
-    for (const capture of captures) {
-      captures.delete(capture);
-      capture();
-    }
-
-    if (phase !== "queued") return;
-
-    const fps = current_fps();
-
-    if (fps && previous !== null && now + 1 < previous + 1000 / fps) {
-      request_tick();
-      return;
-    }
-
-    draw_frame(now, fps);
+  function cancel_work() {
+    if (tick !== null) scheduler.cancelFrame(tick);
+    if (timer !== null) view.clearTimeout(timer);
+    tick = timer = null;
   }
 
   function stop(release = false) {
-    if (tick !== null) scheduler.cancelFrame(tick);
-    if (timer !== null) view.clearTimeout(timer);
-
-    tick = timer = null;
-    previous = probe = null;
-    continuous = requested = false;
-    generation++;
-
-    // A lost device may never settle. A hidden page, on the other hand,
-    // must finish the old draw before submitting on that device again.
+    cancel_work();
+    e.step(106, +release);
     if (release) drawing = null;
-    if (!drawing) phase = "idle";
 
     budget.settle([], 0);
   }
 
-  function queue() {
-    phase = "queued";
-    timer = null;
-    request_tick();
-  }
-
   function schedule() {
     if (lifecycle.dead || document_value.visibilityState === "hidden") return;
-    if (captures.size) request_tick();
-    if (!lifecycle.renderer) return;
-    if (phase === "drawing") { requested = true; return; }
-    if (phase !== "idle") return;
 
-    // Wake one refresh early, then check the actual tick above. Waiting
-    // until the deadline *before* requesting rAF misses that refresh.
-    const fps = current_fps();
-    const delay = fps && previous !== null
-      ? previous + 1000 / fps - view.performance.now() - 1000 / 60 : 0;
-
-    if (delay > 1) {
-      phase = "waiting";
-      timer = view.setTimeout(queue, delay);
-    } else queue();
-  }
-
-  function reset_clock() {
-    previous = null;
-
-    if (phase === "waiting") {
-      view.clearTimeout(timer);
-      queue();
-    }
+    dispatch(e.step(101, view.performance.now() * 1000, period(), +!!lifecycle.renderer, +!!captures.size));
   }
 
   function fail_scene(scene, error) {
@@ -145,22 +121,17 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
     }
   }
 
-  async function draw_frame(now, fps) {
+  async function draw_frame(now, interval) {
     const renderer = lifecycle.renderer;
-    const token = generation;
-    const motion_token = motion_generation;
-    const live = () => token === generation && renderer === lifecycle.renderer && !lifecycle.dead;
-    const text_live = () => live() && motion_token === motion_generation;
+    const token = e.step(107);
+    const live = () => e.step(117, token) && renderer === lifecycle.renderer && !lifecycle.dead;
+    const text_live = () => live() && e.step(118, token);
 
-    if (!renderer) { stop(); return; }
-
-    phase = "drawing";
-    requested = false;
+    if (!renderer) { stop(true); return; }
     let again = false;
     const current = drawing = (async () => {
       const still = motion?.matches === true;
-      const request = text_request;
-      text_request = null;
+      const request = e.step(114);
       const text_items = [];
       let visible_clip;
 
@@ -182,7 +153,7 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
               continue;
             }
             // DOM scrolling moves the presenter, not the pixels in it.
-            if (item.presented && (!item.animated || (still && request === "visibility"))) continue;
+            if (item.presented && (!item.animated || (still && request === 1))) continue;
 
             text_items.push(item);
             again ||= !still && item.animated;
@@ -210,21 +181,11 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
         return;
       }
 
-      // Sample the next display tick even if this draw hasn't settled yet.
-      // A one-shot draw doesn't need a probe to wake it from rest.
-      if (!fps && again) {
-        probe = now;
-        request_tick();
-      }
+      if (!live()) return;
+      dispatch(e.step(110, now * 1000, interval, +still | (scenes.length ? 2 : 0), +again));
+      const frame_ms = e.step(111) / 1000;
 
-      const frame_ms = fps ? 1000 / fps : display_gaps.length ? Math.min(...display_gaps) : 1000 / 60;
-      const gap = !continuous || previous === null || (still && !scenes.length) ? null : now - previous;
-
-      if (still) seconds = 0;
-      else if (continuous && previous !== null) seconds += Math.max(0, now - previous) / 1000;
-
-      previous = now;
-      budget.settle(active, frame_ms, gap);
+      budget.settle(active, frame_ms, e.step(112) / 1000 || null);
 
       for (const scene of scenes) {
         if (!compositions.has(scene) || (!scene.requested && !budget.due(scene, now))) continue;
@@ -233,14 +194,14 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
           await scene.draw(now, frame_ms, budget.level_of(scene));
         } catch (error) {
           // Hiding a page invalidates the frame, not the outstanding request.
-          if (renderer === lifecycle.renderer && compositions.has(scene)) fail_scene(scene, error);
+          if (live() && compositions.has(scene)) fail_scene(scene, error);
         }
 
         if (!live()) return;
       }
 
       if (text_items.length && text_live()) {
-        await draw_text(text_items, renderer, budget, view, now, frame_ms, seconds, text_live);
+        await draw_text(text_items, renderer, budget, view, now, frame_ms, e.step(113) / 1000, text_live);
       }
 
       if (!again && live() && budget.source === "timestamps")
@@ -250,41 +211,24 @@ export function create_frame_loop({ view, document_value, texts, compositions, b
     try {
       await current;
     } finally {
-      if (drawing === current) {
+      const actions = e.step(108, token, +(again && live()));
+      if (actions & 8) {
         drawing = null;
-        phase = "idle";
-        // Keep the last tick for the FPS cap, but never charge an idle gap.
-        continuous = requested || (again && live());
-
-        if (continuous) schedule();
+        e.emit("drawn");
+        if (actions & 16) schedule();
       }
     }
   }
 
   return {
-    schedule, stop, reset_clock, motion, request_capture,
+    schedule, stop, motion, request_capture,
+    dispose: unsubscribe,
     cancel_capture(capture) { captures.delete(capture); },
-
-    reset_motion() {
-      // Revoke the old atlas, not the scenes or the submission still settling.
-      motion_generation++;
-      seconds = 0;
-      reset_clock();
-    },
-
-    check_visibility() {
-      text_request ??= "visibility";
-      schedule();
-    },
-
-    invalidate() {
-      text_request = "draw";
-
-      if (phase === "drawing") requested = true;
-    },
-
+    reset_clock() { dispatch(e.step(104)); },
+    reset_motion() { dispatch(e.step(116)); },
+    check_visibility() { e.step(115); schedule(); },
+    invalidate() { e.step(105); },
     get drawing() { return drawing; },
-    // The text clock of the last frame. A pause holds this time.
-    get seconds() { return seconds; },
+    get seconds() { return e.step(113) / 1000; },
   };
 }

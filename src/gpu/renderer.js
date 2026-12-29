@@ -12,6 +12,7 @@ export async function create_renderer(
     budget,
     open,
     present,
+    signal,
   } = {},
 ) {
   if (!canvas || !is_alive()) return null;
@@ -19,7 +20,7 @@ export async function create_renderer(
   // The text page and Pretext stage span route swaps. Host openers own
   // selection and admission too, so never enqueue an opener inside another.
   const request = {
-    document: canvas.ownerDocument, persistent: true, timing: Boolean(budget),
+    document: canvas.ownerDocument, persistent: true, timing: Boolean(budget), signal,
   };
   let renderer;
 

@@ -1,6 +1,7 @@
 // The presenter of an effect: a small 2D canvas inside the target. It shows
 // the last picture that the shared GPU surface drew for this effect.
 import { is_internal_node } from "./targets.js";
+import { presenters, surfaces } from "./snapshot.js";
 
 // Device pixels for each CSS pixel of a capture and of its presenter.
 export function effect_dpr(view) {
@@ -38,6 +39,9 @@ export function create_presentation(target, width, height) {
   canvas.style.left = "50%";
   canvas.style.top = "50%";
   canvas.style.transform = "translate(-50%, -50%)";
+
+  surfaces.add(canvas);
+  presenters.set(target, canvas);
   target.append(canvas);
 
   return {
@@ -52,10 +56,13 @@ export function create_presentation(target, width, height) {
 export function dispose_presentation(item) {
   const presentation = item.presentation;
   if (!presentation) return;
-  presentation.canvas.remove();
+
   const { target } = item;
+  presentation.canvas.remove();
+  if (presenters.get(target) === presentation.canvas) presenters.delete(target);
   if (presentation.owns_position)
     target.removeAttribute("data-folly-positioned");
+
   item.presentation = null;
 }
 

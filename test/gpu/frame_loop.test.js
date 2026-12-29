@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { gpu_lifecycle } from "../../src/gpu/admission.js";
 import { create_frame_budget } from "../../src/gpu/budget.js";
 import { create_frame_loop } from "../../src/gpu/frame_loop.js";
 
@@ -120,6 +121,51 @@ function make_page({ reduced_motion, fps = null }) {
     },
   };
 }
+
+test("a throwing capture cannot strand a queued draw or its siblings", async () => {
+  const page = make_page({ reduced_motion: true });
+  const item = make_item();
+  page.items.set(item.target, item);
+  const failure = new Error("capture");
+  const errors = [];
+  const report = globalThis.reportError;
+  globalThis.reportError = (error) => errors.push(error);
+
+  try {
+    page.frame.schedule();
+    page.frame.request_capture(() => { throw failure; });
+    page.frame.request_capture(() => {
+      page.frame.reset_clock();
+      page.frame.invalidate();
+      page.frame.schedule();
+      errors.push("next");
+    });
+    page.run_frame();
+  } finally {
+    if (report) globalThis.reportError = report;
+    else delete globalThis.reportError;
+  }
+
+  expect(errors).toEqual([failure, "next"]);
+  await page.finish_render();
+  expect(item.target.getAttribute("data-folly-gpu-text")).toBe("ready");
+  expect(page.run_frame()).toBe(false);
+});
+
+test("swap inside capture drops the old batch but not a fresh route request", () => {
+  const page = make_page({ reduced_motion: true });
+  const route = gpu_lifecycle(page.document_value);
+  const calls = [];
+
+  page.frame.request_capture(() => route.swap(() => {
+    page.frame.request_capture(() => calls.push("fresh"));
+  }));
+  page.frame.request_capture(() => calls.push("stale"));
+  page.run_frame();
+  expect(calls).toEqual([]);
+  page.run_frame();
+  expect(calls).toEqual(["fresh"]);
+});
 
 test("reduced motion: an effect added during a frame gets the next frame", async () => {
   const page = make_page({ reduced_motion: true });

@@ -3,7 +3,7 @@ import { create_gpu_input, create_input } from "./inputs.js";
 import { composition_gpu, dispose_input } from "./composition_gpu.js";
 import { composition_plan, scaled_size } from "./passes.js";
 import { draw_composition } from "./composition_frame.js";
-import { join_gpu_page } from "../gpu/lifecycle.js";
+import { join_gpu_page, zone_id } from "../gpu/lifecycle.js";
 import { validated } from "../gpu/shared.js";
 import { accepted_levels, LEVELS } from "../gpu/budget.js";
 
@@ -23,7 +23,7 @@ function layout(entries) {
 
 export async function create_compositor(
   canvas,
-  { backend = "auto", open_gpu, max_pixels = 1048576, share = 1, levels, wants_frame, on_release } = {},
+  { backend = "auto", open_gpu, zone, max_pixels = 1048576, share = 1, levels, wants_frame, on_release, signal } = {},
 ) {
   if (!["auto", "webgpu", "webgl2"].includes(backend))
     throw new RangeError("Unknown scene backend.");
@@ -34,7 +34,9 @@ export async function create_compositor(
   if (wants_frame !== undefined && typeof wants_frame !== "function")
     throw new TypeError("wants_frame must be a function.");
 
+  signal?.throwIfAborted();
   const accepted = accepted_levels(levels);
+  const id = zone_id(zone);
 
   if (active_outputs.has(canvas))
     throw new Error("This canvas already has a compositor.");
@@ -81,9 +83,18 @@ export async function create_compositor(
 
       previous?.dispose();
     },
+    async recover() {
+      if (disposed || output.disposed) return;
+
+      const renderer = await lifecycle.boot();
+      if (!renderer || renderer !== lifecycle.renderer || disposed || output.disposed) return;
+
+      paused = false;
+      frame.schedule();
+    },
     draw,
   };
-  const { lifecycle, frame, budget, leave } = join_gpu_page(canvas.ownerDocument, { backend, open_gpu }, client, "composition");
+  const { lifecycle, frame, budget, leave } = join_gpu_page(canvas.ownerDocument, { backend, open_gpu, zone: id }, client, "composition");
   const entries = new Set();
   const retired = [];
   let disposed = false;
@@ -95,6 +106,7 @@ export async function create_compositor(
 
     released = true;
     active_outputs.delete(canvas);
+    signal?.removeEventListener("abort", dispose);
     const errors = [];
     const attempt = (callback) => {
       try {
@@ -103,6 +115,7 @@ export async function create_compositor(
         errors.push(error);
       }
     };
+
     for (const input of [...entries]) attempt(() => input.dispose());
     for (const state of retired.splice(0)) attempt(() => dispose_input(state));
 
@@ -161,18 +174,21 @@ export async function create_compositor(
   }
 
   function open_resources(renderer) {
+    if (backend !== "auto" && renderer.backend !== backend)
+      throw new Error(`The page uses ${renderer.backend}, not ${backend}.`);
+
     return validated(renderer.gpu, () => {
+      require_live();
       resources = composition_gpu(canvas, renderer.opened);
     });
   }
 
   try {
+    signal?.addEventListener("abort", dispose, { once: true });
     const renderer = await lifecycle.boot();
     require_live();
 
     if (!renderer) throw new Error("The page GPU is unavailable.");
-    if (backend !== "auto" && renderer.backend !== backend)
-      throw new Error(`The page uses ${renderer.backend}, not ${backend}.`);
 
     await open_resources(renderer);
     require_live();

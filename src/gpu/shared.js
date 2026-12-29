@@ -1,3 +1,4 @@
+import { engine } from "../engine/index.js";
 import { gpu_lifecycle } from "./admission.js";
 
 const sessions = new WeakMap();
@@ -171,13 +172,11 @@ function validation(gpu, borrowed, check) {
   return { run, dispose: () => listeners.clear() };
 }
 
-async function lease({ kind, api, gpu: owner }, leases, check_device) {
+function lease({ kind, api, gpu: owner }, gpu, borrowed, leases, check_device, drop) {
   // vgpu looks up its private kernel by object identity. initFromDevice gives
   // each client a real kernel, its own async error stream and no destroy rights
   // over the shared GPUDevice. GL shares the program cache and hidden canvas,
   // but auto-resize must only visit the surfaces of this client.
-  const borrowed = kind === "webgpu" && typeof api.initFromDevice === "function";
-  const gpu = borrowed ? await api.initFromDevice(owner.gpu) : Object.create(owner);
 
   if (borrowed) {
     gpu.device.adapterInfo = owner.device.adapterInfo;
@@ -196,9 +195,12 @@ async function lease({ kind, api, gpu: owner }, leases, check_device) {
   const close = borrowed && gpu.dispose.bind(gpu);
   const owned = resources();
   const errors = validation(gpu, borrowed, check);
+
   gpu.lost = new Promise((resolve) => leases.set(gpu, resolve));
   gpu.dispose = () => {
     if (!leases.delete(gpu)) return;
+
+    drop();
 
     errors.dispose();
     owned.dispose();
@@ -259,101 +261,142 @@ async function lease({ kind, api, gpu: owner }, leases, check_device) {
   return { kind, api: local, gpu };
 }
 
-function create_session(lifecycle, start, forget) {
+function create_session(e, lifecycle, start, forget) {
   const visit = lifecycle.signalFor({ persistent: true });
   const opening = new AbortController();
-  const waiting = new Set();
+  const waiting = new Map();
   const leases = new Map();
+  let session = 0;
   let opened;
-  let published = false;
 
-  function close() {
+  function drop() {
+    session = e.step(24, session);
+  }
+
+  function close(error = visit.reason) {
     if (opening.signal.aborted) return;
 
-    forget();
-    visit.removeEventListener("abort", close);
-    opening.abort();
+    session = e.step(25);
 
+    forget();
+    visit.removeEventListener("abort", stop);
+    opening.abort(error);
+
+    for (const job of waiting.values()) refuse(job, error);
     for (const [gpu, lost] of leases) {
-      lost(visit.reason?.cause ?? visit.reason);
+      lost(error?.cause ?? error);
       release(gpu);
     }
 
     if (opened) release(opened.gpu);
   }
 
-  function lost(info) {
-    if (opening.signal.aborted) return;
+  function stop() {
+    close();
+  }
 
-    lifecycle.stop(new Error("Graphics lost; using native effects for this visit.", { cause: info }));
+  function lost(info) {
+    if (e.step(26, session)) return;
+
+    const token = e.step(8);
+    setTimeout(() => e.step(9, token), e.step(18));
+    close(new Error("Graphics device lost.", { cause: info }));
   }
 
   function check_device() {
     if (opened.gpu.gl?.isContextLost?.()) lost("WebGL context lost");
 
-    visit.throwIfAborted();
+    opening.signal.throwIfAborted();
   }
 
   function refuse(job, error) {
-    if (!waiting.delete(job)) return;
+    if (!waiting.delete(job.id)) return;
 
     job.signal.removeEventListener("abort", job.cancel);
     job.reject(error);
 
-    // A route cancellation cannot take a persistent waiter down with it.
-    // Once published, the device belongs to the document, even between routes.
-    if (!waiting.size && !published) close();
+    if (e.step(26, session)) return;
+    session = e.step(22, session);
+    if (e.step(26, session)) close();
   }
 
   async function grant(job) {
+    const { kind, api, gpu: owner } = opened;
+    const borrowed = kind === "webgpu" && typeof api.initFromDevice === "function";
+    let gpu;
+
     try {
       check_device();
+      gpu = borrowed ? await api.initFromDevice(owner.gpu) : Object.create(owner);
+      const next = e.step(23, session, job.epoch, job.id, waiting.get(job.id)?.id);
 
-      const result = await lease(opened, leases, check_device);
+      if (!next) {
+        if (borrowed) release(gpu);
+        return refuse(job, job.signal.reason ?? new RangeError("Too many GPU leases."));
+      }
 
-      if (!waiting.delete(job)) return release(result.gpu);
-
+      waiting.delete(job.id);
       job.signal.removeEventListener("abort", job.cancel);
-      published = true;
-      job.resolve(result);
+      session = next;
     } catch (error) {
-      if (error?.code === "VGPU-DEVICE-LOST") lost(error.cause);
+      if (error?.code === "VGPU-DEVICE-LOST" && waiting.has(job.id)) lost(error.cause);
 
-      refuse(job, error);
+      return refuse(job, error);
+    }
+
+    try {
+      job.resolve(lease(opened, gpu, borrowed, leases, check_device, drop));
+    } catch (error) {
+      if (leases.has(gpu)) release(gpu);
+      else {
+        drop();
+        if (borrowed) release(gpu);
+      }
+
+      job.reject(error);
     }
   }
 
-  visit.addEventListener("abort", close, { once: true });
+  visit.addEventListener("abort", stop, { once: true });
   lifecycle.open(start, { persistent: true, signal: opening.signal }).then((result) => {
-    if (opening.signal.aborted) return release(result.gpu);
+    const next = e.step(21, session);
 
+    if (!next) return release(result.gpu);
+
+    session = next;
     opened = result;
     opened.gpu.gpu?.lost?.then(lost);
 
-    for (const job of waiting) void grant(job);
+    for (const job of waiting.values()) void grant(job);
   }, (error) => {
     if (error?.code === "VGPU-DEVICE-LOST") lost(error.cause);
-
-    for (const job of waiting) refuse(job, error);
+    else close(error);
   });
 
-  return (signal) => new Promise((resolve, reject) => {
-    const job = { signal, resolve, reject };
+  return (signal, epoch) => new Promise((resolve, reject) => {
+    const next = e.step(20, session);
+
+    if (!next) return reject(new RangeError("Too many pending GPU leases."));
+    session = next;
+
+    const job = { id: e.step(17), signal, epoch, resolve, reject };
     job.cancel = () => refuse(job, signal.reason);
-    waiting.add(job);
+    waiting.set(job.id, job);
     signal.addEventListener("abort", job.cancel, { once: true });
 
-    if (opened) void grant(job);
+    if (e.step(27, session)) void grant(job);
   });
 }
 
 // `key` isolates independent host loader families (e.g. test devices). All
 // ordinary clients omit it, including hosts that supply their own start().
-export function shared_gpu(doc, start, options = {}) {
+export function shared_gpu(doc = globalThis.document ?? globalThis, start, options = {}) {
   const lifecycle = gpu_lifecycle(doc);
+  const e = engine(doc);
   const signal = lifecycle.signalFor(options);
 
   if (signal.aborted) return Promise.reject(signal.reason);
+  if (!e.step(10)) return Promise.reject(new Error("Graphics device recovering."));
 
   let page = sessions.get(lifecycle);
 
@@ -363,9 +406,9 @@ export function shared_gpu(doc, start, options = {}) {
   let join = page.get(key);
 
   if (!join) {
-    join = create_session(lifecycle, start, () => page.delete(key));
+    join = create_session(e, lifecycle, start, () => page.delete(key));
     page.set(key, join);
   }
 
-  return join(signal);
+  return join(signal, options.persistent ? 0 : e.epoch);
 }

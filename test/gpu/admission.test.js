@@ -48,10 +48,12 @@ test("a swap cancels obsolete work, retires late results and keeps the transitio
   });
   expect(await queued).toBe("AbortError");
   expect(order).toEqual([]);
-  device.resolve({ gpu: { dispose: () => order.push("late device") } });
   expect(await old).toBe("AbortError");
   await Promise.all([ring, next]);
-  expect(order).toEqual(["late device", "old context", "ring", "page"]);
+  expect(order).toEqual(["old context", "ring", "page"]);
+  device.resolve({ gpu: { dispose: () => order.push("late device") } });
+  await device.promise;
+  expect(order).toEqual(["old context", "ring", "page", "late device"]);
 });
 
 test("only the winning route starts, even across two swaps in the same task", async () => {
@@ -79,7 +81,37 @@ test("caller cancellation also applies to document clients and cannot close anot
   expect(opened).toEqual(["text"]);
 });
 
-test("real loss closes admission across swaps and still releases retired resources", async () => {
+test("swap abort listeners acquire the new route signal", async () => {
+  const owner = gpu_lifecycle({});
+  let next;
+  owner.signalFor().addEventListener("abort", () => {
+    next = owner.open(() => "next");
+  });
+
+  owner.swap(() => {});
+  expect(await next).toBe("next");
+});
+
+test("swap during dispatch cancels scoped frames and preserves unscoped callbacks", () => {
+  const frames = [];
+  const owner = gpu_lifecycle({ defaultView: {
+    requestAnimationFrame: (fn) => frames.push(fn),
+    cancelAnimationFrame() {},
+  } });
+  const calls = [];
+  owner.requestFrame(() => owner.swap(() => {
+    owner.requestFrame(() => calls.push("fresh"), { route: true });
+  }));
+  owner.requestFrame(() => calls.push("obsolete"), { route: true });
+  owner.requestFrame(() => calls.push("persistent"));
+
+  frames.shift()(10);
+  expect(calls).toEqual(["persistent"]);
+  frames.shift()(20);
+  expect(calls).toEqual(["persistent", "fresh"]);
+});
+
+test("explicit stop closes admission across swaps and still releases retired resources", async () => {
   const owner = gpu_lifecycle({});
   const calls = [];
   const request = () => owner.open(() => calls.push("device"), { persistent: true });

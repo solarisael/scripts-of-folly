@@ -144,7 +144,7 @@ Keep accessible source content available when rendering fails.
 Call `input.dispose()` to remove an input and release its uploaded image.
 Layer disposal removes its registered inputs.
 Call `compositor.dispose()` to release its resources.
-The last client releases the page renderer. The document can reuse the physical device on the next route.
+After the last client leaves, the document keeps the page renderer for 1500 ms. A new client can reuse it during that time.
 Output layer disposal also releases the compositor.
 Disposal does not remove or hide the source DOM.
 

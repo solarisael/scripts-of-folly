@@ -40,7 +40,13 @@ jobs:
           bun run check:text-shader
           bun run check:terminal-shader
           bun run check:playbook-shaders
-      - name: Test the compiler and reader
+      - name: Check the inline engine and compressed size
+        env:
+          RUSTUP_TOOLCHAIN: nightly-2026-12-17
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          bun run engine:check
+      - name: Test the compiler, reader and engine
         run: cargo test --locked --workspace
       - name: Cache wasm-bindgen
         id: wasm-bindgen-cache

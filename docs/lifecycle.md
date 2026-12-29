@@ -11,7 +11,7 @@ Use `stop()` only to disable shared graphics for the rest of the document's life
 | --- | --- | --- |
 | [Document admission](../src/gpu/admission.js) | The queue for opens and releases, route signals and browser frame callbacks | `stop(error)` ends GPU admission. The callback queue still works. |
 | [Shared session](../src/gpu/shared.js) | One WebGPU device or WebGL2 context and the leases on it | A failed open or cancellation of all callers can end an unpublished session. After the first grant, only a stop or device loss ends it. |
-| [Page renderer](../src/gpu/lifecycle.js) | One lease, a hidden canvas, a frame loop and a budget for text and scene compositions | Failure drops the renderer. The last client to leave removes the page registration. |
+| [Page renderer](../src/gpu/lifecycle.js) | One lease, a hidden canvas, a frame loop and a budget for text and scene compositions | Failure drops the renderer. The page waits 1500 ms after the last client leaves. |
 | [Text controller](../src/gpu/runtime.js) | One root, its observers and its effect items | `dispose()` removes this controller. Other clients can continue. |
 | [Effect item](../src/gpu/presentation.js) | One target's draw handle and local canvas, called the presenter | A replacement can reuse the presenter. Removal or failure releases the item. |
 
@@ -63,7 +63,7 @@ stateDiagram-v2
     scheduled --> opening : no release and an open is waiting
     scheduled --> ready : all requests cancelled
     retiring --> ready : release returns
-    opening --> ready : acquisition settles
+    opening --> ready : acquisition settles or caller cancels
     ready --> native : stop
     scheduled --> native : stop
     retiring --> native : stop
@@ -71,35 +71,21 @@ stateDiagram-v2
 ```
 
 The queue takes the oldest release first. It takes the oldest pending open only when no release waits.
-A cancellation cannot make a browser request finish. An active `open` keeps its slot until `start` settles.
+Cancellation frees the slot immediately. If the browser finishes later, Folly discards the result.
 
 | Method | Contract |
 | --- | --- |
 | `signalFor({ persistent, signal })` | Returns a signal for the current route by default. `persistent: true` selects the document visit. An optional caller signal can end either request earlier. |
 | `open(start, options)` | Queues `start(signal)`. A queued cancellation rejects without calling `start`. For a late result, admission calls `options.discard(result)` or `result.gpu.dispose()` by default. |
 | `retire(release)` | Queues a synchronous release. After `stop`, it calls `release()` immediately. |
-| `swap(replace)` | Aborts the old route signal, creates the next signal and calls `replace()` synchronously. Returns its result. After `stop`, it still calls `replace()`. |
+| `swap(replace)` | Installs the next route signal before it aborts the old one. Calls `replace()` synchronously and returns its result, even after `stop`. |
 | `stop(error)` | Aborts the visit and route, closes shared leases and their device, and drains pending releases. Later opens reject. `lifecycle.failure` gives the visit's abort reason. |
 
 ### Share a browser tick
 
 Call `const id = lifecycle.requestFrame(callback)` for one callback. Call `lifecycle.cancelFrame(id)` to withdraw it. Callbacks on one tick get the same browser timestamp in registration order. A callback can cancel a later callback. A request inside a callback runs on a later tick. A thrown exception does not prevent the other callbacks from running.
 
-Neither `swap()` nor `stop()` cancels arbitrary frame callbacks. Tie route work to the route signal when necessary:
-
-```js
-function scrollToPassage() {
-  const route = lifecycle.signalFor();
-  if (route.aborted) return;
-
-  const id = lifecycle.requestFrame(() => {
-    route.removeEventListener("abort", cancel);
-    root.scrollIntoView({ block: "start" });
-  });
-  const cancel = () => lifecycle.cancelFrame(id);
-  route.addEventListener("abort", cancel, { once: true });
-}
-```
+Use `lifecycle.requestFrame(callback, { route: true })` to cancel the callback on the next route change. Ordinary callbacks can run across a swap or a stop.
 
 ## Open a shared device
 
@@ -151,11 +137,13 @@ A signal controls a **pending request**, not the lifetime of a granted lease.
 - If a route and a persistent caller wait together, `swap()` rejects only the route request. The persistent caller can still receive its lease.
 - If the last caller cancels before the first grant, the session abandons the open. Folly closes a late device. If cancellation occurs during lease creation, Folly releases the late lease.
 - If a route changes after a grant, the host must release the old lease. Check the route signal again after an `await` before attaching the result to the DOM.
-- The page renderer requests a persistent lease. Removing the last page client during boot invalidates that renderer. A late renderer releases its lease. The document can still retain the device.
+- The page renderer requests a persistent lease. If the page has expired when the renderer arrives, Folly releases the lease.
 
 ## Page renderer states
 
-The [renderer lifecycle](../src/gpu/lifecycle.js) is separate from admission. A text install waits for a target in capture range. A [composition](../src/scene/compositor.js) requests the renderer during creation. Concurrent requests share one opening promise.
+The document engine coordinates admission and the [renderer lifecycle](../src/gpu/lifecycle.js). A text install waits for a target in capture range. A [composition](../src/scene/compositor.js) requests the renderer during creation. Concurrent requests share one opening promise.
+
+When the last client leaves, Folly holds the renderer and budget for 1500 ms without drawing. A new client cancels the timer. `stop()` and a `pagehide` without a history cache entry bypass the wait.
 
 ```mermaid
 stateDiagram-v2
@@ -164,14 +152,14 @@ stateDiagram-v2
     booting --> ready : live renderer arrives
     booting --> failed : open error or early loss
     ready --> failed : device loss
-    failed --> idle : text refresh rearms renderer
-    idle --> dead : last client leaves
-    booting --> dead : last client leaves
-    ready --> dead : last client leaves
-    failed --> dead : last client leaves
+    failed --> idle : refresh, retry or navigation
+    idle --> dead : hold expires
+    booting --> dead : hold expires
+    ready --> dead : hold expires
+    failed --> dead : hold expires
 ```
 
-Failure and disposal advance a generation number called the epoch. Work from an old epoch cannot install a renderer or a capture. The page stops its frame loop and asks each client to release its resources. It then disposes of the renderer and removes its hidden canvas. The last client also removes the visibility and motion listeners.
+Failure and disposal advance a generation number called the epoch. Work from an old epoch cannot install a renderer or a capture. The page stops its frame loop and asks each client to release its resources. It then disposes of the renderer and removes its hidden canvas. When the hold expires, Folly removes the visibility and motion listeners.
 
 Hiding a tab does not dispose of the renderer. Folly restores native text and stops scheduling draws. It waits for an outstanding draw before it uses the same device again. On return, it requests a new picture. A change to reduced motion also restores the text before the next picture. Device loss does not require a lost submission to finish.
 
@@ -212,7 +200,7 @@ stateDiagram-v2
 | One capture, draw or copy fails | Folly restores the target's native ink. It splits a rejected multi-item batch to isolate the failure. A failed child draw also invalidates parent pictures that omitted its ink. Correct the target. Call `await effects.refresh()`. |
 | One composition fails during a frame | Folly rejects its pending render, clears its [output](../src/scene/composition_gpu.js) and pauses automatic draws. Other clients continue. Correct the input before calling `render()` again. |
 | Renderer startup fails but admission is still open | Text stays native. `await effects.refresh()` rearms the failed renderer. A failed composition creation rejects. Create it again after the cause is gone. |
-| The shared device or [WebGL2 context](../src/webgl2/context.js) is lost | The shared session stops admission. Text returns to native CSS. Compositions clear. `refresh()`, a route swap and a new controller cannot reopen the device in this document. Load a new document to try again. |
+| The shared device or [WebGL2 context](../src/webgl2/context.js) is lost | Text returns to native CSS. Compositions clear. Folly can open a new session after a route change or `pageshow`. Only an explicit `stop()` disables graphics for the rest of the visit. |
 
 ## Independent owners
 

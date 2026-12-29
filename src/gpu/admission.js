@@ -1,114 +1,112 @@
+import { engine } from "../engine/index.js";
+
 const documents = new WeakMap();
 
-// The browser can still own an in-flight request after its caller leaves.
-// Keep its slot until it returns, then close the result instead of publishing it.
-async function acquire(job) {
-  const { start, signal, discard, resolve, reject } = job;
+export function report(error) {
+  if (globalThis.reportError) globalThis.reportError(error);
+  else console.error(error);
+}
 
-  try {
-    const opened = await start(signal);
+function frame_queue(doc, e) {
+  const callbacks = new Map();
+  const view = () => doc.defaultView ?? globalThis;
+  let scheduled;
 
-    if (signal.aborted) {
-      discard(opened);
-      reject(signal.reason);
-      return;
+  function tick(token, time) {
+    if (!e.step(13, token)) return;
+
+    for (const [id, { callback, epoch }] of callbacks) {
+      const action = e.step(14, id, epoch);
+
+      if (!action) break;
+      callbacks.delete(id);
+      if (action === 1) {
+        try { callback(time); }
+        catch (error) { report(error); }
+      }
+    }
+  }
+
+  function requestFrame(callback, { route } = {}) {
+    const id = e.step(17);
+    const token = e.step(12);
+
+    if (token) {
+      try { scheduled = view().requestAnimationFrame((time) => tick(token, time)); }
+      catch (error) {
+        e.step(15, 0);
+
+        throw error;
+      }
     }
 
-    resolve(opened);
-  } catch (error) {
-    reject(signal.aborted ? signal.reason : error);
+    callbacks.set(id, { callback, epoch: route ? e.epoch : 0 });
+
+    return id;
   }
+
+  function cancelFrame(id) {
+    if (callbacks.delete(id) && e.step(15, callbacks.size)) view().cancelAnimationFrame(scheduled);
+  }
+
+  e.on("swap", () => {
+    for (const [id, { epoch }] of callbacks) if (!e.step(16, epoch)) cancelFrame(id);
+  });
+
+  return { requestFrame, cancelFrame };
 }
 
 function close_backend(opened) {
   opened.gpu.dispose();
 }
 
-// One browser tick per document. The cutoff leaves requests made during
-// dispatch for the next tick; an earlier callback can still cancel a later one.
-function frame_queue(doc) {
-  const callbacks = new Map();
-  let next = 0;
-  let scheduled = null;
-  const view = () => doc.defaultView ?? globalThis;
-
-  function tick(time) {
-    scheduled = null;
-    const due = next;
-
-    for (const [id, callback] of callbacks) {
-      if (id > due) break;
-
-      callbacks.delete(id);
-
-      try {
-        callback(time);
-      } catch (error) {
-        if (globalThis.reportError) globalThis.reportError(error);
-        else console.error(error);
-      }
-    }
-  }
-
-  function requestFrame(callback) {
-    if (scheduled === null) {
-      const frame = view().requestAnimationFrame((time) => {
-        if (scheduled === frame) tick(time);
-      });
-      scheduled = frame;
-    }
-
-    callbacks.set(++next, callback);
-
-    return next;
-  }
-
-  function cancelFrame(id) {
-    if (!callbacks.delete(id) || callbacks.size || scheduled === null) return;
-
-    view().cancelAnimationFrame(scheduled);
-    scheduled = null;
-  }
-
-  return { requestFrame, cancelFrame };
-}
-
 function create_admission(doc) {
+  const e = engine(doc);
   const pending = new Set();
   const releases = [];
   const visit = new AbortController();
   let route = new AbortController();
-  let phase = "ready";
 
-  // One native release or acquisition per task. A microtask would run before
-  // the browser can present the shell and before all removal observers finish.
+  // Yield a browser task between native calls, not a microtask. A detached
+  // acquisition retains its own discard callback but no longer owns the slot.
   function schedule() {
-    if (phase !== "ready" || (!releases.length && !pending.size)) return;
-
-    phase = "scheduled";
+    if (!e.step(4, releases.length, pending.size)) return;
     if (globalThis.scheduler?.postTask) scheduler.postTask(advance);
     else setTimeout(advance, 0);
   }
 
-  async function advance() {
-    if (phase === "native") return;
+  async function acquire(job) {
+    const { signal, token, epoch, start, discard } = job;
+    let opened;
 
     try {
-      if (releases.length) {
-        phase = "retiring";
-        releases.shift()();
-      } else if (pending.size) {
-        phase = "opening";
-        const job = pending.values().next().value;
+      opened = await start(signal);
+    } catch (error) {
+      if (e.step(6, token, epoch)) job.reject(error);
+      return;
+    } finally {
+      signal.removeEventListener("abort", job.cancel);
+    }
+
+    if (e.step(6, token, epoch)) job.resolve(opened);
+    else discard(opened);
+  }
+
+  async function advance() {
+    const job = pending.values().next().value;
+    const token = e.step(5, releases.length, job?.epoch, pending.size);
+
+    try {
+      if (token === 1) releases.shift()();
+      else if (token) {
         pending.delete(job);
-        job.signal.removeEventListener("abort", job.cancel);
+        job.token = token;
         await acquire(job);
       }
+    } catch (error) {
+      report(error);
     } finally {
-      if (phase !== "native") {
-        phase = "ready";
-        schedule();
-      }
+      schedule();
     }
   }
 
@@ -119,48 +117,65 @@ function create_admission(doc) {
   }
 
   function open(start, options = {}) {
-    const active = signalFor(options);
+    const signal = signalFor(options);
     const { discard = close_backend } = options;
+    const epoch = options.persistent ? 0 : e.epoch;
 
     return new Promise((resolve, reject) => {
-      active.throwIfAborted();
-      const job = { start, signal: active, discard, resolve, reject };
+      signal.throwIfAborted();
+
+      const job = { start, signal, discard, resolve, reject, epoch, token: 0 };
       job.cancel = () => {
         pending.delete(job);
-        reject(active.reason);
+        e.step(7, job.token);
+        reject(signal.reason);
+
+        schedule();
       };
-      active.addEventListener("abort", job.cancel, { once: true });
+
+      signal.addEventListener("abort", job.cancel, { once: true });
       pending.add(job);
       schedule();
     });
   }
 
   function retire(release) {
-    if (phase === "native") return release();
-
+    if (e.step(11)) return release();
     releases.push(release);
     schedule();
   }
 
   function swap(replace) {
-    if (phase === "native") return replace();
+    const epoch = e.step(1);
 
-    route.abort();
+    if (!epoch) return replace();
+
+    const previous = route;
     route = new AbortController();
-    return replace();
+    previous.abort();
+
+    e.emit("swap", epoch);
+    try { return replace(); }
+    finally { e.emit("swapped", epoch); }
   }
 
   function stop(error) {
-    if (phase === "native") return;
+    if (!e.step(3)) return;
 
-    phase = "native";
     visit.abort(error);
     route.abort(error);
-    while (releases.length) releases.shift()();
+    e.emit("stop", error);
+
+    while (releases.length) {
+      try { releases.shift()(); }
+      catch (cause) { report(cause); }
+    }
   }
 
+  e.on("show", () => e.step(9));
+
   return {
-    open, retire, swap, stop, signalFor, ...frame_queue(doc),
+    open, retire, swap, stop, signalFor, ...frame_queue(doc, e),
     get failure() { return visit.signal.reason; },
   };
 }

@@ -48,8 +48,7 @@ test("a route swap discards a pending vision device without replacing its canvas
     device.resolve({ queue: {}, destroy() { destroyed++; } });
 
     expect(await opening).toBeNull();
-    // Cancellation releases the caller immediately. The next admission
-    // still waits for the browser's late answer to be destroyed.
+    // Give the already resolved native request a task to destroy its device.
     await gpu_lifecycle(doc).open(() => {});
     expect(destroyed).toBe(1);
     expect(replacements).toBe(0);

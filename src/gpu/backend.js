@@ -245,6 +245,31 @@ export async function create_gpu_backend(
   let timer = null;
   let unsubscribe_timer = () => {};
   let next_span_id = 0;
+  let timer_block = 0;
+
+  function receive_times(batch) {
+    // All passes in a submission belong to its encoding generation.
+    for (const name in batch) {
+      budget.timestamp_batch(batch, Number(name.slice(name.lastIndexOf("/") + 1)));
+      break;
+    }
+  }
+
+  function open_timer(block) {
+    unsubscribe_timer();
+    timer?.dispose();
+    timer = null;
+
+    try {
+      timer = api.timer(gpu);
+      unsubscribe_timer = timer.onResults(receive_times);
+      timer_block = block;
+    } catch (error) {
+      console.warn("[Scripts of Folly] GPU timing unavailable", error);
+      timer?.dispose();
+      timer = null;
+    }
+  }
 
   if (
     budget &&
@@ -252,13 +277,7 @@ export async function create_gpu_backend(
     typeof api.timer === "function" &&
     gpu.gpu?.features?.has?.("timestamp-query")
   ) {
-    try {
-      timer = api.timer(gpu);
-      unsubscribe_timer = timer.onResults(budget.timestamp_batch);
-    } catch (error) {
-      console.warn("[Scripts of Folly] GPU timing unavailable", error);
-      timer = null;
-    }
+    open_timer(budget.generation >>> 8);
   }
 
   const meter = budget && backend_kind === "webgl2" && gpu.gl?.fenceSync
@@ -269,12 +288,18 @@ export async function create_gpu_backend(
   const span_of = (handle, pass = 0) => {
     if (budget?.source !== "timestamps") return undefined;
 
-    if (!handle.spans) {
-      handle.span_name = `fx${++next_span_id}`;
-      handle.spans = [];
+    const generation = budget.generation;
+    // vgpu interns names until disposal. Bound its cache without reusing a
+    // name while an old readback can still arrive.
+    const block = generation >>> 8;
+    if (timer_block !== block) open_timer(block);
+    if (!timer) {
+      budget.timestamp_failed();
+      return undefined;
     }
 
-    return handle.spans[pass] ??= timer.span(`${handle.span_name}/${pass}`);
+    handle.span_name ??= `fx${++next_span_id}`;
+    return timer.span(`${handle.span_name}/${pass}/${generation}`);
   };
 
   const submit = (frame_time, encode) => {

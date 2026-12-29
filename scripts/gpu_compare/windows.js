@@ -121,12 +121,25 @@ export async function check_windows(browser, url, directory) {
       }
     }
 
-    // The words are readable, and nothing of the scene is left.
-    function assert_native(now, state) {
+    // The window must leave immediately. Only the shared page renderer can
+    // keep a lease during the 1500 ms hold. It must not draw while parked.
+    async function released(now, snapshot) {
+      if (now.leases) {
+        assert.equal(now.leases, 1);
+        assert.equal(now.renderer, backend);
+        await pause(1650);
+        const after = await snapshot();
+        assert.equal(after.frames, now.frames, "the held renderer drew again");
+        assert.equal(after.renderer, null);
+        assert.equal(after.leases, 0, "a GPU lease outlived the hold");
+      }
+    }
+
+    async function assert_native(now, state, snapshot) {
       assert.equal(now.attribute, state);
       assert.equal(now.ink, NATIVE_INK, "the words are hidden");
       assert.equal(now.canvases, 0, "a canvas is left");
-      assert.equal(now.leases, 0, "a GPU lease is left");
+      await released(now, snapshot);
     }
 
     await check("one plane shows the words", "", async ({ state, photo }) => {
@@ -151,23 +164,23 @@ export async function check_windows(browser, url, directory) {
       assert(Math.abs(left[0] - red(90) / 2) <= 3 && Math.abs(right[0] - red(300)) <= 3, `${left} ${right}`);
     });
 
-    await check("a missing picture", "fault=picture", async ({ state }) => {
+    await check("a missing picture", "fault=picture", async ({ state, snapshot }) => {
       const now = await state("native");
-      assert_native(now, "native");
+      await assert_native(now, "native", snapshot);
       assert.match(now.warnings.join(), /missing\.png/);
     });
 
-    await check("a shader that does not compile", "fault=shader", async ({ state }) => {
+    await check("a shader that does not compile", "fault=shader", async ({ state, snapshot }) => {
       const now = await state("native");
-      assert_native(now, "native");
+      await assert_native(now, "native", snapshot);
       assert.match(now.warnings.join(), /missing_function|pipeline compilation failed/);
     });
 
-    await check("a moving frame that fails", "", async ({ state, run }) => {
+    await check("a moving frame that fails", "", async ({ state, run, snapshot }) => {
       await state("live");
       await run("fail_next");
       const now = await state("native");
-      assert_native(now, "native");
+      await assert_native(now, "native", snapshot);
       assert.match(now.warnings.join(), /failed on purpose/);
     }, { reduced: false });
 
@@ -187,7 +200,9 @@ export async function check_windows(browser, url, directory) {
       await check(`device loss, ${reduced ? "at rest" : "moving"}`, "", async ({ state, run }) => {
         await state("live");
         await run("lose");
-        assert_native(await state("native"), "native");
+        const now = await state("native");
+        assert.equal(now.leases, 0, "a lost device cannot be held");
+        await assert_native(now, "native");
       }, { reduced });
     }
 
@@ -200,7 +215,7 @@ export async function check_windows(browser, url, directory) {
         assert.deepEqual(await run("dispose"), { canvases: 0, style: 0 });
         await run("release");
         await pause(600);
-        assert_native(await snapshot(), null);
+        await assert_native(await snapshot(), null, snapshot);
       });
 
       await check(`opened again while its old ${what} hangs`, `fault=${held}`, async ({ state, run, snapshot }) => {
@@ -234,19 +249,19 @@ export async function check_windows(browser, url, directory) {
       await scroll(3000);
       await pause(200);
       await run("release");
-      assert_native(await state("waiting"), "waiting");
+      await assert_native(await state("waiting"), "waiting", snapshot);
       assert.deepEqual(await page.evaluate(() => window.seen), ["waiting"]);
       await scroll(0);
       assert.equal((await state("live")).ink, TRANSPARENT);
       assert.equal((await snapshot()).canvases, 1);
     });
 
-    await check("asleep off the screen, then live again", "", async ({ state, scroll, photo }) => {
+    await check("asleep off the screen, then live again", "", async ({ state, scroll, photo, snapshot }) => {
       await state("live");
       const before = hash(await photo());
       for (let round = 0; round < 2; round++) {
         await scroll(3000);
-        assert_native(await state("waiting"), "waiting");
+        await assert_native(await state("waiting"), "waiting", snapshot);
         await scroll(0);
         await state("live");
         assert.equal(hash(await photo()), before, "it came back different");
@@ -328,12 +343,12 @@ export async function check_windows(browser, url, directory) {
       near(pixel(await photo("dark"), 200, 105), [60, 54, 42]);
     });
 
-    await check("forced colours on, then off", "", async ({ state, media }) => {
+    await check("forced colours on, then off", "", async ({ state, media, snapshot }) => {
       await state("live");
       await media({ "forced-colors": "active" });
       const now = await state("waiting");
       assert.equal(now.canvases, 0);
-      assert.equal(now.leases, 0);
+      await released(now, snapshot);
       await media({});
       await state("live");
     });

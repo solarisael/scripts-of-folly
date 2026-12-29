@@ -7,6 +7,8 @@
 // Timestamps measure individual passes. A fence measures the submission as
 // a whole. Neither a fence nor a missed frame identifies an individual pass.
 
+import { engine } from "../engine/index.js";
+
 // The part of each frame that all text effects together may use.
 export const TEXT_FRAME_SHARE = 0.5;
 
@@ -45,90 +47,27 @@ export function accepted_levels(levels) {
   return Object.freeze(accepted);
 }
 
-function neighbor(item, level, direction) {
-  if (item.levels) return item.levels[item.levels.indexOf(level) + direction];
-  const next = level + direction;
-  return LEVELS[next] ? next : undefined;
-}
-
-// An effect steps down after it is over its part for this long, and steps up
-// after the next level up fits for this long. The gap stops it flapping.
-const STEP_DOWN_MS = 500;
-const STEP_UP_MS = 3000;
-const STEP_UP_HEADROOM = 0.7;
-// How fast the cost estimate follows new measurements (0 to 1).
-const SMOOTHING = 0.2;
-
 export const effect_share = (names = [], shares = EFFECT_SHARES) =>
   names.length
     ? names.reduce((sum, name) => sum + (shares[name] ?? DEFAULT_SHARE), 0)
     : DEFAULT_SHARE;
 
-// The average cost per frame of an effect at `level`, from its cost per
-// device pixel of one draw at full scale (`unit_ms`).
-const average_ms = (state, level) => {
-  const { scale, rate } = LEVELS[level];
-  // A still draws once, so it costs nothing per frame.
-  return state.unit_ms * state.pixels * scale * scale * rate;
-};
-
-// Aggregate measurements can change one share, not assign costs to passes.
-// At the same share, a larger tile at a higher scale or rate costs more.
-function costliest(items, state_of, share_of, direction) {
-  let selected = null;
-  let largest = -1;
-  for (const item of items) {
-    const state = state_of(item);
-    const next = neighbor(item, state.level, direction);
-    if (next === undefined) continue;
-    const { scale, rate } = LEVELS[Math.min(next, state.level)];
-    const weight = share_of(item) * state.pixels * scale * scale * rate;
-    if (weight > largest) {
-      selected = item;
-      largest = weight;
-    }
-  }
-  return selected;
+const floats = new Float32Array(1);
+const words = new Uint32Array(floats.buffer);
+function bits(value) {
+  floats[0] = value;
+  return words[0];
 }
 
-function adjust(item, state, direction, time) {
-  if (state.direction !== direction) {
-    state.direction = direction;
-    state.since = time;
-    return;
-  }
-
-  const hold = direction > 0 ? STEP_DOWN_MS : STEP_UP_MS;
-
-  if (!direction || time - state.since < hold) return;
-
-  state.level = neighbor(item, state.level, direction);
-  state.direction = 0;
-  state.drawn = false;
+function milliseconds(word) {
+  words[0] = word;
+  return Number.isFinite(floats[0]) ? Math.round(floats[0] * 1e6) / 1e6 : null;
 }
 
-function measurement_after(previous, event, capabilities = previous) {
-  const rejected = previous.rejected || event === "timestamps_exceed_gap";
-  const fences = capabilities.fences && event !== "fence_failed";
-  const source = event === "backend_opened" && capabilities.timestamps && !rejected
-    ? "timestamps" : fences ? "fences" : "frame_gaps";
-  return { source, rejected, fences };
-}
+const sources = ["frame_gaps", "fences", "timestamps"];
 
-function aggregate_direction(source, gap, frame_ms, fence_ms, page_ms) {
-  if (!(gap > 0)) return 0;
-  // Allow rAF rounding and sub-frame jitter, not a missed refresh.
-  if (source === "frame_gaps") return gap > frame_ms * 1.25 ? 1 : -1;
-  if (source !== "fences") return 0;
-  if (fence_ms > page_ms) return 1;
-  return fence_ms < page_ms * STEP_UP_HEADROOM ? -1 : 0;
-}
-
-// `frame_share` and `shares` start at TEXT_FRAME_SHARE and EFFECT_SHARES.
-// `tune()` changes them while the page runs, and `report()` tells the state
-// of each effect of the last settle. A host can use both to show the budget
-// and try other numbers.
 export function create_frame_budget({
+  doc,
   now = () => performance.now(),
   frame_share = TEXT_FRAME_SHARE,
   shares = EFFECT_SHARES,
@@ -137,107 +76,96 @@ export function create_frame_budget({
   let text_by_target = new WeakMap();
   const tuning = { frame_share, shares: { ...shares } };
   let last = { items: [], frame_ms: 0 };
-  let measurement = { source: "frame_gaps", rejected: false, fences: false };
-  let fence_ms = null;
-  let fresh_fence = false;
-  let drew = false;
+  const e = engine(doc);
+  if (doc) e.step(168);
   const spans = new Map();
-
-  function transition(event, capabilities) {
-    measurement = measurement_after(measurement, event, capabilities);
-    spans.clear();
-    fence_ms = null;
-    fresh_fence = false;
-    for (const item of last.items) state_of(item).direction = 0;
-  }
-
-  const state_of = (item) => {
-    let state = states.get(item);
-
-    if (!state) {
-      const names = item.kind === "text" ? item.names : undefined;
-      const previous = names && text_by_target.get(item.target);
-      const same_stack = previous && names.length === previous.names.length &&
-        names.every((name, index) => name === previous.names[index]);
-
-      // A recapture keeps its quality, but the new ink still needs a draw.
-      state = {
-        names,
-        level: same_stack ? previous.level : 0,
-        // A GPU time came back. A time can be 0: the browser rounds GPU
-        // timestamps, and a small pass costs less than one step.
-        measured: false,
-        unit_ms: 0,
-        pixels: 1,
-        direction: 0,
-        since: 0,
-        next_draw: 0,
-        drawn: false,
-      };
-      states.set(item, state);
-      if (names) text_by_target.set(item.target, state);
-    }
-
-    return state;
-  };
   const share_of = (item) => item.share ?? effect_share(item.names, tuning.shares);
 
-  // A one-shot draw never has a next frame. Its GPU fence still gives an
-  // upper bound on the sum of the timestamp spans, without an idle gap.
+  function state_of(item) {
+    let state = states.get(item);
+    if (state) return state;
+
+    const names = item.kind === "text" ? item.names : undefined;
+    const prior = names && text_by_target.get(item.target);
+    const same = prior && names.length === prior.names.length &&
+      names.every((name, i) => name === prior.names[i]);
+
+    state = {
+      names, flags: same ? prior.flags & 7 : 0, since: 0, cost: bits(NaN),
+      mask: item.levels?.reduce((mask, level) => mask | (1 << level), 0) ?? 63,
+      pixels: 1, scale: NaN, time: 0, frame: 0,
+    };
+
+    states.set(item, state);
+    if (names) text_by_target.set(item.target, state);
+    return state;
+  }
+
+  function clear_holds() {
+    for (const item of last.items) state_of(item).flags &= 15;
+  }
+
+  function timing_failed(source) {
+    if (!e.step(156, source)) return;
+    spans.clear();
+    clear_holds();
+  }
+
   function finish_timestamps(gap) {
-    if (measurement.source === "timestamps" && gap > 0) {
-      let sum = 0;
-      for (const ms of spans.values()) sum += ms;
-      if (sum > gap) {
-        transition("timestamps_exceed_gap");
-      } else {
-        for (const item of last.items) {
-          const ms = spans.get(item.handle?.span_name);
-          if (!Number.isFinite(ms) || ms < 0) continue;
-          const state = state_of(item);
-          const unit = ms / Math.max(1, state.pixels * state.drawn_scale ** 2);
-          state.unit_ms = state.measured
-            ? state.unit_ms + (unit - state.unit_ms) * SMOOTHING : unit;
-          state.measured = true;
-        }
+    const action = e.step(154, bits(gap));
+    if (action === 2) clear_holds();
+
+    if (action === 1) {
+      for (const item of last.items) {
+        const ms = spans.get(item.handle?.span_name);
+        if (ms === undefined) continue;
+        const state = state_of(item);
+        state.cost = e.step(158, bits(ms), bits(state.scale), state.cost);
       }
     }
     spans.clear();
   }
 
+  function load(item) {
+    const state = state_of(item);
+    e.step(160, state.flags, state.mask, bits(share_of(item)), state.cost);
+    return state;
+  }
+
   return {
     finish_timestamps,
-    get source() { return measurement.source; },
+    dispose() {
+      spans.clear();
+      last = { items: [], frame_ms: 0 };
+      e.step(168);
+    },
+    get source() { return sources[e.step(151)]; },
+    get generation() { return e.step(152); },
 
-    backend_opened(capabilities) {
+    backend_opened({ timestamps, fences }) {
       states = new WeakMap();
       text_by_target = new WeakMap();
       last = { items: [], frame_ms: 0 };
-      drew = false;
-      transition("backend_opened", capabilities);
+
+      spans.clear();
+      e.step(150, +timestamps, +fences);
     },
 
-    fence_failed() {
-      if (measurement.source === "fences") transition("fence_failed");
-    },
+    timestamp_failed() { timing_failed(2); },
+    fence_failed() { timing_failed(1); },
 
-    fence_sample(ms) {
-      if (measurement.source !== "fences") return;
-      fence_ms = ms;
-      fresh_fence = true;
-    },
+    fence_sample(ms) { e.step(155, bits(ms)); },
 
-    timestamp_batch(batch) {
-      if (measurement.source !== "timestamps") return;
+    timestamp_batch(batch, generation = e.step(152)) {
       for (const [name, ms] of Object.entries(batch)) {
-        // A composition submits once, but its field and visible passes have
-        // distinct timestamp pairs. Their sum belongs to the composition.
+        if (!e.step(153, generation, bits(ms))) continue;
         const slash = name.indexOf("/");
         const key = slash < 0 ? name : name.slice(0, slash);
         spans.set(key, (spans.get(key) ?? 0) + ms);
       }
     },
-    level_of: (item) => LEVELS[state_of(item).level],
+
+    level_of: (item) => LEVELS[state_of(item).flags & 7],
 
     // Sets the part of each frame for all text effects (0 to 1), and the
     // share of named effects. A share of an unnamed effect stays as it is.
@@ -256,8 +184,8 @@ export function create_frame_budget({
       let total_share = 0;
       for (const item of last.items) total_share += share_of(item);
       return {
-        source: measurement.source,
-        fence_ms,
+        source: sources[e.step(151)],
+        fence_ms: milliseconds(e.step(157)),
         frame_share: tuning.frame_share,
         shares: { ...tuning.shares },
         default_share: DEFAULT_SHARE,
@@ -272,9 +200,8 @@ export function create_frame_budget({
             names: [...(item.names ?? [])],
             share,
             budget_ms: total_share ? (page_ms * share) / total_share : 0,
-            level: state.level,
-            cost_ms: measurement.source === "timestamps" && state.measured
-              ? average_ms(state, state.level) : null,
+            level: state.flags & 7,
+            cost_ms: milliseconds(e.step(164, state.flags, state.cost)),
           };
         }),
       };
@@ -284,59 +211,34 @@ export function create_frame_budget({
     // runtime's own frame pacing decides, so the budget never gates it.
     due(item, frame_time) {
       const state = state_of(item);
-      const { rate } = LEVELS[state.level];
-      if (!state.drawn || rate === 1) return true;
-      if (rate === 0) return false;
-      return frame_time >= state.next_draw;
+      return Boolean(e.step(165, state.flags, bits(frame_time - state.time), bits(state.frame)));
     },
 
-    // Records that `item` drew on this frame at `scale`, with `pixels`
-    // device pixels at full scale.
     drawn(item, frame_time, frame_ms, pixels, scale) {
       const state = state_of(item);
+      state.flags = e.step(166, state.flags);
+      if (pixels !== state.pixels) state.cost = e.step(167, state.cost, bits(pixels), bits(state.pixels));
+
       state.pixels = pixels;
-      drew = true;
-      state.drawn_scale = scale;
-      state.drawn = true;
-      const { rate } = LEVELS[state.level];
-      // Half a frame of slack, so the draw lands on the frame it is due on,
-      // not on the one after.
-      state.next_draw =
-        rate > 0 ? frame_time + frame_ms / rate - frame_ms / 2 : Infinity;
+      state.scale = scale;
+      state.time = frame_time;
+      state.frame = frame_ms;
     },
 
-    // settle sees the gap *after* the preceding draws. All atlas batches
-    // from that frame have settled, including their vgpu query readbacks.
-    settle(visible_items, frame_ms, gap = null) {
+    settle(items, frame_ms, gap = null) {
       finish_timestamps(gap);
-      const page_ms = frame_ms * tuning.frame_share;
-      const time = now();
-      last = { items: visible_items, frame_ms };
-      const { source } = measurement;
-      const waiting = source === "fences" && gap > 0 && drew && !fresh_fence;
-      const direction = aggregate_direction(source, gap, frame_ms, fresh_fence ? fence_ms : 0, page_ms);
-      drew = false;
-      fresh_fence = false;
-      if (waiting) return;
-      const selected = direction && costliest(visible_items, state_of, share_of, direction);
-      let total_share = 0;
+      last = { items, frame_ms };
 
-      if (source === "timestamps" && gap > 0) {
-        for (const item of visible_items) total_share += share_of(item);
-      }
+      if (!e.step(159, bits(gap), bits(frame_ms), bits(frame_ms * tuning.frame_share), now())) return;
 
-      for (const item of visible_items) {
-        const state = state_of(item);
-        let demand = item === selected ? direction : 0;
-        if (source === "timestamps" && gap > 0 && state.measured) {
-          const part = page_ms * share_of(item) / total_share;
-          const down = neighbor(item, state.level, 1);
-          const up = neighbor(item, state.level, -1);
-          const over = down !== undefined && average_ms(state, state.level) > part;
-          const under = up !== undefined && average_ms(state, up) < part * STEP_UP_HEADROOM;
-          demand = over ? 1 : under ? -1 : 0;
-        }
-        adjust(item, state, demand, time);
+      let id = 0;
+      for (const item of items) e.step(161, ++id, bits(load(item).pixels));
+
+      id = 0;
+      for (const item of items) {
+        const state = load(item);
+        state.flags = e.step(162, ++id, state.since);
+        state.since = e.step(163);
       }
     },
   };

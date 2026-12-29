@@ -13,7 +13,7 @@ The reader sees plain words until they discover `letter`. Then the same words wh
 ## Start here
 
 - **Write a book:** [Build the sample and write a passage](docs/writing.md). Choose from the [effect catalogue](docs/effects.md).
-- **Add effects to a site:** [Install Folly and connect a publisher](docs/integration.md). Ordinary pages do not need the book reader or WebAssembly.
+- **Add effects to a site:** [Install Folly and connect a publisher](docs/integration.md). GPU effects include a small inline WebAssembly engine. They do not need the book reader.
 - **Embed a book:** [Load chapters, keep bookmarks and release the reader](docs/reader.md).
 - **Work on the engine:** Follow a phrase through [capture and rendering](docs/rendering.md). Check [resource ownership](docs/lifecycle.md) before you change a lifetime.
 

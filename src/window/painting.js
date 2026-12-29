@@ -1,4 +1,5 @@
 import { create_render_queue, scene_for } from "../scene/index.js";
+import { surfaces } from "../gpu/snapshot.js";
 import { measure_window, read_appearance } from "./appearance.js";
 import { add_layers } from "./layers.js";
 import { draw_pictures, load_pictures } from "./pictures.js";
@@ -10,8 +11,10 @@ function create_canvas(host) {
   const canvas = host.ownerDocument.createElement("canvas");
   canvas.className = "folly-window-canvas";
   canvas.setAttribute("aria-hidden", "true");
+
   // Register it first: a new surface is not a change of the words.
   scene_for(host.ownerDocument).layer(canvas, { surface: true });
+  surfaces.add(canvas);
   host.prepend(canvas);
 
   return canvas;
@@ -97,7 +100,7 @@ export async function open_painting({
   try {
     const scene = scene_for(doc);
     compositor = await scene.compose(canvas, {
-      open_gpu,
+      signal, open_gpu,
       max_pixels: definition.max_pixels,
       levels: definition.levels,
       share: definition.share,

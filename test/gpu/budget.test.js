@@ -39,6 +39,41 @@ test("the sum of all timestamp batches loses trust at the observed gap, for the 
   expect(budget.source).toBe("fences");
 });
 
+test("late readbacks cannot charge a reused span or reject a new backend", () => {
+  const { budget, frame } = page();
+  const backend = { timestamps: true, fences: false };
+  budget.backend_opened(backend);
+  frame(null);
+  const old = budget.generation;
+  frame(16);
+  budget.timestamp_batch({ "glow/0": 20 }, old);
+  budget.timestamp_batch({ "glow/0": 2 }, budget.generation);
+  frame(16);
+  expect(budget.report().effects[0].cost_ms).toBe(2);
+
+  const before_reopen = budget.generation;
+  budget.backend_opened(backend);
+  budget.timestamp_batch({ glow: 100 }, before_reopen);
+  frame(16);
+  expect(budget.source).toBe("timestamps");
+  expect(budget.report().effects[0].cost_ms).toBeNull();
+});
+
+test("a nonfinite draw scale cannot poison the next checked sample", () => {
+  const item = { handle: { span_name: "sky" } };
+  const budget = create_frame_budget();
+  budget.backend_opened({ timestamps: true });
+  budget.settle([item], 16);
+  budget.drawn(item, 0, 16, 100, NaN);
+  budget.timestamp_batch({ sky: 4 });
+  budget.settle([item], 16, 16);
+  expect(budget.report().effects[0].cost_ms).toBeNull();
+  budget.drawn(item, 16, 16, 100, 0.5);
+  budget.timestamp_batch({ sky: 1 });
+  budget.finish_timestamps(16);
+  expect(budget.report().effects[0].cost_ms).toBe(4);
+});
+
 test("an isolated draw reports its settled GPU time without another frame", () => {
   const { budget, frame } = page();
   budget.backend_opened({ timestamps: true, fences: false });

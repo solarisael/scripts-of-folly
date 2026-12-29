@@ -1,5 +1,7 @@
+import { engine } from "../engine/index.js";
 import { watch_display } from "../gpu/display_watch.js";
 import { effect_seed } from "../gpu/parameters.js";
+import { restore_snapshot, windows } from "../gpu/snapshot.js";
 import { is_internal_node } from "../gpu/targets.js";
 import { scene_for } from "../scene/index.js";
 import { open_painting } from "./painting.js";
@@ -7,19 +9,12 @@ import { open_painting } from "./painting.js";
 export { pointer_light } from "./light.js";
 export { letters } from "./pictures.js";
 
-// How long a window keeps its GPU resources after it leaves the screen.
-const LEAVE_MS = 450;
-// How long the words must hold still before Folly reads them again.
-const SETTLE_MS = 120;
-const NEAR_SCREEN = "240px";
-const LEFT = Symbol("The window no longer needs its painting.");
-const windows = new WeakSet();
+const STATES = ["waiting", "opening", "live", "native", "disposed"];
+const LEFT = Symbol();
 
-// The attributes that can change what the words look like.
 const is_look = (name) =>
   ["class", "style", "hidden"].includes(name) ||
-  name.startsWith("data-text-fx") ||
-  name.startsWith("data-block-fx");
+  name.startsWith("data-text-fx") || name.startsWith("data-block-fx");
 
 function changes_words(record) {
   if (record.type === "attributes") {
@@ -36,205 +31,168 @@ function changes_words(record) {
   return true;
 }
 
-// A window draws a scene behind the words of `host`. The words stay in the
-// page and show whenever the scene does not.
-//
-//   waiting   far from the screen, or in forced colours; no GPU resources
-//   opening   the native words show
-//   live      the scene shows
-//   native    the scene failed; the words stay native
-//   disposed
-export function open_window(host, definition, options = {}) {
-  if (windows.has(host)) throw new Error("This element already has a window.");
-
-  const { panel = host, open_gpu, ignore_mutation = () => false } = options;
+function observe(host, ignore, send, resize) {
   const doc = host.ownerDocument;
-  const view = doc.defaultView;
   const scene = scene_for(doc);
-  const forced_colors = view.matchMedia("(forced-colors: active)");
-  const pictures = { ...definition.pictures, ...options.pictures };
-  const [inset_x, inset_y] = definition.inset ?? [0, 0];
-  const uniforms = {
-    time: 0,
-    seed: effect_seed(host.dataset.follyWindowSeed ?? definition.name),
-    frame_radius: definition.radius ?? 0,
-    ...definition.values?.(panel),
-  };
-  let state = "waiting";
-  let near = false;
-  let painting = null, opening = null;
-  // Something changed that the painting has not read yet.
-  let changed = false;
-  let leave_timer = null, settle_timer = null;
-
-  windows.add(host);
-  host.dataset.follyWindow = definition.name;
-  host.style.setProperty("--folly_window_inset_x", `${inset_x}px`);
-  host.style.setProperty("--folly_window_inset_y", `${inset_y}px`);
-
-  const enter = (next) => {
-    state = next;
-    host.dataset.follyWindowState = next;
-  };
-
-  const wanted = () => near && !forced_colors.matches && host.isConnected;
-
-  const close = (next) => {
-    view.clearTimeout(leave_timer);
-    view.clearTimeout(settle_timer);
-    leave_timer = settle_timer = null;
-    // Show the words before the scene leaves.
-    enter(next);
-    opening?.abort();
-    const old = painting;
-    painting = null;
-    old?.dispose();
-  };
-
-  const fail = (error) => {
-    if (state !== "opening" && state !== "live") return;
-
-    console.warn(`[Scripts of Folly] The ${definition.name} window keeps its native words.`, error);
-    stop_watching();
-    close("native");
-  };
-
-  const stay = () => {
-    if (state !== "opening" || !wanted()) throw LEFT;
-  };
-
-  async function open() {
-    enter("opening");
-    changed = false;
-    opening = new AbortController();
-    let opened;
-
-    try {
-      opened = await open_painting({
-        host, panel, definition, pictures, uniforms, open_gpu, stay, fail,
-        signal: opening.signal,
-        visible: () => near,
-      });
-    } catch (error) {
-      if (error !== LEFT) fail(error);
-      else if (state === "opening") {
-        enter("waiting");
-        sync();
-      }
-
-      return;
-    }
-
-    // It can fail or leave between its first picture and this line.
-    if (state !== "opening") return opened.dispose();
-
-    painting = opened;
-    enter("live");
-
-    if (changed || !painting.fits()) refit();
-
-    sync();
-  }
-
-  function sync() {
-    if (state === "waiting" && wanted()) void open();
-    if (state !== "live") return;
-
-    if (forced_colors.matches) close("waiting");
-    else if (!wanted()) leave_timer ??= view.setTimeout(close, LEAVE_MS, "waiting");
-    else {
-      view.clearTimeout(leave_timer);
-      leave_timer = null;
-      painting.wake();
-    }
-  }
-
-  function refit() {
-    settle_timer = null;
-
-    // An opening window reads every change when it becomes live.
-    if (state !== "live") return;
-
-    changed = false;
-
-    try {
-      painting.refit();
-    } catch (error) {
-      fail(error);
-    }
-  }
-
-  const refit_soon = () => {
-    changed = true;
-
-    if (state !== "live") return;
-
-    view.clearTimeout(settle_timer);
-    settle_timer = view.setTimeout(refit, SETTLE_MS);
-  };
-
-  const on_resize = () => {
-    if (state === "live" && !painting.fits()) refit_soon();
-  };
-
-  const on_display = () => {
-    if (painting) painting.restyle();
-    else changed = true;
-
-    sync();
-  };
-
-  const is_change = (record) =>
-    changes_words(record) && !scene.ignores_mutation(record) && !ignore_mutation(record);
-
+  const changed = () => send(208);
   const words = new MutationObserver((records) => {
-    if (records.some(is_change)) refit_soon();
+    if (records.some((r) => changes_words(r) && !scene.ignores_mutation(r) && !ignore(r))) changed();
   });
-  const size = new ResizeObserver(on_resize);
+  const size = new ResizeObserver(resize);
   const screen = new IntersectionObserver((entries) => {
-    near = entries.at(-1).isIntersecting;
-    sync();
-  }, { rootMargin: NEAR_SCREEN });
+    send(entries.at(-1).isIntersecting ? 201 : 202);
+  }, { rootMargin: "240px" });
 
   words.observe(host, {
     attributes: true, attributeOldValue: true, characterData: true, childList: true, subtree: true,
   });
   size.observe(host);
   screen.observe(host);
-  view.addEventListener("resize", on_resize);
-  doc.fonts.addEventListener("loadingdone", refit_soon);
-  const leave_display = watch_display(doc, on_display);
+  doc.defaultView.addEventListener("resize", resize);
+  doc.fonts.addEventListener("loadingdone", changed);
+  const leave = watch_display(doc, () => send(218));
 
-  function stop_watching() {
+  return () => {
     words.disconnect();
     size.disconnect();
     screen.disconnect();
-    view.removeEventListener("resize", on_resize);
-    doc.fonts.removeEventListener("loadingdone", refit_soon);
-    leave_display();
+    doc.defaultView.removeEventListener("resize", resize);
+    doc.fonts.removeEventListener("loadingdone", changed);
+    leave();
+  };
+}
+
+// The DOM always shows native ink until a current painting has drawn.
+export function open_window(host, definition, options = {}) {
+  if (windows.has(host)) throw new Error("This element already has a window.");
+
+  restore_snapshot(host);
+  const { panel = host, open_gpu, ignore_mutation = () => false } = options;
+  const doc = host.ownerDocument;
+  const view = doc.defaultView;
+  const forced = view.matchMedia("(forced-colors: active)");
+  const pictures = { ...definition.pictures, ...options.pictures };
+  const [x, y] = definition.inset ?? [0, 0];
+  const uniforms = {
+    seed: effect_seed(host.dataset.follyWindowSeed ?? definition.name),
+    frame_radius: definition.radius ?? 0,
+    ...definition.values?.(panel),
+  };
+  const e = engine(doc);
+  const id = e.step(200);
+  if (!id) throw new RangeError("Window limit: 256.");
+
+  const state = () => STATES[e.step(214, id)];
+  const env = () => +host.isConnected | (forced.matches << 1) | (e.step(100) << 2);
+  const attachment = new MutationObserver(() => {
+    if (!host.isConnected) send(203);
+  });
+  let painting, controller, leave, settle, drawn;
+
+  windows.add(host);
+  host.dataset.follyWindow = definition.name;
+  host.dataset.follyWindowState = state();
+  host.style.setProperty("--folly_window_inset_x", `${x}px`);
+  host.style.setProperty("--folly_window_inset_y", `${y}px`);
+
+  function close() {
+    attachment.disconnect();
+    host.dataset.follyWindowState = state();
+    const old = painting;
+    painting = null;
+    controller?.abort();
+    old?.dispose();
   }
 
-  enter("waiting");
+  function fail(error, token) {
+    if (send(206, token) && error !== LEFT)
+      console.warn("[Folly] Native window:", definition.name, error);
+  }
+
+  async function open(token) {
+    host.dataset.follyWindowState = state();
+    controller = new AbortController();
+    attachment.observe(doc, { subtree: true, childList: true });
+    const stay = () => {
+      if (!e.step(204, id, env(), token)) throw LEFT;
+    };
+    let opened;
+
+    try {
+      opened = await open_painting({
+        host, panel, definition, pictures, open_gpu, stay, signal: controller.signal,
+        uniforms: { time: 0, ...uniforms },
+        fail: (error) => fail(error, token),
+        visible: () => Boolean(e.step(207, id, env(), token)),
+      });
+      stay();
+      const misfit = !opened.fits();
+      attachment.disconnect();
+      painting = opened;
+      send(205, token, misfit);
+    } catch (error) {
+      opened?.dispose();
+      fail(error, token);
+    }
+  }
+
+  function timers(actions) {
+    if (actions & (2 | 32)) view.clearTimeout(leave);
+    if (actions & (2 | 8 | 64 | 256)) view.clearTimeout(settle);
+    if (actions & 16) leave = view.setTimeout(() => send(211), e.step(220));
+    if (actions & 64) settle = view.setTimeout(() => send(209), e.step(221));
+
+    if (actions & (2 | 8)) {
+      drawn?.();
+      drawn = null;
+    }
+    if (actions & 256) drawn ??= e.on("drawn", () => send(210));
+  }
+
+  function send(op, token, misfit) {
+    const actions = e.step(op, id, env(), token, misfit);
+    if (op === 205) host.dataset.follyWindowState = state();
+    if (!actions) return 0;
+
+    timers(actions);
+    if (actions & 1) void open(e.step(215, id));
+    if (actions & 2) close();
+    if (actions & 4) painting.wake();
+    if (actions & 512) painting.restyle();
+    if (actions & 8) {
+      try {
+        painting.refit();
+      } catch (error) {
+        fail(error, e.step(215, id));
+      }
+    }
+
+    return actions;
+  }
+
+  const unsubscribe = [
+    observe(host, ignore_mutation, send, () => {
+      if (painting && !painting.fits()) send(208);
+    }),
+    e.on("swap", () => send(212)), e.on("swapped", () => send(219)),
+    e.on("hide", () => send(216)), e.on("show", () => send(217)),
+    e.on("stop", dispose),
+  ];
+
+  function dispose() {
+    if (!send(213)) return;
+
+    for (const off of unsubscribe) off();
+    windows.delete(host);
+    delete host.dataset.follyWindow;
+    delete host.dataset.follyWindowState;
+    host.style.removeProperty("--folly_window_inset_x");
+    host.style.removeProperty("--folly_window_inset_y");
+  }
 
   return {
-    get state() { return state; },
-
-    // For a change that Folly cannot see, such as a new rule in a stylesheet.
-    refresh() {
-      changed = true;
-      refit();
-    },
-
-    dispose() {
-      if (state === "disposed") return;
-
-      stop_watching();
-      close("disposed");
-      windows.delete(host);
-      delete host.dataset.follyWindow;
-      delete host.dataset.follyWindowState;
-      host.style.removeProperty("--folly_window_inset_x");
-      host.style.removeProperty("--folly_window_inset_y");
-    },
+    get state() { return state(); },
+    refresh() { send(209); },
+    dispose,
   };
 }
