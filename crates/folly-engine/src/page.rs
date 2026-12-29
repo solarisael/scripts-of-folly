@@ -82,10 +82,10 @@ impl State {
     }
 
     fn zone_state(&self, id: u32) -> u32 {
-        match self.zone(id) {
-            Ok(index) if self.zones[index].clients == 0 => ZONE_STATE_PARKED,
-            Ok(_) => ZONE_STATE_ACTIVE,
-            Err(_) => ZONE_STATE_EMPTY,
+        match self.zone(id).ok().and_then(|index| self.zones.get(index)) {
+            Some(zone) if zone.clients == 0 => ZONE_STATE_PARKED,
+            Some(_) => ZONE_STATE_ACTIVE,
+            None => ZONE_STATE_EMPTY,
         }
     }
 
@@ -93,7 +93,7 @@ impl State {
         let Ok(index) = self.zone(id) else {
             return false;
         };
-        if self.zones[index].clients != 0 {
+        if !self.zones.get(index).is_some_and(|zone| zone.clients == 0) {
             return false;
         }
 
@@ -111,6 +111,7 @@ impl State {
             return 0;
         }
 
+        self.pending &= !PAGE_ACTION_RETRY;
         PAGE_ACTION_CLEAR_RETRY
     }
 
@@ -120,7 +121,12 @@ impl State {
         }
 
         match self.zone(id) {
-            Ok(index) => self.zones[index].clients += 1,
+            Ok(index) => {
+                let Some(zone) = self.zones.get_mut(index) else {
+                    return PAGE_ACTION_INVALID;
+                };
+                zone.clients += 1;
+            }
             Err(index) => self.zones.insert(index, Zone { id, clients: 1 }),
         }
 
@@ -152,11 +158,13 @@ impl State {
     }
 
     fn leave(&mut self, id: u32) -> u32 {
-        let Ok(index) = self.zone(id) else {
+        let Some(zone) = self
+            .zone(id)
+            .ok()
+            .and_then(|index| self.zones.get_mut(index))
+        else {
             return PAGE_ACTION_INVALID;
         };
-
-        let zone = &mut self.zones[index];
         if zone.clients == 0 {
             return PAGE_ACTION_INVALID;
         }
@@ -168,6 +176,7 @@ impl State {
             return 0;
         }
 
+        self.pending &= !(PAGE_ACTION_PAUSE | PAGE_ACTION_RESUME | PAGE_ACTION_CLEAR_HOLD);
         self.hold = self.next_timer();
         self.cancel_retry() | PAGE_ACTION_HOLD
     }
@@ -180,9 +189,12 @@ impl State {
 
     fn close(&mut self, device: Device) -> u32 {
         let mut actions = self.cancel_retry();
+
         if core::mem::take(&mut self.hold) != 0 {
             actions |= PAGE_ACTION_CLEAR_HOLD;
         }
+
+        self.pending &= !(PAGE_ACTION_PAUSE | PAGE_ACTION_RESUME | PAGE_ACTION_HOLD);
 
         self.zones = Vec::new();
         self.clients = 0;
@@ -222,17 +234,21 @@ impl State {
         if token != self.epoch || !matches!(self.device, Device::Opening | Device::Ready) {
             return PAGE_ACTION_INVALID;
         }
+
         if !self.active() {
             return self.retire(Device::Suspended) | PAGE_ACTION_TRANSIENT;
         }
 
         let drop = self.retire(Device::Failed);
+
         if self.retried {
             return drop;
         }
 
         self.retried = true;
+        self.pending &= !PAGE_ACTION_CLEAR_RETRY;
         self.retry = self.next_timer();
+
         drop | PAGE_ACTION_RETRY | PAGE_ACTION_TRANSIENT
     }
 
@@ -259,7 +275,19 @@ impl State {
         if self.device == Device::Opening {
             actions |= self.retire(Device::Suspended) | PAGE_ACTION_TRANSIENT;
         }
+
         actions
+    }
+
+    fn pause(&mut self) -> u32 {
+        let actions = self.interrupt();
+
+        if self.clients == 0 {
+            return actions;
+        }
+
+        self.pending &= !PAGE_ACTION_RESUME;
+        actions | PAGE_ACTION_PAUSE
     }
 
     fn resume(&mut self) -> u32 {
@@ -267,6 +295,7 @@ impl State {
             return 0;
         }
 
+        self.pending &= !PAGE_ACTION_PAUSE;
         self.retried = false;
         PAGE_ACTION_ATTACH | PAGE_ACTION_RESUME | self.rearm()
     }
@@ -292,10 +321,13 @@ impl State {
             Event::Hide(false) => {
                 self.cancel_retry() | self.retire(Device::Suspended) | PAGE_ACTION_TRANSIENT
             }
-            Event::Hide(true) | Event::Show | Event::Visibility(_) if hidden => {
-                self.interrupt() | PAGE_ACTION_PAUSE
+            Event::Hide(true) | Event::Show | Event::Visibility(_) => {
+                if hidden {
+                    self.pause()
+                } else {
+                    self.resume()
+                }
             }
-            Event::Hide(true) | Event::Show | Event::Visibility(_) => self.resume(),
             Event::Lost if matches!(self.device, Device::Opening | Device::Ready) => {
                 self.fail(self.epoch)
             }
@@ -311,7 +343,12 @@ impl State {
 
     #[cfg(test)]
     pub(crate) fn assert_invariants(&self) {
-        assert!(self.zones.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert!(
+            self.zones
+                .iter()
+                .zip(self.zones.iter().skip(1))
+                .all(|(a, b)| a.id < b.id)
+        );
         assert_eq!(
             self.clients,
             self.zones.iter().map(|zone| zone.clients).sum::<u32>()
@@ -437,6 +474,31 @@ mod tests {
         assert_eq!(page.rearm(), 0);
         assert_eq!(page.hold, hold);
         assert_ne!(page.expire(hold) & PAGE_ACTION_DETACH, 0);
+    }
+
+    #[test]
+    fn undrained_events_keep_only_current_visibility_and_timer_actions() {
+        let mut page = ready();
+        page.transition(Event::Lost, false);
+        page.transition(Event::Hide(true), true);
+        page.transition(Event::Show, false);
+        let visibility = PAGE_ACTION_PAUSE | PAGE_ACTION_RESUME;
+        let retry = PAGE_ACTION_RETRY | PAGE_ACTION_CLEAR_RETRY;
+        assert_eq!(page.pending & visibility, PAGE_ACTION_RESUME);
+        assert_eq!(page.pending & retry, PAGE_ACTION_CLEAR_RETRY);
+
+        page.begin();
+        page.transition(Event::Lost, false);
+        assert_eq!(page.pending & retry, PAGE_ACTION_RETRY);
+        page.transition(Event::Visibility(true), true);
+        assert_eq!(page.pending & visibility, PAGE_ACTION_PAUSE);
+        page.leave(0);
+        page.transition(Event::Hide(true), true);
+        assert_eq!(page.pending & visibility, 0);
+        page.transition(Event::Hide(false), true);
+        page.join(1);
+        assert_eq!(page.leave(1), PAGE_ACTION_HOLD);
+        assert_eq!(page.pending & PAGE_ACTION_CLEAR_HOLD, 0);
     }
 
     #[test]

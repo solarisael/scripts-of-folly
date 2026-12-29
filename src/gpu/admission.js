@@ -232,8 +232,7 @@ function create_admission(doc) {
       e.emit("swap", epoch);
       return replace();
     } finally {
-      e.api.route_swapped();
-      e.emit("swapped", epoch);
+      if (e.api.route_swapped()) e.emit("swapped", e.epoch);
     }
   }
 

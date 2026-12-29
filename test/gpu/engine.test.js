@@ -20,6 +20,48 @@ test("an engine slice follows memory growth without aliasing another document", 
   expect(memory({})).not.toBe(heap);
 });
 
+test("budget slices follow Rust allocations, offsets and row counts", () => {
+  const { api, memory, slice } = engine();
+  const ptr = api.budget_inputs(4) >>> 0;
+  const ids = slice(Uint32Array, ptr, 4);
+  ids.set([11, 22, 33, 44]);
+  expect(slice(Uint32Array, ptr, 4)).toBe(ids);
+  memory.grow(0);
+  expect([...slice(Uint32Array, ptr, 4)]).toEqual([11, 22, 33, 44]);
+  expect([...slice(Uint32Array, ptr, 2)]).toEqual([11, 22]);
+  expect([...slice(Uint32Array, ptr + 4, 2)]).toEqual([22, 33]);
+
+  const before = memory.buffer;
+  const count = before.byteLength / Uint32Array.BYTES_PER_ELEMENT + 1;
+  const next = api.budget_inputs(count) >>> 0;
+  expect(memory.buffer).not.toBe(before);
+  const grown = slice(Uint32Array, next, count);
+  expect(grown.buffer).toBe(memory.buffer);
+  expect([...grown.subarray(0, 4)]).toEqual([11, 22, 33, 44]);
+  grown[count - 1] = 55;
+  expect(new Uint32Array(memory.buffer, next, count)[count - 1]).toBe(55);
+});
+
+for (const Failure of [WebAssembly.CompileError, WebAssembly.LinkError, RangeError]) {
+  test(`native fallback survives a WebAssembly ${Failure.name}`, () => {
+    const original = globalThis.WebAssembly;
+    const failure = new Failure("blocked");
+    try {
+      globalThis.WebAssembly = Object.assign(Object.create(original), {
+        Instance: class { constructor() { throw failure; } },
+      });
+      const owner = engine({});
+      expect(owner.failure).toBe(failure);
+      expect(owner.stopped).toBe(true);
+      expect(owner.view(Uint32Array)).toBeNull();
+      expect(owner.slice(Uint32Array, 0, 1)).toBeNull();
+      expect(owner.lost(failure)).toBe(0);
+    } finally {
+      globalThis.WebAssembly = original;
+    }
+  });
+}
+
 test("a shared view delivers history only to active document owners", () => {
   const view = new EventTarget();
   const first = { defaultView: view };

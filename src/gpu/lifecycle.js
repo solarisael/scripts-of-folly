@@ -62,7 +62,11 @@ function create_page(e, document_value, { backend = "auto", open_gpu }) {
     get epoch() { return api.page_epoch() >>> 0; },
     is_alive: (token) => !detached && Boolean(api.page_alive(token)),
     rearm() {
-      if (!detached) apply(api.page_rearm());
+      if (detached) return false;
+
+      const actions = api.page_rearm();
+      apply(actions);
+      return Boolean(actions & PAGE_ACTION.RECOVER);
     },
 
     boot() {
@@ -120,8 +124,10 @@ function create_page(e, document_value, { backend = "auto", open_gpu }) {
         signal: job.controller.signal, is_alive: alive, on_lost,
       });
 
-      const action = api.page_accept(token);
-      if (!(action & PAGE_ACTION.ACCEPT)) {
+      if (!next && alive()) throw new Error("GPU startup returned no renderer.");
+
+      const action = next && api.page_accept(token);
+      if (!next || !(action & PAGE_ACTION.ACCEPT)) {
         dispose_renderer(next);
         canvas.remove();
         return;

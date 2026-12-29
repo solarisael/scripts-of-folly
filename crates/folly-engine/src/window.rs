@@ -1,7 +1,6 @@
-use alloc::collections::BTreeMap;
 use core::mem;
 
-use crate::Event;
+use crate::{Event, Table};
 
 pub const WINDOW_STATE_DISPOSED: u32 = 0;
 pub const WINDOW_STATE_WAITING: u32 = 1;
@@ -85,7 +84,7 @@ impl Window {
         self.deferred = false;
 
         // An observer may close us before the shell drains a document event.
-        self.pending &= WINDOW_ACTION_CLOSE | WINDOW_ACTION_CANCEL_LEAVE;
+        self.pending &= (WINDOW_ACTION_CLOSE | WINDOW_ACTION_CANCEL_LEAVE) & !actions;
 
         actions
     }
@@ -176,6 +175,7 @@ impl Window {
 
     fn refit(&mut self, drawing: bool) -> u32 {
         self.deferred = drawing;
+
         if drawing {
             WINDOW_ACTION_DEFER
         } else {
@@ -223,14 +223,14 @@ impl Window {
 }
 
 pub struct State {
-    windows: BTreeMap<u32, Window>,
+    windows: Table<Window>,
     last_id: u32,
 }
 
 impl State {
     pub fn new() -> Self {
         Self {
-            windows: BTreeMap::new(),
+            windows: Table::new(),
             last_id: 0,
         }
     }
@@ -242,6 +242,7 @@ impl State {
         };
 
         self.last_id = id;
+
         self.windows.insert(
             id,
             Window {
@@ -481,6 +482,18 @@ mod tests {
 
         engine.visibility_changed(true);
         assert_eq!(engine.window_display(id, true, false), 0);
+        engine.visibility_changed(false);
+        assert_eq!(engine.window_display(id, false, false), WINDOW_ACTION_CLOSE);
+        assert_eq!(engine.window_take_actions(id), 0);
+        assert_eq!(engine.window_state(id), WINDOW_STATE_WAITING);
+    }
+
+    #[test]
+    fn display_close_consumes_the_undrained_close_and_cancels_reopening() {
+        let mut engine = DocumentEngine::new();
+        let (id, token) = open(&mut engine);
+        assert_eq!(engine.window_commit(id, token, false), 0);
+        engine.visibility_changed(true);
         engine.visibility_changed(false);
         assert_eq!(engine.window_display(id, false, false), WINDOW_ACTION_CLOSE);
         assert_eq!(engine.window_take_actions(id), 0);

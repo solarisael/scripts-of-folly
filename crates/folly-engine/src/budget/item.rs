@@ -5,8 +5,9 @@ const UP_HOLD_MS: f64 = 3000.0;
 const SAMPLE_WEIGHT: f64 = 0.2;
 
 pub(super) fn weight(level: u32) -> f32 {
-    let (scale, rate) = BUDGET_LEVELS[level as usize];
-    scale * scale * rate
+    BUDGET_LEVELS
+        .get(level as usize)
+        .map_or(0.0, |&(scale, rate)| scale * scale * rate)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub(super) struct Item {
     scale: f32,
     cost: Option<f32>,
     pub(super) sample: Option<f64>,
+    pub(super) measured: Option<u32>,
 }
 
 impl Item {
@@ -52,6 +54,7 @@ impl Item {
     pub(super) fn reset(&mut self) {
         self.hold = None;
         self.sample = None;
+        self.measured = None;
     }
 
     pub(super) fn neighbor(&self, direction: Direction) -> Option<u32> {
@@ -69,7 +72,9 @@ impl Item {
             return true;
         };
 
-        let rate = BUDGET_LEVELS[self.level as usize].1;
+        let Some(&(_, rate)) = BUDGET_LEVELS.get(self.level as usize) else {
+            return false;
+        };
         // Allow half a refresh of jitter at the throttled rates.
         rate == 1.0 || (rate > 0.0 && now - time >= self.frame * (1.0 / rate as f64 - 0.5))
     }
@@ -96,9 +101,9 @@ impl Item {
     }
 
     // Normalize each checked sample to full resolution before smoothing.
-    pub(super) fn smooth(&mut self, ms: f64) {
+    pub(super) fn smooth(&mut self, ms: f64) -> bool {
         if ms < 0.0 || !ms.is_finite() || self.scale <= 0.0 || !self.scale.is_finite() {
-            return;
+            return false;
         }
 
         let scale = self.scale as f64;
@@ -107,9 +112,12 @@ impl Item {
             prior as f64 + (sample - prior as f64) * SAMPLE_WEIGHT
         }) as f32;
 
-        if estimate.is_finite() {
-            self.cost = Some(estimate);
+        if !estimate.is_finite() {
+            return false;
         }
+
+        self.cost = Some(estimate);
+        true
     }
 
     pub(super) fn demand(&self, part: f64) -> Option<Direction> {

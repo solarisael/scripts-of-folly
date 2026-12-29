@@ -1,5 +1,4 @@
-use crate::Event;
-use alloc::collections::BTreeMap;
+use crate::{Event, Table};
 use alloc::vec::Vec;
 
 // Opening tokens and callback ids never overlap the two reserved results.
@@ -36,7 +35,7 @@ struct Session {
     ready: bool,
     published: bool,
     live: u32,
-    waiting: BTreeMap<u32, u32>, // ticket -> scope
+    waiting: Table<u32>, // ticket -> scope
 }
 
 impl Sessions {

@@ -154,7 +154,7 @@ export function install_gpu_effects({
   let disposed = false;
   const { budget, frame, lifecycle, leave } = join_gpu_page(document_value, { backend, open_gpu, zone: zone_id(zone) }, {
     root, items, restore_target, restore_all_targets,
-    release: release_targets, recover: refresh,
+    release: release_targets, recover: refresh_targets_once,
   }, "text");
   if (lifecycle.dead) return native_effects(root);
 
@@ -1034,11 +1034,19 @@ export function install_gpu_effects({
   async function refresh() {
     if (disposed) return;
 
-    lifecycle.rearm();
+    // Rearming dispatches recovery synchronously to every client, including us.
+    if (!lifecycle.rearm()) return refresh_targets_once();
+    await wait_for_refresh();
+  }
+
+  function refresh_targets_once() {
     full_refresh = true;
     mark_all_dirty();
     schedule_refresh();
+    return wait_for_refresh();
+  }
 
+  async function wait_for_refresh() {
     while (!disposed && refresh_promise) {
       const pending_refresh = refresh_promise;
       await pending_refresh;

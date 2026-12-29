@@ -5,6 +5,10 @@ import { open_gpu } from "__REPO__/src/gpu/open_gpu.js";
 import { letters, open_window } from "__REPO__/src/window/index.js";
 import { shader_module } from "__REPO__/src/webgl2/shader_module.js";
 import { words } from "./shaders.js";
+import { engine } from "__REPO__/src/engine/index.js";
+import { ZONE_STATE } from "__REPO__/src/engine/abi.generated.js";
+
+const window_zone = 70001;
 
 const backend = new URLSearchParams(location.search).get("backend");
 const [prototype, method] = backend === "webgpu"
@@ -124,7 +128,7 @@ function mount(route) {
   const pictures = { ink: letters, paper: paper(route.channel) };
   const layers = [{ kind: "plane", shader, blend: "replace" }];
 
-  painting = open_window(host, { name: "words", pictures, layers }, options);
+  painting = open_window(host, { name: "words", pictures, layers }, { ...options, zone: window_zone });
   if (!native_ink()) failures.push(`Invisible native ink before first draw on ${route.id}`);
 }
 
@@ -225,6 +229,9 @@ async function lose(route) {
 }
 
 function status() {
+  if (painting.state === "live" && engine(document).api.page_zone(window_zone) !== ZONE_STATE.ACTIVE)
+    throw new Error("Live window did not join its requested zone.");
+
   return {
     id: one("main")?.dataset.route, restores, opens, leases: leases.size,
     backend: renderer()?.dataset.follyRenderer, same: renderer() === previous,

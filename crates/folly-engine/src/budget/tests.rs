@@ -47,7 +47,7 @@ fn empty_bad_and_stale_batches_cannot_reuse_a_checked_decision() {
 
     assert!(e.budget_sample(id, old, 12.0));
     settle(&mut e, id, 0.0, 16.0);
-    assert!(e.budget.checked);
+    assert!(!e.budget.checked);
 
     let next = e.budget_generation();
     for ms in [-1.0, f32::NAN, f32::INFINITY] {
@@ -60,6 +60,8 @@ fn empty_bad_and_stale_batches_cannot_reuse_a_checked_decision() {
     assert_eq!(e.budget_level(id), 0);
 
     let current = e.budget_generation();
+    assert_ne!(current, next);
+    assert!(!e.budget_sample(id, next, 12.0));
     assert!(e.budget_sample(id, current, 1.0));
     e.budget_finish(16.0);
     assert!(e.budget.checked);
@@ -67,6 +69,91 @@ fn empty_bad_and_stale_batches_cannot_reuse_a_checked_decision() {
     e.budget_failed(BUDGET_SOURCE_STAMPS);
     assert!(!e.budget.checked);
     assert!(e.budget_cost(id).is_nan());
+}
+
+#[test]
+fn explicitly_finished_timestamps_adjust_once() {
+    let (mut e, id) = measured();
+
+    for now in [0.0, 500.0] {
+        let generation = e.budget_generation();
+        assert!(e.budget_sample(id, generation, 12.0));
+        e.budget_finish(16.0);
+
+        let finished = e.budget_generation();
+        settle(&mut e, id, now, 16.0);
+        assert_eq!(e.budget_generation(), finished);
+        assert!(!e.budget.checked);
+    }
+
+    assert_eq!(e.budget_level(id), 1);
+}
+
+#[test]
+fn zero_share_does_not_force_a_measured_peer_down() {
+    let (mut e, id) = measured();
+    let peer = e.budget_add(ALL_LEVELS, BUDGET_ITEM_NONE);
+    assert!(e.budget_drawn(peer, 0.0, 16.0, 100.0, 1.0));
+
+    for now in [0.0, 500.0] {
+        let generation = e.budget_generation();
+        assert!(e.budget_sample(id, generation, 12.0));
+        assert!(e.budget_sample(peer, generation, 2.0));
+
+        assert!(e.budget_include(peer, 0.0));
+        settle(&mut e, id, now, 16.0);
+    }
+
+    assert_eq!(e.budget_level(id), 1);
+    assert_eq!(e.budget_level(peer), 0);
+}
+
+#[test]
+fn a_peers_timestamp_neither_steps_nor_resets_an_unsampled_item() {
+    let (mut e, id) = measured();
+    let peer = e.budget_add(ALL_LEVELS, BUDGET_ITEM_NONE);
+    assert!(e.budget_drawn(peer, 0.0, 16.0, 100.0, 1.0));
+
+    for (now, sampled, expected) in [(0.0, id, 0), (500.0, peer, 0), (516.0, id, 1)] {
+        let generation = e.budget_generation();
+        assert!(e.budget_sample(sampled, generation, 12.0));
+
+        assert!(e.budget_include(peer, 1.0));
+        settle(&mut e, id, now, 16.0);
+        assert_eq!(e.budget_level(id), expected);
+    }
+}
+
+#[test]
+fn half_and_quarter_rate_items_recover_on_fences_and_timestamps() {
+    for timestamps in [false, true] {
+        for level in [3, 4] {
+            let mut e = DocumentEngine::new();
+            e.budget_open(timestamps, true);
+            let id = e.budget_add(ALL_LEVELS, BUDGET_ITEM_NONE);
+            e.budget.items.get_mut(&id).unwrap().level = level;
+
+            // 3008 ms is the first due draw after the hold for both rates.
+            for tick in 0..=188 {
+                let now = tick as f64 * 16.0;
+                let due = e.budget_due(id, now);
+
+                if due {
+                    assert!(e.budget_drawn(id, now, 16.0, 100.0, 0.5));
+                    if timestamps {
+                        let generation = e.budget_generation();
+                        assert!(e.budget_sample(id, generation, 1.0));
+                    } else {
+                        e.budget_fence(1.0);
+                    }
+                }
+
+                settle(&mut e, id, now, 16.0);
+                let expected = if tick == 188 { level - 1 } else { level };
+                assert_eq!(e.budget_level(id), expected);
+            }
+        }
+    }
 }
 
 #[test]

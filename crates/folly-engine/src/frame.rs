@@ -196,12 +196,13 @@ impl State {
             return FRAME_ACTION_NONE;
         }
 
+        self.phase = Phase::Idle;
+
         if !valid_time(now) || !valid_time(period) {
             return FRAME_ACTION_INVALID;
         }
 
         if self.remaining(now, period) > TICK_TOLERANCE_MS {
-            self.phase = Phase::Idle;
             return self.schedule(now, period);
         }
 
@@ -414,6 +415,16 @@ mod tests {
         assert_eq!(engine.frame_schedule(now, period), FRAME_ACTION_TICK);
         assert_eq!(engine.frame_begin(now, period), FRAME_ACTION_DRAW);
         engine.frame_token()
+    }
+
+    #[test]
+    fn invalid_tick_releases_the_queue_for_rescheduling() {
+        let mut engine = DocumentEngine::new();
+        for (now, period) in [(f64::NAN, 50.0), (1.0, f64::INFINITY)] {
+            assert_eq!(engine.frame_schedule(0.0, 50.0), FRAME_ACTION_TICK);
+            assert_eq!(engine.frame_begin(now, period), FRAME_ACTION_INVALID);
+        }
+        draw(&mut engine, 2.0, 50.0);
     }
 
     #[test]

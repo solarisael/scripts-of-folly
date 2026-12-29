@@ -145,7 +145,7 @@ function mount(host, definition, options, e, view) {
     const reject = (error) => fail(error, job.token);
 
     void open_painting({
-      host, panel, definition, pictures, open_gpu, signal: controller.signal,
+      host, panel, definition, pictures, open_gpu, zone: options.zone, signal: controller.signal,
       uniforms: { time: 0, ...uniforms }, stay, fail: reject,
 
       token: () => job.token,

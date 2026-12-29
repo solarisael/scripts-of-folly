@@ -100,7 +100,7 @@ function compose(scene, canvas, options, clock, release, recover) {
   const { definition, signal, open_gpu } = options;
 
   return scene.compose(canvas, {
-    signal, open_gpu,
+    signal, open_gpu, zone: options.zone,
     max_pixels: definition.max_pixels,
     levels: definition.levels,
     share: definition.share,

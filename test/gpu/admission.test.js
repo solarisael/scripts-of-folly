@@ -2,6 +2,20 @@ import { expect, test } from "bun:test";
 import { engine } from "../../src/engine/index.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
 
+test("nested swaps notify recovery once after the outer replacement", () => {
+  const doc = {};
+  const lifecycle = gpu_lifecycle(doc);
+  const events = [];
+  engine(doc).on("swapped", (epoch) => events.push(epoch));
+
+  lifecycle.swap(() => {
+    lifecycle.swap(() => events.push("inner"));
+    events.push("outer");
+  });
+
+  expect(events).toEqual(["inner", "outer", 3]);
+});
+
 test("blocked Wasm leaves navigation functional without admitting graphics", () => {
   // Compilation is cached by the module. Exercise first import in isolation
   // so neither the CSP denial nor a successful compile leaks between tests.

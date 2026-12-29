@@ -27,6 +27,8 @@ mod budget;
 mod frame;
 mod page;
 mod route;
+mod table;
+use table::Table;
 mod window;
 
 #[cfg(test)]
@@ -93,20 +95,21 @@ engine_api! {
     fn route_swap(&mut self) -> u32 {
         if self.stopped { return 0; }
 
-        self.swap_depth += 1;
+        self.swap_depth = self.swap_depth.saturating_add(1);
         self.swapping = true;
         self.transition(Event::Swap);
         self.route.epoch()
     }
 
-    fn route_swapped(&mut self) -> () {
-        if self.stopped || self.swap_depth == 0 { return; }
+    fn route_swapped(&mut self) -> bool {
+        if self.stopped || self.swap_depth == 0 { return false; }
 
         self.swap_depth -= 1;
-        if self.swap_depth == 0 {
-            self.swapping = false;
-            self.transition(Event::Swapped);
-        }
+        if self.swap_depth != 0 { return false; }
+
+        self.swapping = false;
+        self.transition(Event::Swapped);
+        true
     }
 
     fn visibility_changed(&mut self, hidden: bool) -> () {

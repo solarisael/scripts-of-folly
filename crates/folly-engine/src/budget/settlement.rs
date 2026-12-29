@@ -1,6 +1,7 @@
 use super::item::{Direction, Item, weight};
 use super::{
-    BUDGET_ITEM_NONE, BUDGET_SOURCE_FENCES, BUDGET_SOURCE_GAPS, HEADROOM, State, positive,
+    BUDGET_ITEM_NONE, BUDGET_SOURCE_FENCES, BUDGET_SOURCE_GAPS, BUDGET_SOURCE_STAMPS, HEADROOM,
+    State, positive,
 };
 
 const LATE_TOLERANCE: f64 = 0.25;
@@ -16,7 +17,7 @@ struct Allocation {
 
 impl Allocation {
     fn include(&mut self, id: u32, item: &Item, share: f64, direction: Option<Direction>) {
-        if !share.is_finite() || share < 0.0 {
+        if !positive(share) {
             return;
         }
 
@@ -35,7 +36,7 @@ impl Allocation {
     }
 
     fn portion(&self, page: f64, share: f64) -> Option<f64> {
-        if !positive(self.total) || !positive(page) || !share.is_finite() || share < 0.0 {
+        if !positive(self.total) || !positive(page) || !positive(share) {
             return None;
         }
 
@@ -72,20 +73,27 @@ impl State {
     fn allocate(&self, count: usize, direction: Option<Direction>) -> Allocation {
         let mut allocation = Allocation::default();
 
-        for index in 0..count {
-            let id = self.rows.ids[index];
-            let share = self.rows.values[index] as f64;
-
+        for (&id, &share) in self.rows.ids.iter().zip(&self.rows.values).take(count) {
             if let Some(item) = self.items.get(&id) {
-                allocation.include(id, item, share, direction);
+                allocation.include(id, item, share as f64, direction);
             }
         }
 
         allocation
     }
 
+    fn take_measurement(&mut self, gap: f64) -> bool {
+        if !self.sampled.is_empty() {
+            self.finish(gap);
+        } else if !self.checked {
+            self.advance_generation();
+        }
+
+        core::mem::take(&mut self.checked)
+    }
+
     pub(super) fn settle(&mut self, now: f64, frame: f64, gap: f64, frame_share: f32) {
-        self.finish(gap);
+        let checked = self.take_measurement(gap);
         let count = core::mem::take(&mut self.rows.count);
         let page = if positive(frame) {
             frame * frame_share as f64
@@ -95,22 +103,29 @@ impl State {
 
         // Throttled frames do not mean the GPU has finished the previous
         // submission. Preserve its hold until a usable sample arrives.
-        let waiting = self.source == BUDGET_SOURCE_FENCES
-            && ((self.pending_fence && !self.fresh) || !positive(gap));
-        let direction = self.direction(gap, frame, page);
-        let allocation = self.allocate(count, direction);
+        let waiting = match self.source {
+            BUDGET_SOURCE_FENCES => !self.fresh || !positive(gap),
+            BUDGET_SOURCE_STAMPS => !checked,
+            _ => false,
+        };
 
-        for index in 0..count {
-            let id = self.rows.ids[index];
+        let direction = self.direction(gap, frame, page);
+        let allocation =
+            (!waiting && now.is_finite() && now >= 0.0).then(|| self.allocate(count, direction));
+
+        for (row, &share) in self.rows.ids.iter_mut().zip(&self.rows.values).take(count) {
+            let id = *row;
             let Some(item) = self.items.get_mut(&id) else {
-                self.rows.ids[index] = BUDGET_ITEM_NONE;
+                *row = BUDGET_ITEM_NONE;
                 continue;
             };
 
-            if !waiting && now.is_finite() && now >= 0.0 {
-                let share = self.rows.values[index] as f64;
-                let demand = allocation.portion(page, share).and_then(|part| {
-                    if self.checked {
+            // A peer's timestamp does not refresh this item's cost.
+            let measured = !checked || item.measured == Some(self.generation);
+
+            if let Some(allocation) = allocation.as_ref().filter(|_| measured) {
+                let demand = allocation.portion(page, share as f64).and_then(|part| {
+                    if checked {
                         item.demand(part)
                     } else {
                         direction.filter(|_| allocation.selected == Some(id))
@@ -119,7 +134,7 @@ impl State {
                 item.adjust(demand, now);
             }
 
-            self.rows.ids[index] = item.level;
+            *row = item.level;
         }
     }
 }

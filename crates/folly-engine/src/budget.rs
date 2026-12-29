@@ -1,5 +1,4 @@
-use crate::Event;
-use alloc::collections::BTreeMap;
+use crate::{Event, Table};
 use alloc::vec::Vec;
 
 pub const BUDGET_SOURCE_GAPS: u32 = 0;
@@ -52,7 +51,7 @@ impl Rows {
 
 #[derive(Default)]
 pub struct State {
-    items: BTreeMap<u32, Item>,
+    items: Table<Item>,
     next_id: u32,
     rows: Rows,
     actions: u32,
@@ -60,7 +59,6 @@ pub struct State {
     source: u32,
     rejected: bool,
     fences: bool,
-    pending_fence: bool,
     fresh: bool,
     fence: Option<f32>,
     sampled: Vec<u32>,
@@ -99,7 +97,6 @@ impl State {
 
         self.generation = self.generation.wrapping_add(1);
 
-        self.pending_fence = false;
         self.fresh = false;
         self.fence = None;
 
@@ -181,6 +178,16 @@ impl State {
         true
     }
 
+    fn advance_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+
+        if self.generation == 0 {
+            for item in self.items.values_mut() {
+                item.measured = None;
+            }
+        }
+    }
+
     fn finish(&mut self, gap: f64) {
         self.checked =
             self.source == BUDGET_SOURCE_STAMPS && positive(gap) && !self.sampled.is_empty();
@@ -191,26 +198,25 @@ impl State {
             return;
         }
 
+        self.advance_generation();
         for id in self.sampled.drain(..) {
             let Some(item) = self.items.get_mut(&id) else {
                 continue;
             };
             let sample = item.sample.take();
 
-            if let Some(ms) = sample.filter(|_| self.checked) {
-                item.smooth(ms);
+            if self.checked && sample.is_some_and(|ms| item.smooth(ms)) {
+                item.measured = Some(self.generation);
             }
         }
 
         self.sum = 0.0;
-        self.generation = self.generation.wrapping_add(1);
     }
 
     #[cfg(test)]
     pub fn assert_invariants(&self) {
         assert!(self.source <= BUDGET_SOURCE_STAMPS);
         assert!(!self.checked || self.source == BUDGET_SOURCE_STAMPS);
-        assert!(!self.pending_fence || self.source == BUDGET_SOURCE_FENCES);
         assert!(!self.fresh || self.fence.is_some());
         assert!(self.fence.is_none_or(|ms| ms.is_finite() && ms >= 0.0));
         assert!(self.sum.is_finite() && self.sum >= 0.0);
@@ -243,7 +249,6 @@ engine_api! {
     }
     fn budget_fence(&mut self, ms: f32) -> () {
         if self.budget.source == BUDGET_SOURCE_FENCES && ms.is_finite() && ms >= 0.0 {
-            self.budget.pending_fence = false;
             self.budget.fence = Some(ms);
             self.budget.fresh = true;
         }
@@ -271,9 +276,6 @@ engine_api! {
             return false;
         }
         item.drawn(now, frame, pixels, scale);
-        if self.budget.source == BUDGET_SOURCE_FENCES {
-            self.budget.pending_fence = true;
-        }
         true
     }
     fn budget_due(&mut self, id: u32, now: f64) -> bool {
@@ -290,8 +292,8 @@ engine_api! {
     fn budget_samples(&mut self, generation: u32) -> () {
         let count = core::mem::take(&mut self.budget.rows.count);
         for index in 0..count {
-            let id = self.budget.rows.ids[index];
-            let ms = self.budget.rows.values[index];
+            let rows = &self.budget.rows;
+            let Some((&id, &ms)) = rows.ids.get(index).zip(rows.values.get(index)) else { break };
             self.budget.sample(id, generation, ms);
         }
     }
@@ -310,6 +312,11 @@ engine_api! {
 // Native trials can feed individual rows without exporting host pointers.
 #[cfg(test)]
 impl crate::DocumentEngine {
+    pub(crate) fn budget_rows(&mut self) -> (&mut [u32], &mut [f32]) {
+        let rows = &mut self.budget.rows;
+        (&mut rows.ids, &mut rows.values)
+    }
+
     pub(crate) fn budget_include(&mut self, id: u32, share: f32) -> bool {
         if !self.budget.items.contains_key(&id) {
             return false;
@@ -318,8 +325,11 @@ impl crate::DocumentEngine {
         let rows = &mut self.budget.rows;
         let index = rows.count;
         rows.prepare(index + 1);
-        rows.ids[index] = id;
-        rows.values[index] = share;
+        let Some((key, value)) = rows.ids.last_mut().zip(rows.values.last_mut()) else {
+            return false;
+        };
+        *key = id;
+        *value = share;
         true
     }
 

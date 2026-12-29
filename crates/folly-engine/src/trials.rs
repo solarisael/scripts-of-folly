@@ -182,10 +182,31 @@ impl Session {
 struct Window {
     id: u32,
     phase: u32,
+    near: bool,
     openings: Tokens,
 }
 
 impl Window {
+    fn drain(&self, e: &mut DocumentEngine) -> u32 {
+        let actions = e.window_take_actions(self.id);
+        let empty = if self.phase == WINDOW_STATE_DISPOSED {
+            WINDOW_ACTION_INVALID
+        } else {
+            0
+        };
+
+        assert_eq!(e.window_take_actions(self.id), empty);
+        assert_eq!(actions & WINDOW_ACTION_INVALID, empty);
+        assert!(
+            (actions & (WINDOW_ACTION_NATIVE | WINDOW_ACTION_OPEN | WINDOW_ACTION_RECOVER))
+                .count_ones()
+                <= 1
+        );
+        assert!((actions & (WINDOW_ACTION_LEAVE | WINDOW_ACTION_CANCEL_LEAVE)).count_ones() <= 1);
+
+        actions
+    }
+
     fn commit(&self, e: &mut DocumentEngine, r: &mut Random, hits: &mut Coverage) -> u32 {
         let token = self.openings.deliver(r);
         let valid = self.phase == WINDOW_STATE_OPENING && token == e.window_token(self.id);
@@ -222,6 +243,8 @@ struct Coverage {
     backward_times: usize,
     zero_pixel_draws: usize,
     samples: usize,
+    row_batches: usize,
+    settled_items: usize,
     commits: usize,
     discarded_openings: usize,
 }
@@ -298,7 +321,7 @@ impl Model {
                 }
             }
             Swapped => {
-                e.route_swapped();
+                assert_eq!(e.route_swapped(), self.depth == 1);
                 self.depth = self.depth.saturating_sub(1);
             }
             Hide => self.hide(e, r.coin()),
@@ -483,6 +506,41 @@ mod routing {
 mod lifecycle {
     use super::*;
 
+    fn drain_page(e: &mut DocumentEngine) {
+        let actions = e.page_take_actions();
+
+        assert_eq!(e.page_take_actions(), 0);
+        for pair in [
+            PAGE_ACTION_PAUSE | PAGE_ACTION_RESUME,
+            PAGE_ACTION_RETRY | PAGE_ACTION_CLEAR_RETRY,
+            PAGE_ACTION_HOLD | PAGE_ACTION_CLEAR_HOLD,
+        ] {
+            assert_ne!(actions & pair, pair);
+        }
+
+        if e.page_clients() == 0 {
+            assert_eq!(actions & PAGE_ACTION_PAUSE, 0);
+        }
+    }
+
+    fn drain_frame(e: &mut DocumentEngine) {
+        let actions = e.frame_take_actions();
+        let allowed = FRAME_ACTION_CANCEL_TICK
+            | FRAME_ACTION_CLEAR_TIMER
+            | FRAME_ACTION_CLEAR_CAPTURES
+            | FRAME_ACTION_RELEASE;
+
+        assert_eq!(e.frame_take_actions(), FRAME_ACTION_NONE);
+        assert_eq!(actions & !allowed, 0);
+        if actions != 0 {
+            assert_ne!(actions & FRAME_ACTION_CANCEL_TICK, 0);
+        }
+
+        if actions & FRAME_ACTION_RELEASE != 0 {
+            assert_ne!(actions & FRAME_ACTION_CLEAR_CAPTURES, 0);
+        }
+    }
+
     pub(super) fn membership(
         m: &mut Model,
         e: &mut DocumentEngine,
@@ -577,9 +635,7 @@ mod lifecycle {
                     assert!(valid && e.page_active());
                 }
             }
-            Drain => {
-                e.page_take_actions();
-            }
+            Drain => drain_page(e),
         }
     }
 
@@ -667,15 +723,56 @@ mod lifecycle {
                 let actions = e.frame_stop(r.coin());
                 assert_eq!(actions & FRAME_ACTION_CLEAR_TIMER != 0, waiting);
             }
-            Drain => {
-                e.frame_take_actions();
-            }
+            Drain => drain_frame(e),
         }
     }
 }
 
 mod rendering {
     use super::*;
+
+    pub(super) fn rows(e: &mut DocumentEngine, ids: &[u32], values: &[f32]) {
+        let inputs = e.budget_inputs(ids.len() as u32);
+        let costs = e.budget_values();
+
+        // Compare the ABI offsets, but never dereference a truncated native address.
+        let (id_rows, value_rows) = e.budget_rows();
+        assert_eq!(inputs, id_rows.as_mut_ptr() as u32);
+        assert_eq!(costs, value_rows.as_mut_ptr() as u32);
+
+        id_rows.copy_from_slice(ids);
+        value_rows.copy_from_slice(values);
+    }
+
+    fn batch(m: &Model, e: &mut DocumentEngine, r: &mut Random, hits: &mut Coverage) {
+        if m.stopped {
+            assert_eq!(e.budget_inputs(2), 0);
+            return;
+        }
+
+        let ids = [m.items[0], BUDGET_ITEM_NONE, m.items[1]];
+        let ids = &ids[..r.index(ids.len() + 1)];
+        if r.coin() {
+            rows(e, ids, &[r.cost(), r.cost(), r.cost()][..ids.len()]);
+            e.budget_samples(m.batches.deliver(r));
+            hits.row_batches += usize::from(!ids.is_empty());
+        }
+
+        rows(e, ids, &[r.cost(), r.cost(), r.cost()][..ids.len()]);
+        e.budget_settle(r.now(hits), r.period(), r.period(), r.cost());
+        for (slot, &id) in ids.iter().enumerate() {
+            let level = e.budget_level(id);
+            assert_eq!(e.budget_rows().0[slot], level);
+            if level == BUDGET_ITEM_NONE {
+                assert!(!e.budget_due(id, r.clock));
+            } else {
+                hits.settled_items += 1;
+                if BUDGET_LEVELS[level as usize].1 == 1.0 {
+                    assert!(e.budget_due(id, r.clock));
+                }
+            }
+        }
+    }
 
     fn add_item(m: &mut Model, e: &mut DocumentEngine, r: &mut Random) {
         let all = (1 << BUDGET_LEVELS.len()) - 1;
@@ -705,6 +802,8 @@ mod rendering {
             Include,
             Drawn,
             Settle,
+            Batch,
+            Drain,
             Fail,
         }
         use Budget::*;
@@ -713,7 +812,8 @@ mod rendering {
         let valid = e.budget_level(id) != BUDGET_ITEM_NONE;
 
         match r.pick(&[
-            Open, Add, Add, Remove, Sample, Fence, Finish, Include, Drawn, Settle, Fail,
+            Open, Add, Add, Remove, Sample, Fence, Finish, Include, Drawn, Settle, Batch, Drain,
+            Fail,
         ]) {
             Open => e.budget_open(r.coin(), r.coin()),
             Add => add_item(m, e, r),
@@ -731,7 +831,28 @@ mod rendering {
                 assert_eq!(e.budget_sample(id, batch, ms), accepted);
                 hits.samples += usize::from(accepted);
             }
-            Fence => e.budget_fence(r.cost()),
+            Fence => {
+                let ms = r.cost();
+                let previous = e.budget_fence_cost();
+                e.budget_fence(ms);
+                let expected =
+                    if e.budget_source() == BUDGET_SOURCE_FENCES && ms.is_finite() && ms >= 0.0 {
+                        ms
+                    } else {
+                        previous
+                    };
+                assert_eq!(e.budget_fence_cost().to_bits(), expected.to_bits());
+            }
+            Batch => batch(m, e, r, hits),
+            Drain => {
+                let actions = e.budget_take_actions();
+                assert_eq!(e.budget_take_actions(), 0);
+                assert!(
+                    actions == 0
+                        || actions == BUDGET_ACTION_CLEAR_FRAME
+                        || actions == (BUDGET_ACTION_CLEAR_FRAME | BUDGET_ACTION_CLEAR_ITEMS)
+                );
+            }
             Finish => e.budget_finish(r.period()),
             Include => assert_eq!(e.budget_include(id, r.cost()), valid),
             Drawn => {
@@ -794,7 +915,10 @@ mod rendering {
                 }
                 return;
             }
-            Update => e.window_update(id, r.coin(), r.index(4) != 0, r.index(4) == 0),
+            Update => {
+                w.near = r.coin();
+                e.window_update(id, w.near, r.index(4) != 0, r.index(4) == 0)
+            }
             Display => e.window_display(id, r.coin(), r.coin()),
             Commit => w.commit(e, r, hits),
             Fail => {
@@ -817,13 +941,14 @@ mod rendering {
                 return;
             }
             Drain => {
-                e.window_take_actions(id);
+                w.drain(e);
                 return;
             }
         };
 
         if actions & WINDOW_ACTION_CLOSE != 0 {
             assert!(matches!(phase, WINDOW_STATE_OPENING | WINDOW_STATE_LIVE));
+            assert_eq!(w.drain(e) & WINDOW_ACTION_CLOSE, 0);
         }
         assert!(!e.frame.drawing() || actions & WINDOW_ACTION_REFIT == 0);
     }
@@ -943,14 +1068,65 @@ impl Model {
                 ));
             }
 
+            let current = e.window_token(w.id);
+            for token in [current, w.openings.older] {
+                assert_eq!(
+                    e.window_visible(w.id, token),
+                    token == current
+                        && w.near
+                        && matches!(phase, WINDOW_STATE_OPENING | WINDOW_STATE_LIVE)
+                );
+            }
             if phase == WINDOW_STATE_OPENING {
-                let token = e.window_token(w.id);
-                assert_ne!(token, 0);
-                w.openings.remember(token);
+                assert_ne!(current, 0);
+                w.openings.remember(current);
             }
             w.phase = phase;
         }
     }
+}
+
+#[test]
+fn visibility_checks_coalesce_without_downgrading_dirty_text() {
+    let mut e = DocumentEngine::new();
+    e.frame_take_text();
+    e.frame_check_visibility();
+    e.frame_check_visibility();
+    assert_eq!(e.frame_take_text(), FRAME_STATE_VISIBILITY);
+    assert_eq!(e.frame_take_text(), FRAME_STATE_CLEAN);
+    e.frame_invalidate();
+    e.frame_check_visibility();
+    assert_eq!(e.frame_take_text(), FRAME_STATE_DIRTY);
+}
+
+#[test]
+fn recovery_and_layout_timers_fit_inside_their_grace_periods() {
+    let mut e = DocumentEngine::new();
+    let recovery = e.route_recovery_ms();
+    let retry = e.page_retry_ms();
+    let hold = e.page_hold_ms();
+    let settle = e.window_settle_ms();
+    let leave = e.window_leave_ms();
+    assert!(0.0 < recovery && recovery < retry && retry < hold && hold.is_finite());
+    assert!(0.0 < settle && settle < leave && leave < hold);
+}
+
+#[test]
+fn timestamp_rows_accumulate_by_id_and_are_consumed_once() {
+    let mut e = DocumentEngine::new();
+    e.budget_open(true, false);
+    let a = e.budget_add(1, BUDGET_ITEM_NONE);
+    let b = e.budget_add(1, BUDGET_ITEM_NONE);
+    for id in [a, b] {
+        assert!(e.budget_drawn(id, 0.0, 16.0, 100.0, 1.0));
+    }
+    let generation = e.budget_generation();
+    rendering::rows(&mut e, &[b, a, BUDGET_ITEM_NONE, b], &[2.0, 1.0, 99.0, 3.0]);
+    e.budget_samples(generation);
+    e.budget_samples(generation);
+    e.budget_finish(8.0);
+    assert_eq!(e.budget_cost(a), 1.0);
+    assert_eq!(e.budget_cost(b), 5.0);
 }
 
 #[test]
@@ -1051,6 +1227,8 @@ fn document_interleavings() {
     assert!(hits.backward_times > 0);
     assert!(hits.zero_pixel_draws > 0);
     assert!(hits.samples > 0);
+    assert!(hits.row_batches > 0);
+    assert!(hits.settled_items > 0);
     assert!(hits.commits > 0);
     assert!(hits.discarded_openings > 0);
 }

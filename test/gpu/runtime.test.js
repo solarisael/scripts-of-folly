@@ -1401,6 +1401,7 @@ test("a new device can publish before a lost device's upload completes", async (
   await page.idle();
   page.leg = fake_leg();
   target.children[0].textContent = "second";
+  const scans = page.scans;
   const recovered = runtime.refresh();
   await page.idle();
   page.run_frame();
@@ -1411,6 +1412,7 @@ test("a new device can publish before a lost device's upload completes", async (
   upload.resolve();
   await recovered;
   await page.idle();
+  expect(page.scans - scans).toBe(1);
   expect(page.settled).toBe(settled);
   expect(presenter(target)).toBe(canvas);
   expect(ready(target)).toBe("ready");

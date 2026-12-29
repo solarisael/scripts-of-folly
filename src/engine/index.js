@@ -24,37 +24,46 @@ function instantiate() {
     return { api: new WebAssembly.Instance(compiled).exports };
   } catch (failure) {
     // CSP may allow scripts but forbid compilation. Never hide native ink.
-    if (!(failure instanceof WebAssembly.CompileError)) throw failure;
+    if (!(failure instanceof WebAssembly.CompileError ||
+      failure instanceof WebAssembly.LinkError || failure instanceof RangeError)) throw failure;
     return { api: null, failure };
   }
 }
 
 function create_registry(view) {
   const owners = new Set();
+  const retired = new FinalizationRegistry(remove);
+
+  function remove(ref) {
+    if (!owners.delete(ref) || owners.size !== 0) return;
+
+    view.removeEventListener?.("pagehide", dispatch);
+    view.removeEventListener?.("pageshow", dispatch);
+    views.delete(view);
+  }
+
+  function unregister(ref) {
+    retired.unregister(ref);
+    remove(ref);
+  }
+
   const dispatch = (event) => {
     for (const ref of [...owners]) {
       const owner = ref.deref();
 
       if (owner) owner.page(event);
-      else owners.delete(ref);
+      else unregister(ref);
     }
   };
 
   view.addEventListener?.("pagehide", dispatch);
   view.addEventListener?.("pageshow", dispatch);
 
-  return (owner) => {
-    const ref = new WeakRef(owner);
+  return (owner, ref) => {
     owners.add(ref);
+    retired.register(owner, ref, ref);
 
-    return () => {
-      owners.delete(ref);
-      if (owners.size) return;
-
-      view.removeEventListener?.("pagehide", dispatch);
-      view.removeEventListener?.("pageshow", dispatch);
-      views.delete(view);
-    };
+    return unregister.bind(null, ref);
   };
 }
 
@@ -62,20 +71,26 @@ function observe(doc, owner) {
   const view = doc.defaultView ?? globalThis;
   if (!views.has(view)) views.set(view, create_registry(view));
 
-  const unregister = views.get(view)(owner);
-  const hidden = () => doc.visibilityState === "hidden";
-  const visibility = () => {
-    const value = hidden();
-    owner.api.visibility_changed(value);
-    owner.emit("visibility", value);
-  };
+  const ref = new WeakRef(owner);
+  const unregister = views.get(view)(owner, ref);
+  const visibility = visibility_changed.bind(null, doc, ref);
 
-  owner.api.visibility_changed(hidden());
+  owner.api.visibility_changed(doc.visibilityState === "hidden");
   doc.addEventListener?.("visibilitychange", visibility);
+
   owner.on("stop", () => {
     doc.removeEventListener?.("visibilitychange", visibility);
     unregister();
   });
+}
+
+function visibility_changed(doc, ref) {
+  const owner = ref.deref();
+  if (!owner) return;
+
+  const hidden = doc.visibilityState === "hidden";
+  owner.api.visibility_changed(hidden);
+  owner.emit("visibility", hidden);
 }
 
 // Dispatch only after the whole document has committed its transition. A
@@ -99,6 +114,20 @@ const transitions = new Set(["swap", "swapped", "hide", "show", "visibility", "l
 function create_engine() {
   const { api, failure } = instantiate();
   const listeners = new Map();
+  const slices = new Map();
+
+  function slice(Type, ptr, len) {
+    if (!api) return null;
+
+    const buffer = api.memory.buffer;
+    const cached = slices.get(Type);
+    if (cached?.buffer === buffer && cached.byteOffset === ptr && cached.length === len) return cached;
+
+    const array = new Type(buffer, ptr, len);
+    slices.set(Type, array);
+
+    return array;
+  }
 
   function on(name, fn) {
     if (!listeners.has(name)) listeners.set(name, new Set());
@@ -117,15 +146,20 @@ function create_engine() {
   return {
     api, failure, on, emit,
     memory: api?.memory,
-    view: (Type, offset, length) => bind_memory(api.memory, Type, offset, length),
+    view: (Type, offset, length) => api ? bind_memory(api.memory, Type, offset, length) : null,
+    slice,
     get epoch() { return api?.route_epoch() >>> 0; },
     get stopped() { return !api || Boolean(api.engine_stopped()); },
     lost(error) {
+      if (!api) return 0;
+
       const token = api.on_device_lost() >>> 0;
       if (token) emit("lost", error);
+
       return token;
     },
     page(event) {
+      if (!api) return;
       if (event.type === "pagehide") {
         api.page_hide(event.persisted);
         emit("hide", event.persisted);
