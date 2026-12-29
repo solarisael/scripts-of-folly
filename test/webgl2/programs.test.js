@@ -204,6 +204,25 @@ test("a shared array packs the longest active prefix once, with its std140 strid
   expect(reads).toBe(1);
 });
 
+test.each([true, false])("trimmed matrix array retains both strides, trimmed first: %s", (first) => {
+  const short = {
+    bytes: 32,
+    fields: [{ name: "_group_0_binding_0_fs.transforms", UNIFORM_TYPE: "FLOAT_MAT2" }],
+  };
+  const full = {
+    bytes: 64,
+    fields: [{
+      name: "_group_0_binding_0_vs.transforms[0]", UNIFORM_TYPE: "FLOAT_MAT2",
+      UNIFORM_ARRAY_STRIDE: 32, UNIFORM_MATRIX_STRIDE: 16, UNIFORM_SIZE: 2,
+    }],
+  };
+  const { gpu, calls } = make_gpu({ blocks: first ? [short, full] : [full, short] });
+  const plane = { transforms: [[1, 2, 3, 4], [5, 6, 7, 8]] };
+
+  encode(effect(gpu, shader(), { set: { plane } }));
+  expect(uploads(calls)).toEqual([[1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0, 7, 8, 0, 0]]);
+});
+
 test("updating a clock uploads only changed uniform bytes, including mutations of omitted bindings", () => {
   const { gpu, calls } = make_gpu({
     blocks: [

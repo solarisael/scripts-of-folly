@@ -2,6 +2,7 @@ use super::{
     Camera, Node, SPATIAL_FLAG_HIDDEN, SPATIAL_LAYOUT_EDGE_FLOATS, SPATIAL_LAYOUT_NODE_FLOATS,
     World,
 };
+use crate::order::sort_by;
 
 const NODE_FLOATS: usize = SPATIAL_LAYOUT_NODE_FLOATS as usize;
 const EDGE_FLOATS: usize = SPATIAL_LAYOUT_EDGE_FLOATS as usize;
@@ -70,26 +71,27 @@ impl World {
         for (i, node) in self.nodes.iter().enumerate() {
             let projection = Projection::new(&self.camera, node);
 
-            if projection.screen.is_some() {
-                self.order.push(i);
+            if let Some([_, _, _, depth]) = projection.screen {
+                // Nonnegative depth bits order like floats. Sort once on a
+                // contiguous key, far first and larger IDs last on ties.
+                let far_first = !depth.abs().to_bits();
+                let key = (u64::from(far_first) << 32) | u64::from(node.id);
+                self.order.push((key, i));
             }
 
             self.projected.push(projection);
         }
 
-        let depth = |i: usize| self.projected[i].screen.unwrap()[3];
-
-        // Back to front for alpha blending. Slots are in ascending ID order,
-        // so a tie draws the larger ID last, matching screen picking.
-        self.order
-            .sort_unstable_by(|&a, &b| depth(b).total_cmp(&depth(a)).then(a.cmp(&b)));
+        if !self.order.is_sorted_by_key(|row| row.0) {
+            sort_by(&mut self.order, |a, b| a.0.cmp(&b.0));
+        }
     }
 
     fn pack_nodes(&mut self) {
         self.packed_nodes.clear();
         self.packed_nodes.reserve(self.order.len() * NODE_FLOATS);
 
-        for &i in &self.order {
+        for &(_, i) in &self.order {
             let node = &self.nodes[i];
             let projection = &self.projected[i];
             let [x, y, radius, depth] = projection.screen.unwrap();
@@ -119,7 +121,8 @@ impl World {
         self.resolve_endpoints();
         self.packed_edges.clear();
 
-        for (edge, &[src, dst]) in self.edges.iter().zip(&self.endpoints) {
+        for &[i, src, dst] in &self.endpoints {
+            let edge = &self.edges[i];
             let a = &self.projected[src];
             let b = &self.projected[dst];
             let alpha = a.slice.min(b.slice);

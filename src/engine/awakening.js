@@ -10,21 +10,37 @@ function queue_for(doc, view) {
 
   const pending = new Set();
   const motion = view.matchMedia?.("(prefers-reduced-motion: reduce)");
-  let epoch;
+  let epoch, reduced = false;
+
+  function sync_motion() {
+    const enabled = motion?.matches === true;
+    if (enabled === reduced) return;
+
+    reduced = enabled;
+    owner.api?.awakening_set_reduced_motion(enabled);
+    sync();
+  }
 
   // A listener may register a replacement during a document transition.
   // Use the committed generation, not the order of the event callbacks.
   function sync() {
     const next = owner.api?.awakening_epoch();
 
-    if (next !== epoch) pending.clear();
-    epoch = next;
+    if (next !== epoch) {
+      for (const item of pending) item.target = null;
+      pending.clear();
+      epoch = next;
+    }
     return epoch;
   }
 
-  const queue = { api: owner.api, pending, motion, sync };
+  const queue = { api: owner.api, pending, sync_motion, sync };
 
-  owner.on("transition", sync);
+  if (!owner.stopped) {
+    owner.on("transition", sync);
+    motion?.addEventListener?.("change", sync_motion);
+    owner.on("stop", () => motion?.removeEventListener?.("change", sync_motion));
+  }
   queues.set(owner, queue);
   return queue;
 }
@@ -69,10 +85,11 @@ export function awakening(target, doc = target.ownerDocument, clip) {
   const view = doc.defaultView ?? globalThis;
   const queue = queue_for(doc, view);
 
-  const { pending, api, motion } = queue;
+  const { pending, api } = queue;
   let item;
 
-  if (queue.sync() && !motion?.matches) {
+  queue.sync_motion();
+  if (queue.sync()) {
     const distance = distance_squared(doc, view, clip ?? target.getBoundingClientRect());
 
     item = { target, distance, depth: 0, id: 0 };
@@ -89,7 +106,9 @@ export function awakening(target, doc = target.ownerDocument, clip) {
 
   function sample(now, instant = false) {
     if (!item) return 1;
-    if (instant || motion?.matches) {
+
+    queue.sync_motion();
+    if (instant) {
       dispose();
       return 1;
     }

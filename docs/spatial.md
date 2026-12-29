@@ -38,7 +38,10 @@ IDs are nonzero unsigned 32-bit integers, unique within each record type. Set th
 
 ## Borrow packed data
 
-For a custom renderer, `create_spatial({ width, height, dpr })` creates an independent world without a canvas. Call `step(deltaMilliseconds)` while `awake` is true. `view_proj` is a column-major 4×4 matrix with depth in [0, 1]. `pack()` returns `{ nodes, edges, generation, width, height, dpr }`. Compare `generation` with the last successful upload to the same device.
+For a custom renderer, `create_spatial({ width, height, dpr })` creates an independent world without a canvas. Call `step(deltaMilliseconds)` while `awake` is true.
+`view_proj` is a camera-relative column-major 4×4 matrix with depth in [0, 1]. Subtract `origin` from each world position **before** multiplying by this matrix. Read both properties on the same step. They return independent copies that survive WASM memory growth.
+Coordinates use single precision. At magnitudes near 1 billion, distinct positions less than 64 units apart can round to the same coordinate. Use local units when you need finer detail.
+`pack()` returns `{ nodes, edges, generation, width, height, dpr }`. Compare `generation` with the last successful upload to the same device.
 
 Each row below is one RGBA32F texel. `nodes` and `edges` are dense `Float32Array` views. The first texel of a record is at `recordIndex * texelsPerRecord`. For a 1024-wide data texture, texel `i` is at `(i & 1023, i >> 10)`.
 

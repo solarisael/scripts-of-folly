@@ -15,10 +15,12 @@ fn buffers(e: &mut DocumentEngine, h: u32) -> (&[f32], &[f32]) {
     let np = e.spatial_nodes_ptr(h);
     let ep = e.spatial_edges_ptr(h);
     let mp = e.spatial_matrix_ptr(h);
+    let op = e.spatial_origin_ptr(h);
     let nl = e.spatial_nodes_len(h);
     let el = e.spatial_edges_len(h);
     let world = e.spatial.get(h).unwrap();
     assert_eq!(mp, world.camera.matrix().as_ptr() as usize);
+    assert_eq!(op, world.camera.origin().as_ptr() as usize);
     let (nodes, node_padding) = world.packed_nodes.split_at(nl as usize);
     let (edges, edge_padding) = world.packed_edges.split_at(el as usize);
     for tail in [node_padding, edge_padding] {
@@ -27,18 +29,51 @@ fn buffers(e: &mut DocumentEngine, h: u32) -> (&[f32], &[f32]) {
     }
     assert_eq!(nl as usize, nodes.len());
     assert_eq!(el as usize, edges.len());
-    if nl > 0 {
-        assert_eq!(np, nodes.as_ptr() as usize);
-    }
-    if el > 0 {
-        assert_eq!(ep, edges.as_ptr() as usize);
-    }
+    assert_eq!(np, if nl == 0 { 0 } else { nodes.as_ptr() as usize });
+    assert_eq!(ep, if el == 0 { 0 } else { edges.as_ptr() as usize });
     (nodes, edges)
 }
 
 fn exact<const N: usize>(row: &[f32], expected: [f32; N]) {
     let actual: &[f32; N] = row.try_into().unwrap();
     assert_eq!(actual.map(f32::to_le_bytes), expected.map(f32::to_le_bytes));
+}
+
+#[test]
+fn zoom_at_world_limit_keeps_center_disc_and_crossing_edge() {
+    let (mut e, h) = atlas();
+    e.spatial_viewport(h, 800.0, 400.0, 1.0);
+    for z in [900_000_000.0, super::LIMIT, -super::LIMIT] {
+        assert!(e.spatial_fly_to(h, 0.0, 0.0, z, 20.0, 0.0, 0.0, true));
+        for (id, x) in [(1, 0.0), (2, -40.0), (3, 40.0)] {
+            assert!(e.spatial_node(h, id, x, 0.0, z, 1.0, u32::MAX, 0, 1.0, 0));
+        }
+        e.spatial_edge(h, 1, 2, 3, 2.0, 1, 0);
+        assert_eq!(e.spatial_hit(h, 420.0, 200.0, 0.0), 1);
+        assert_eq!(e.spatial_hit(h, 421.0, 200.0, 0.0), 0);
+        e.spatial_pack(h);
+        let camera = &e.spatial.get(h).unwrap().camera;
+        assert_eq!(*camera.origin(), [0.0, 0.0, z]);
+        assert_eq!(camera.matrix()[15], 20.0);
+        let (nodes, edges) = buffers(&mut e, h);
+        assert_eq!(nodes.len(), 12);
+        assert_eq!(&nodes[..3], &[400.0, 200.0, 20.0]);
+        assert!((edges[0] + 1.0).abs() < 0.001 && (edges[2] - 801.0).abs() < 0.001);
+        assert_eq!((edges[1], edges[3]), (200.0, 200.0));
+    }
+}
+
+#[test]
+fn coincident_nodes_draw_and_pick_by_id_across_branches() {
+    let (mut e, h) = atlas();
+    for id in (1..=32).rev() {
+        e.spatial_node(h, id, 0.0, 0.0, 0.0, 1.0, u32::MAX, id, 1.0, 0);
+    }
+    e.spatial_pack(h);
+    let (nodes, _) = buffers(&mut e, h);
+    assert!(nodes.chunks_exact(12).map(|row| row[8] as u32).eq(1..=32));
+    assert_eq!(e.spatial_hit(h, 512.0, 384.0, 0.0), 32);
+    assert_eq!(e.spatial_ray(h, 0.0, 0.0, 10.0, 0.0, 0.0, -1.0), 32);
 }
 
 #[test]
@@ -325,6 +360,51 @@ fn time_ms<T>(operation: impl FnOnce() -> T) -> (T, f64) {
     let start = Instant::now();
     let result = black_box(operation());
     (result, start.elapsed().as_secs_f64() * 1000.0)
+}
+
+#[test]
+fn atlas_10k_inside_cloud() {
+    let (mut e, h) = atlas();
+    let mut rng = Random(0xb10c_5eed);
+    for id in 1..=10_000 {
+        let (x, y, z) = (rng.signed(250), rng.signed(250), rng.signed(250));
+        e.spatial_node(h, id, x, y, z, 1.0, u32::MAX, id, 1.0, 0);
+    }
+    // The eye is only 38.4 units from the center, well inside this cloud.
+    e.spatial_fly_to(h, 0.0, 0.0, 0.0, 20.0, 0.5, -0.3, true);
+    let n = if cfg!(debug_assertions) { 128 } else { 2048 };
+    for (label, slice) in [("inside cloud", 0.0), ("sliced cloud", 60.0)] {
+        e.spatial_slice(h, -slice, slice, 10.0);
+        e.spatial_pack(h);
+        let (nodes, _) = buffers(&mut e, h);
+        let draw: Vec<_> = nodes
+            .chunks_exact(12)
+            .map(|row| (row[0], row[1], row[2], row[8] as u32))
+            .collect();
+        assert!(!draw.is_empty());
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
+            let (x, y) = if i % 2 == 0 {
+                let (x, y, _, _) = draw[rng.below(draw.len() as u32) as usize];
+                (x, y)
+            } else {
+                (rng.below(1024) as f32, rng.below(768) as f32)
+            };
+            let pad = rng.below(5) as f32;
+            let expected = draw.iter().rev().find(|&&(cx, cy, radius, _)| {
+                let dx = f64::from(x) - f64::from(cx);
+                let dy = f64::from(y) - f64::from(cy);
+                dx * dx + dy * dy <= f64::from(radius + pad).powi(2)
+            });
+            let (id, ms) = time_ms(|| e.spatial_hit(h, x, y, pad));
+            assert_eq!(id, expected.map_or(0, |row| row.3));
+            samples.push(ms);
+        }
+        let p95 = report(label, &mut samples);
+        if !cfg!(debug_assertions) {
+            assert!(p95 < 0.5, "{label} p95={p95} ms");
+        }
+    }
 }
 
 // cargo test --locked --release -p folly-engine spatial::tests::atlas_10k -- --nocapture --test-threads=1

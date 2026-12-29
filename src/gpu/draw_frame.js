@@ -27,6 +27,9 @@ function active_scenes(compositions, now) {
   return scenes;
 }
 
+// Sampling finishes before submission. Only a painted tile settles the entrance.
+const finishing = (item) => item.presented && item.painted_awake < 1;
+
 function visible_text(texts, still, request, doc, view, now) {
   const items = [];
   let clip;
@@ -36,7 +39,8 @@ function visible_text(texts, still, request, doc, view, now) {
   for (const client of texts) {
     for (const item of client.items.values()) {
       const waking = item.awake < 1;
-      if (request === FRAME_STATE.CLEAN && !item.animated && !waking) continue;
+      const unsettled = waking || finishing(item);
+      if (request === FRAME_STATE.CLEAN && !item.animated && !unsettled) continue;
 
       clip ??= create_visible_clip(doc, view);
 
@@ -55,7 +59,7 @@ function visible_text(texts, still, request, doc, view, now) {
       }
 
       // DOM scrolling moves the presenter, not the pixels in it.
-      if (!waking && item.presented && (!item.animated || (still && request === FRAME_STATE.VISIBILITY))) continue;
+      if (!unsettled && item.presented && (!item.animated || (still && request === FRAME_STATE.VISIBILITY))) continue;
 
       items.push(item);
     }
@@ -66,7 +70,7 @@ function visible_text(texts, still, request, doc, view, now) {
   for (const item of items) {
     if (!item.bloom) continue;
 
-    item.awake = item.bloom.sample(now, still);
+    item.awake = item.bloom.sample(now);
     if (item.awake === 1) item.bloom = null;
   }
 
@@ -89,6 +93,15 @@ async function draw_scenes({ compositions, budget }, scenes, now, frame_ms, live
       if (live() && compositions.has(scene)) fail_scene(scene, error, requested);
     }
   }
+}
+
+// A revoked final tile needs another frame. Under reduced motion even a
+// ticking composition skips clean text, so mark the retry dirty.
+function retry_text(api, items, still, again, live) {
+  if ((!still && again) || !items.some(finishing) || !live()) return false;
+
+  if (still) api.frame_invalidate();
+  return true;
 }
 
 // Only a successful submission can ask the scheduler to continue animating.
@@ -125,6 +138,8 @@ export async function draw_frame(page, renderer, now, token, live) {
   if (items.length && text_live()) {
     await draw_text(items, renderer, budget, view, now, frame_ms, api.frame_elapsed() / 1000, text_live);
   }
+
+  if (retry_text(api, items, still, again, live)) return true;
 
   if (!again && live() && budget.source === "timestamps") {
     budget.finish_timestamps(clock.now() - now);

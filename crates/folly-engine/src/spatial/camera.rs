@@ -1,4 +1,5 @@
 use super::{LIMIT, SPATIAL_LOD_MACRO, SPATIAL_LOD_MESO, SPATIAL_LOD_MICRO};
+use crate::math::{decay, sin_cos};
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,16 +22,12 @@ fn wrap(angle: f32) -> f32 {
     }
 }
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
 impl Pose {
     // Camera right, up and forward, expressed in world coordinates. Derive
     // right from yaw so a vertical view still has a well-defined pan axis.
     fn basis(self) -> [[f32; 3]; 3] {
-        let (sy, cy) = libm::sincosf(self.yaw);
-        let (sp, cp) = libm::sincosf(self.pitch);
+        let (sy, cy) = sin_cos(self.yaw);
+        let (sp, cp) = sin_cos(self.pitch);
 
         [
             [cy, 0.0, -sy],
@@ -47,7 +44,6 @@ impl Pose {
         let distance = height / self.zoom;
         let x = right.map(|c| c * (2.0 * height / width));
         let y = up.map(|c| c * 2.0);
-        let w = distance - dot(forward, self.center);
 
         // z/w maps [distance/100, 100*distance] to [0, 1].
         let depth = 100.0 / (100.0 - 0.01);
@@ -66,10 +62,10 @@ impl Pose {
             y[2],
             z[2],
             forward[2],
-            -dot(x, self.center),
-            -dot(y, self.center),
-            (w - 0.01 * distance) * depth,
-            w,
+            0.0,
+            0.0,
+            (distance - 0.01 * distance) * depth,
+            distance,
         ]
     }
 
@@ -228,7 +224,7 @@ impl Camera {
         // Interpolate from a fixed pose, not from the last rounded f32 result:
         // high refresh rates and large coordinates must not prevent settling.
         self.elapsed_ms += dt_ms;
-        let remaining = libm::expf((-self.elapsed_ms / 100.0) as f32);
+        let remaining = decay(-self.elapsed_ms / 100.0);
         let pose = self.start.damp(self.target, remaining);
 
         if pose == self.pose {
@@ -290,11 +286,26 @@ impl Camera {
         t * t * (3.0 - 2.0 * t)
     }
 
+    pub(super) fn overlaps_slice(&self, lo: f32, hi: f32) -> bool {
+        let Some([min, max, feather]) = self.slice else {
+            return true;
+        };
+        let outside = (min - hi).max(lo - max);
+        outside <= 0.0 || outside < feather
+    }
+
+    // The matrix acts on world positions relative to this origin. Folding
+    // the translation into it can round away the entire eye distance.
+    pub(super) fn origin(&self) -> &[f32; 3] {
+        &self.pose.center
+    }
+
     pub(super) fn matrix(&self) -> &[f32; 16] {
         &self.view_proj
     }
 
-    fn clip(&self, [x, y, z]: [f32; 3]) -> [f32; 4] {
+    fn clip(&self, position: [f32; 3]) -> [f32; 4] {
+        let [x, y, z] = core::array::from_fn(|i| position[i] - self.pose.center[i]);
         let m = self.matrix();
         core::array::from_fn(|i| m[i] * x + m[i + 4] * y + m[i + 8] * z + m[i + 12])
     }
@@ -476,11 +487,13 @@ mod tests {
             b.step(10.0);
         }
         assert_eq!(a.matrix(), b.matrix());
+        assert_eq!(a.origin(), b.origin());
         assert!(a.matrix()[0] < 0.0);
         assert_eq!(a.lod(), SPATIAL_LOD_MESO);
         settle(&mut a);
         assert!(b.fly_to([10.0; 3], 2.0, -PI + 0.2, 0.3, true));
         assert_eq!(a.matrix(), b.matrix());
+        assert_eq!(a.origin(), b.origin());
         assert_eq!(a.lod(), SPATIAL_LOD_MICRO);
         assert!(!b.awake());
     }
@@ -504,6 +517,7 @@ mod tests {
         a.step(80.0);
         b.step(80.0);
         assert_eq!(a.matrix(), b.matrix());
+        assert_eq!(a.origin(), b.origin());
         settle(&mut a);
         let [x, y, _, _] = a.project([0.0; 3], 1.0).unwrap();
         close(x, 455.0);

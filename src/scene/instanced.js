@@ -1,4 +1,5 @@
-import { DataTexture, DATA_ROW_BYTES } from "./data_texture.js";
+import { DATA_ROW_BYTES, instance_texture } from "./data_texture.js";
+import { PAIR_FORMAT } from "./passes.js";
 
 // WebGL2 takes signed GLsizei counts. Keep the public range identical on WebGPU.
 export function draw_count(name, count) {
@@ -12,8 +13,7 @@ function upload(state, data, binding, label) {
   const previous = state.map;
   if (previous && previous.size >= data.byteLength) return previous.write_prefix(data);
 
-  const size = Math.ceil(data.byteLength / DATA_ROW_BYTES) * DATA_ROW_BYTES;
-  const next = DataTexture(state.gpu, { size, label });
+  const next = instance_texture(state.gpu, data.byteLength, previous?.rows ?? 0, label);
 
   try {
     next.write_prefix(data);
@@ -65,17 +65,25 @@ export function instanced_plane(options, format, counts) {
       const drawable = api.draw(gpu, { shader, label, vertices });
 
       try {
-        await drawable.compile({ colors: [format()] });
+        // Reordering can move a prepared plane below an image or back to the surface.
+        const surface = format();
+        const compile = (color) => drawable.compile({ colors: [color] });
+
+        if (surface === PAIR_FORMAT) await compile(surface);
+        else await Promise.all([compile(surface), compile(PAIR_FORMAT)]);
       } catch (error) {
-        drawable.dispose();
+        drawable.dispose?.();
         throw error;
       }
 
       return {
         gpu, drawable, map: null, generation: null, instances: 0,
         dispose() {
-          try { drawable.dispose(); }
-          finally { this.map?.dispose(); }
+          try { drawable.dispose?.(); }
+          finally {
+            this.map?.dispose();
+            this.map = null;
+          }
         },
       };
     },

@@ -93,8 +93,15 @@ export const merge_block_layout = (layout, stage) => {
 
   for (const field of stage.fields) {
     const shared = by_offset.get(field.offset);
-    if (shared) shared.count = Math.max(shared.count, field.count);
-    else layout.fields.push(field);
+    if (!shared) {
+      layout.fields.push(field);
+      continue;
+    }
+
+    shared.count = Math.max(shared.count, field.count);
+    shared.array_stride = Math.max(shared.array_stride, field.array_stride);
+    shared.matrix_stride = Math.max(shared.matrix_stride, field.matrix_stride);
+    shared.is_array ||= field.is_array;
   }
 };
 

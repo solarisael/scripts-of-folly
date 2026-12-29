@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { create_spatial, SPATIAL_LOD, SPATIAL_FLAG, SPATIAL_LAYOUT } from "../../src/spatial/index.js";
+import { create_atlas, create_spatial, SPATIAL_LOD, SPATIAL_FLAG, SPATIAL_LAYOUT } from "../../src/spatial/index.js";
+import { scene_for } from "../../src/scene/index.js";
 import { memory } from "../../src/engine/index.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
 
@@ -46,6 +47,30 @@ test("CSS picking, straight color and packed rows survive memory growth and unre
   expect(() => first.pack()).toThrow();
 });
 
+test("camera snapshots isolate Rust from writes and survive Wasm growth", () => {
+  const doc = {};
+  const world = create_spatial({ ...viewport, doc });
+  const center = { x: 1e9, y: -1e9, z: 9e8 };
+  world.fly_to({ ...center, zoom: 20, instant: true });
+  world.node({ ...center, id: 1 });
+
+  const matrix = world.view_proj;
+  const origin = world.origin;
+  world.view_proj.fill(NaN);
+  world.origin.fill(0);
+  memory(doc).grow(1);
+
+  expect(matrix).toHaveLength(16);
+  expect(matrix.every(Number.isFinite)).toBe(true);
+  expect(world.view_proj).toEqual(matrix);
+  expect([...origin]).toEqual([center.x, center.y, center.z]);
+  expect(world.origin).toEqual(origin);
+  expect(world.hit(400, 300)).toBe(1);
+  world.dispose();
+  expect(world.view_proj).toBeNull();
+  expect(world.origin).toBeNull();
+});
+
 test("a moved, hidden or deleted endpoint changes both the packed plane and hit index", () => {
   const world = create_spatial(viewport);
   world.node({ id: 1, x: 0, y: 0 });
@@ -87,4 +112,90 @@ test("anchor results are owned by the caller; camera zoom selects the handoff ba
   world.remove_territory(7);
   expect(world.anchor(7, 1)).toBeNull();
   world.dispose();
+});
+
+// Drive the compositor boundary on a private document. Explicit requests
+// draw even when the motion clock does not request a continuation.
+function atlas_page(recover = false) {
+  const doc = { createElement: () => ({ ownerDocument: doc, querySelectorAll: () => [] }) };
+  const planes = [], stats = { frames: 0 };
+  let wants_frame, pending;
+
+  scene_for(doc).compose = async (_, options) => {
+    wants_frame = options.wants_frame;
+    if (recover) options.on_recover();
+
+    return {
+      stats,
+      instanced(_layer, plane) { planes.push(plane); },
+      render() {
+        pending = Promise.withResolvers();
+        return pending.promise;
+      },
+    };
+  };
+
+  return {
+    canvas: doc.createElement(),
+    tick(now) {
+      if (!wants_frame(now) && !pending) return false;
+      for (const plane of planes) {
+        const { data } = plane.read({ size: [viewport.width, viewport.height], opacity: 1 });
+        if (data.byteLength) plane.on_upload(data.byteLength);
+      }
+      stats.frames++;
+      pending?.resolve(true);
+      pending = null;
+      return true;
+    },
+  };
+}
+
+test("recovery before compose resolves paints once after the planes attach", async () => {
+  const page = atlas_page(true);
+  const frames = [];
+  const atlas = await create_atlas(page.canvas, { ...viewport, on_frame: now => frames.push(now) });
+  expect(page.tick(20)).toBe(true);
+  await Promise.resolve();
+  expect(frames).toEqual([20]);
+  expect(atlas.awake).toBe(false);
+  expect(page.tick(40)).toBe(false);
+  atlas.dispose();
+});
+
+test("the first requested frame advances motion without integrating idle time", async () => {
+  const page = atlas_page();
+  const atlas = await create_atlas(page.canvas, viewport);
+  expect(page.tick(0)).toBe(false);
+  atlas.fly_to({ x: 100 });
+  await Promise.resolve();
+  expect(page.tick(10_000)).toBe(true);
+  const origin = atlas.origin;
+  expect(origin[0]).toBeGreaterThan(0);
+  expect(origin[0]).toBeLessThan(100);
+  origin.fill(0);
+  expect(atlas.origin[0]).toBeGreaterThan(0);
+  await Promise.resolve();
+  expect(page.tick(12_000)).toBe(true);
+  expect(atlas.origin[0]).toBe(100);
+  expect(page.tick(12_020)).toBe(false);
+  atlas.dispose();
+});
+
+test("route disposal cancels deferred frame and upload notifications", async () => {
+  const page = atlas_page();
+  const events = [];
+  const atlas = await create_atlas(page.canvas, {
+    ...viewport,
+    on_frame: now => events.push(now),
+    on_upload: bytes => events.push(bytes),
+  });
+  atlas.node({ id: 1, x: 0, y: 0 });
+  const rendered = atlas.render();
+  await Promise.resolve();
+  expect(page.tick(20)).toBe(true);
+  expect(atlas.stats.uploads).toBe(1);
+  gpu_lifecycle(page.canvas.ownerDocument).swap(() => {});
+  expect(await rendered).toBe(false);
+  expect(events).toEqual([]);
 });

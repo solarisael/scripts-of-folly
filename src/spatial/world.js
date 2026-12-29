@@ -67,6 +67,10 @@ export function create_spatial({ doc, width = 1, height = 1, dpr = 1 } = {}, inv
     return Boolean(changed);
   }
 
+  function snapshot(ptr, length) {
+    return ptr ? owner.slice(Float32Array, ptr >>> 0, length).slice() : null;
+  }
+
   // Offsets and the memory buffer can both change on any allocating call.
   // The returned data belongs to the engine and is only borrowed synchronously.
   function pack() {
@@ -83,13 +87,10 @@ export function create_spatial({ doc, width = 1, height = 1, dpr = 1 } = {}, inv
     get awake() { return Boolean(api.spatial_is_awake(h)); },
     get disposed() { return disposed || owner.stopped; },
     get lod() { return api.spatial_lod(h); },
-    get view_proj() {
-      const ptr = api.spatial_matrix_ptr(h) >>> 0;
-      return ptr ? owner.slice(Float32Array, ptr, 16) : null;
-    },
+    get view_proj() { return snapshot(api.spatial_matrix_ptr(h), 16); },
+    get origin() { return snapshot(api.spatial_origin_ptr(h), 3); },
     anchor(territory, id) {
-      const ptr = api.spatial_anchor(h, key(territory), key(id)) >>> 0;
-      return ptr ? owner.slice(Float32Array, ptr, 3).slice() : null;
+      return snapshot(api.spatial_anchor(h, key(territory), key(id)), 3);
     },
     viewport(next_width, next_height, ratio = dpr) {
       dimensions(next_width, next_height, ratio);

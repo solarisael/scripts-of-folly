@@ -214,7 +214,7 @@ export function install_gpu_effects({
     if (item?.bloom) {
       item.bloom.dispose();
       item.bloom = null;
-      item.awake = 0;
+      item.awake = item.painted_awake = 0;
     }
     if (item?.presented === false) return;
 
@@ -584,6 +584,7 @@ export function install_gpu_effects({
       height: sequence ? handle.height : captured.height,
       presentation: null,
       awake: progressive ? 0 : 1,
+      painted_awake: progressive ? 0 : 1,
       animated: time === undefined && names.some((name) => !STATIC_EFFECTS.has(name)),
       fail: fail_draw,
     };
@@ -615,6 +616,7 @@ export function install_gpu_effects({
         if (progressive) {
           item.bloom = previous.bloom;
           item.awake = previous.awake;
+          item.painted_awake = previous.painted_awake;
         } else {
           previous.bloom?.dispose();
         }

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { engine } from "../../src/engine/index.js";
 import { install_gpu_effects } from "../../src/gpu/runtime.js";
 import { scene_for } from "../../src/scene/index.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
@@ -219,6 +220,12 @@ function make_page({ reduced_motion = false } = {}) {
 
   let next_frame = 0;
   let dispatching_resize = false;
+  const motion = new EventTarget();
+  motion.matches = reduced_motion;
+  page.change_motion = (matches) => {
+    motion.matches = matches;
+    motion.dispatchEvent(new Event("change"));
+  };
   const view = {
     devicePixelRatio: 1,
     innerWidth: 800,
@@ -238,11 +245,7 @@ function make_page({ reduced_motion = false } = {}) {
 
       return STYLE;
     },
-    matchMedia: () => ({
-      matches: reduced_motion,
-      addEventListener() {},
-      removeEventListener() {},
-    }),
+    matchMedia: () => motion,
     requestAnimationFrame(callback) {
       frames.set((next_frame += 1), callback);
 
@@ -804,13 +807,38 @@ test("an intersection is only a wake-up: clipping, page visibility and disposal 
   expect(page.frames.size).toBe(0);
 });
 
-test("nested static text wakes from its own native ink and stops at full color", async () => {
+function ink_page() {
   const page = make_page();
   page.panel.remove();
   page.document.documentElement.setAttribute("data-site-fps", "display");
+  return page;
+}
+
+async function ink_tick(page) {
+  page.clock += 80;
+  page.run_frame();
+  await page.idle();
+}
+
+async function finish_ink(page) {
+  for (let tick = 0; tick < 10 && page.frames.size; tick++) await ink_tick(page);
+  expect(page.frames.size).toBe(0);
+}
+
+function add_sequence(page) {
+  const target = add_text(page, "ordered");
+  target.removeAttribute("data-text-fx");
+  target.setAttribute("data-text-fx-sequence", "rainbow>chroma");
+  target.dispatchEvent = (event) => page.document.dispatchEvent(event);
+  return target;
+}
+
+test("nested static text wakes from its own native ink and stops at full color", async () => {
+  const page = ink_page();
   const owner = add_text(page, "outer");
   const child = add_text(page, "inner", owner);
   owner.rect.top = 270;
+  child.rect.width = 120;
   const uploads = [];
   page.leg.opened.gpu.gpu.queue.copyExternalImageToTexture = ({ source }) => {
     uploads.push(source.getContext("2d").runs);
@@ -823,19 +851,175 @@ test("nested static text wakes from its own native ink and stops at full color",
   expect(ready(owner)).toBeNull();
 
   const { passes } = page.leg.record;
-  for (let tick = 0; tick < 10 && page.frames.size; tick++) {
-    page.clock += 80;
-    page.run_frame();
-    await page.idle();
-  }
+  await finish_ink(page);
 
   expect(ready(child)).toBe("ready");
   expect(ready(owner)).toBe("ready");
   expect(passes[0].draws.map((draw) => draw.awake)).toEqual([0, 0]);
+  // Identify the narrow child by its pixels, independently of atlas order.
+  const [inner, outer] = passes[1].draws.toSorted((a, b) => a.rect[2] - b.rect[2]);
+  expect(inner.rect[2]).toBeLessThan(outer.rect[2]);
+  expect(inner.awake).toBeGreaterThan(outer.awake);
   const amounts = passes.flatMap((pass) => pass.draws.map((draw) => draw.awake));
   expect(amounts.some((amount) => amount > 0 && amount < 1)).toBe(true);
   expect(amounts.filter((amount) => amount === 1)).toHaveLength(2);
+  runtime.dispose();
+});
+
+test("a sequence draws only native ink at zero, then mixes its finished image and releases both targets", async () => {
+  const page = ink_page();
+  const target = add_sequence(page);
+  const { passes, targets } = page.leg.record;
+  const runtime = page.install();
+  await page.idle();
+  await ink_tick(page);
+  expect(ready(target)).toBe("ready");
+  expect(targets).toHaveLength(0);
+  expect(passes).toHaveLength(1);
+  const first = passes[0].draws[0];
+  expect(first.awake).toBe(0);
+  expect(first.image).toBe(first.glyph);
+  expect(first.letters[0]).toBeGreaterThan(0);
+  expect(first.letters[2] + 2 * first.letters[0]).toBe(first.rect[2]);
+
+  await ink_tick(page);
+  expect(targets).toHaveLength(2);
+  const mix = passes.at(-1).draws[0];
+  expect(mix.awake).toBeGreaterThan(0);
+  expect(mix.awake).toBeLessThan(1);
+  expect(mix.glyph).toBe(first.glyph);
+  expect(mix.image).toBe(targets[1].color);
+  expect(mix.letters).toEqual(first.letters);
+  expect(targets.map((image) => image.releases)).toEqual([0, 0]);
+
+  await finish_ink(page);
+  expect(passes.at(-1).draws[0].awake).toBe(1);
+  expect(targets.map((image) => image.releases)).toEqual([1, 1]);
+  runtime.dispose();
+  expect(targets.map((image) => image.releases)).toEqual([1, 1]);
+});
+
+test("revoking a terminal submission retries the unpainted static tile without restarting its bloom", async () => {
+  const page = ink_page();
+  const target = add_sequence(page);
+  const { passes, targets } = page.leg.record;
+  const runtime = page.install();
+  await page.idle();
+  const copies = [];
+  const amount = () => passes.at(-1).draws[0].awake;
+  presenter(target).getContext("2d").drawImage = () => copies.push(amount());
+
+  // Revoke just the in-flight text token after encoding the terminal tick.
+  // Keep the presenter and issue no dirty request to help the retry.
+  const { api } = engine(page.document);
+  let interrupted = false;
+  page.leg.opened.gpu.settled = async () => {
+    if (!interrupted && amount() === 1) {
+      interrupted = true;
+      api.frame_reset_motion();
+    }
+  };
+  for (let tick = 0; tick < 10 && !interrupted; tick++) await ink_tick(page);
+  expect(interrupted).toBe(true);
+  expect(ready(target)).toBe("ready");
+  expect(copies.at(-1)).toBeGreaterThan(0);
+  expect(copies.at(-1)).toBeLessThan(1);
+  expect(targets.map((image) => image.releases)).toEqual([0, 0]);
+  expect(page.frames.size).toBe(1);
+
+  await ink_tick(page);
+  expect(copies.at(-1)).toBe(1);
+  expect(targets.map((image) => image.releases)).toEqual([1, 1]);
   expect(page.frames.size).toBe(0);
+  runtime.dispose();
+});
+
+test("scrolling away mid-bloom restores native text and re-entry starts again at zero", async () => {
+  const page = ink_page();
+  const target = add_sequence(page);
+  target.rect.top = 850;
+  const { passes, targets } = page.leg.record;
+  const runtime = page.install();
+  await page.idle();
+  await finish_ink(page);
+  expect(passes).toHaveLength(0);
+  const canvas = presenter(target);
+  expect(canvas.style.visibility).toBe("hidden");
+
+  target.rect.top = 120;
+  page.scroll();
+  await ink_tick(page);
+  expect(passes.at(-1).draws[0].awake).toBe(0);
+  await ink_tick(page);
+  expect(passes.at(-1).draws[0].awake).toBeGreaterThan(0);
+
+  target.rect.top = 850;
+  page.scroll();
+  await ink_tick(page);
+  expect(ready(target)).toBeNull();
+  expect(canvas.style.visibility).toBe("hidden");
+  expect(targets.map((image) => image.releases)).toEqual([1, 1]);
+  expect(page.frames.size).toBe(0);
+
+  target.rect.top = 120;
+  page.scroll();
+  await ink_tick(page);
+  const first = passes.at(-1).draws[0];
+  expect(first.awake).toBe(0);
+  expect(first.image).toBe(first.glyph);
+  expect(targets).toHaveLength(2);
+  expect(presenter(target)).toBe(canvas);
+  expect(ready(target)).toBe("ready");
+  await finish_ink(page);
+  expect(passes.at(-1).draws[0].awake).toBe(1);
+  expect(targets.map((image) => image.releases)).toEqual([1, 1, 1, 1]);
+  runtime.dispose();
+});
+
+test("enabling reduced motion mid-bloom paints one still and leaves no animation tick", async () => {
+  const page = ink_page();
+  const target = add_text(page, "still");
+  const runtime = page.install();
+  await page.idle();
+  await ink_tick(page);
+  await ink_tick(page);
+  const { passes } = page.leg.record;
+  const partial = passes.at(-1).draws[0].awake;
+  expect(partial).toBeGreaterThan(0);
+  expect(partial).toBeLessThan(1);
+  const before = passes.length;
+  page.change_motion(true);
+  await ink_tick(page);
+  expect(ready(target)).toBe("ready");
+  expect(passes).toHaveLength(before + 1);
+  expect(passes.at(-1).draws[0].awake).toBe(1);
+  expect(page.frames.size).toBe(0);
+  runtime.dispose();
+});
+
+test("swapping mid-bloom retires the outgoing sequence and gives the new route its own entrance", async () => {
+  const page = ink_page();
+  const outgoing = add_sequence(page);
+  const runtime = page.install();
+  await page.idle();
+  await ink_tick(page);
+  await ink_tick(page);
+  const { passes, targets } = page.leg.record;
+  expect(passes.at(-1).draws[0].awake).toBeGreaterThan(0);
+  const incoming = gpu_lifecycle(page.document).swap(() => {
+    outgoing.remove();
+    return add_text(page, "arrival");
+  });
+  await page.idle();
+  expect(ready(outgoing)).toBeNull();
+  expect(presenter(outgoing)).toBeNull();
+  expect(targets.map((image) => image.releases)).toEqual([1, 1]);
+  await ink_tick(page);
+  expect(ready(incoming)).toBe("ready");
+  expect(passes.at(-1).draws.map((draw) => draw.awake)).toEqual([0]);
+  await finish_ink(page);
+  expect(passes.at(-1).draws[0].awake).toBe(1);
+  expect(ready(outgoing)).toBeNull();
   runtime.dispose();
 });
 

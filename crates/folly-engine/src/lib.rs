@@ -26,6 +26,8 @@ macro_rules! engine_api {
 mod awakening;
 mod budget;
 mod frame;
+mod math;
+mod order;
 mod page;
 mod route;
 mod spatial;

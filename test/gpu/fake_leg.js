@@ -2,8 +2,16 @@
 // create_gpu_backend. It keeps what the backend asks of it: each resize of the
 // surface, each pass with the values of its draws, and each texture.
 export function fake_leg() {
-  const record = { surface: null, resizes: [], passes: [], textures: [] };
+  const record = { surface: null, resizes: [], passes: [], textures: [], targets: [] };
   const api = {
+    target(gpu, { size }) {
+      const target = {
+        size, color: {}, releases: 0,
+        destroy() { this.releases++; },
+      };
+      record.targets.push(target);
+      return target;
+    },
     surface(gpu, canvas, { size }) {
       const surface = {
         size: [...size],
@@ -41,6 +49,9 @@ export function fake_leg() {
                 rect: [...values.rect],
                 clip: [...values.clip],
                 awake: values.base?.[3] ?? values.amount?.[0],
+                ...(values.amount && {
+                  letters: [...values.letters], image: values.image, glyph: values.glyph,
+                }),
               });
             },
           });

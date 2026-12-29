@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createMockGPUDevice } from "@vgpu/core";
+import { createMockGPUDevice, getMockGPUDeviceInstrumentation } from "@vgpu/core";
 import { prepareShader } from "@vgpu/wgsl/prepare";
 import * as api from "vgpu/mock";
 import { DataTexture } from "../../src/scene/data_texture.js";
@@ -40,6 +40,16 @@ test("a sliced WebGL2 upload starts the partial row at the next y without paddin
   map.dispose();
 });
 
+test("a lost WebGL2 context reports the texture creation failure, not a zero row limit", () => {
+  const { gl } = fake_gl();
+  gl.getParameter = () => null;
+  gl.createTexture = () => null;
+
+  const gpu = { gl, device: { createTexture: desc => create_texture(gl, desc) } };
+
+  expect(() => DataTexture(gpu, { size: 16 })).toThrow("Cannot create DataTexture.");
+});
+
 test("WebGPU replacement clears stale records and preserves the view's byte offset", async () => {
   const gpu = await api.initFromDevice(device());
   const data = crossing();
@@ -78,7 +88,7 @@ async function output() {
   const target = api.target(gpu, { size: [4, 4], format: "rgba8unorm" });
 
   return {
-    gpu, draws,
+    gpu, draws, pipelines: getMockGPUDeviceInstrumentation(native),
     paint(input, state) {
       api.frame(gpu, frame => {
         frame.pass({ target }, pass => input.draw(pass, { state, now: 10, size: [4, 4] }));
@@ -93,13 +103,75 @@ async function output() {
 
 const fragment = `@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }`;
 
+const shader = prepareShader(`
+  @group(0) @binding(0) var data_tex: texture_2d<f32>;
+  @vertex fn vs(@builtin(instance_index) i: u32) -> @builtin(position) vec4f {
+    return textureLoad(data_tex, vec2i(i32(i & 1023u), i32(i >> 10u)), 0);
+  }
+  ${fragment}`);
+
+test("a non-top plane precompiles the image pair as well as the WebGPU surface", async () => {
+  const out = await output();
+  const records = { data: new Float32Array(4), generation: 0 };
+  const plane = instanced_plane({ shader, stride: 16, read: () => records },
+    () => "bgra8unorm", { uploads: 0 });
+  const state = await plane.build(out.gpu, api);
+  const formats = out.pipelines.createRenderPipelineAsyncDescriptors.map(
+    desc => desc.fragment.targets[0].format,
+  );
+
+  expect(formats.toSorted()).toEqual(["bgra8unorm", "rgba8unorm"]);
+  out.paint(plane, state);
+  expect(out.draws).toEqual([[6, 1]]);
+  expect(out.pipelines.calls.createRenderPipeline).toBe(0);
+  state.dispose();
+  out.dispose();
+});
+
+test("a WebGPU draw without dispose preserves the original compile failure", async () => {
+  const plane = instanced_plane({ shader, stride: 16, read: () => null },
+    () => "rgba8unorm", { uploads: 0 });
+  const error = new Error("pipeline failed");
+  const drawable = { compile: async () => { throw error; } };
+
+  await expect(plane.build({}, { draw: () => drawable })).rejects.toBe(error);
+});
+
+test("instance storage doubles up to the device limit and releases even without draw disposal", async () => {
+  const { gl } = fake_gl();
+  gl.getParameter = () => 5;
+  const gpu = {
+    gl,
+    device: { createTexture: desc => create_texture(gl, desc) },
+    queue: { writeTexture: (...args) => write_texture(gl, ...args) },
+  };
+  const records = { generation: 0 };
+  const plane = instanced_plane({ shader, stride: 16, read: () => records },
+    () => "rgba8unorm", { uploads: 0 });
+  const drawable = { compile() {}, set() {} };
+  const state = await plane.build(gpu, { draw: () => drawable });
+  const paint = (rows) => {
+    records.data = new Float32Array(4096 * rows);
+    records.generation++;
+    plane.draw({ draw() {} }, { state });
+
+    return state.map.texture;
+  };
+
+  const initial = paint(2);
+  const grown = paint(3);
+  expect(initial.gpu.handle).toBeNull();
+  expect(paint(4)).toBe(grown);
+  const last = paint(5);
+  expect(last.size).toEqual([1024, 5]);
+  expect(() => paint(6)).toThrow(/texture limit/);
+  expect(state.map.texture).toBe(last);
+  state.dispose();
+  expect(last.gpu.handle).toBeNull();
+  expect(state.map).toBeNull();
+});
+
 test("instanced planes skip clean uploads and empty draws; growth replaces the binding", async () => {
-  const shader = prepareShader(`
-    @group(0) @binding(0) var data_tex: texture_2d<f32>;
-    @vertex fn vs(@builtin(instance_index) i: u32) -> @builtin(position) vec4f {
-      return textureLoad(data_tex, vec2i(i32(i & 1023u), i32(i >> 10u)), 0);
-    }
-    ${fragment}`);
   const out = await output();
   const records = { data: new Float32Array(8), generation: 0 };
   const uploaded = [];

@@ -1,3 +1,4 @@
+import { engine } from "../engine/index.js";
 import { gpu_lifecycle } from "../gpu/admission.js";
 import { scene_for } from "../scene/index.js";
 import { add_atlas_planes } from "./planes.js";
@@ -7,8 +8,8 @@ import { SPATIAL_LAYOUT } from "../engine/abi.generated.js";
 export { create_spatial };
 export { SPATIAL_FLAG, SPATIAL_LOD, SPATIAL_LAYOUT } from "../engine/abi.generated.js";
 
-function presentation(world, view, options) {
-  const clock = view.performance ?? globalThis.performance;
+function presentation(world, doc, options, signal) {
+  const clock = doc.defaultView?.performance ?? globalThis.performance;
   const stats = { uploads: 0, bytes: 0, packs: 0, pack_ms: 0, last_pack_ms: 0, nodes: 0, edges: 0 };
 
   let previous, timestamp, generation, packet;
@@ -16,17 +17,26 @@ function presentation(world, view, options) {
   function wants_frame(now) {
     timestamp = now;
     packet = null;
+
     if (!world.awake) {
       previous = undefined;
       return false;
     }
 
-    const elapsed = previous === undefined ? 0 : Math.max(0, now - previous);
-    previous = now;
-
+    // A wake already has a render queued. Advance one display period rather
+    // than submitting the resting pose again or integrating the idle gap.
+    const elapsed = previous === undefined ? engine(doc).api.frame_period() : Math.max(0, now - previous);
     const changed = world.step(elapsed);
-    if (!world.awake) previous = undefined;
-    return changed || world.awake;
+    const awake = world.awake;
+    previous = awake ? now : undefined;
+
+    return changed || awake;
+  }
+
+  function notify(callback, value) {
+    if (callback) queueMicrotask(() => {
+      if (!signal.aborted) callback(value);
+    });
   }
 
   function read() {
@@ -38,7 +48,7 @@ function presentation(world, view, options) {
 
     const start = clock.now();
     packet = world.pack();
-    if (options.on_frame) queueMicrotask(options.on_frame.bind(null, timestamp));
+    notify(options.on_frame, timestamp);
 
     if (generation === packet.generation) return packet;
     generation = packet.generation;
@@ -55,7 +65,7 @@ function presentation(world, view, options) {
   function upload(bytes) {
     stats.uploads++;
     stats.bytes += bytes;
-    if (options.on_upload) queueMicrotask(options.on_upload.bind(null, bytes));
+    notify(options.on_upload, bytes);
   }
 
   return { wants_frame, read, upload, stats };
@@ -83,7 +93,10 @@ function requests(signal, options) {
 
   function request() {
     if (signal.aborted) return Promise.resolve(false);
+
+    // Startup recovery can request a frame before compose() returns.
     dirty = true;
+    if (!output) return;
 
     if (!pending) {
       pending = Promise.resolve().then(drain);
@@ -94,7 +107,14 @@ function requests(signal, options) {
     return pending;
   }
 
-  return { request, attach(value) { output = value; }, get pending() { return Boolean(pending); } };
+  return {
+    request,
+    attach(value) {
+      output = value;
+      if (dirty && !signal.aborted) request();
+    },
+    get pending() { return Boolean(pending); },
+  };
 }
 
 export async function create_atlas(canvas, options = {}) {
@@ -114,7 +134,7 @@ export async function create_atlas(canvas, options = {}) {
 
   const queue = requests(signal, size);
   const world = create_spatial({ doc, width: size.width, height: size.height, dpr: size.pixel_ratio }, queue.request);
-  const frame = presentation(world, view, options);
+  const frame = presentation(world, doc, options, signal);
   const scene = scene_for(doc);
 
   const layer = scene.layer(doc.createElement("div"));
@@ -138,8 +158,8 @@ export async function create_atlas(canvas, options = {}) {
 
     surface = scene.layer(canvas, { surface: true });
     surface.own(dispose);
-    queue.attach(output);
     add_atlas_planes(output, layer, frame.read, frame.upload);
+    queue.attach(output);
 
     return atlas_controls(world, output, size, frame, queue, dispose);
   } catch (error) {
@@ -161,6 +181,7 @@ function atlas_controls(world, output, size, frame, queue, dispose) {
     get awake() { return queue.pending || world.awake; },
     get lod() { return world.lod; },
     get view_proj() { return world.view_proj; },
+    get origin() { return world.origin; },
     viewport(width, height, dpr = size.pixel_ratio) {
       if (!world.viewport(width, height, dpr)) return false;
 

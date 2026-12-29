@@ -202,7 +202,21 @@ function hits() {
   for (let i = 0; i < runs; i++)
     if (atlas.hit(160 + (i * 37 % 640), 140 + (i * 113 % 361))) found++;
 
-  return { found, runs, hit_ms: (performance.now() - start) / runs };
+  const hit_ms = (performance.now() - start) / runs;
+
+  const eye = [0, 0, height];
+  const direction = [0, 0, -height];
+
+  let intersections = 0;
+  const ray_start = performance.now();
+
+  for (let i = 0; i < runs; i++) {
+    direction[0] = 160 + (i * 37 % 640) - width / 2;
+    direction[1] = height / 2 - 140 - (i * 113 % 361);
+    if (atlas.ray(eye, direction)) intersections++;
+  }
+
+  return { found, runs, hit_ms, intersections, ray_ms: (performance.now() - ray_start) / runs };
 }
 
 function begin() {
@@ -216,7 +230,7 @@ async function finish() {
 }
 
 async function opened() {
-  await settle(() => !atlas.awake && painting?.state === "live" && last, "plaque");
+  await settle(() => !atlas.awake && painting?.state === "live" && last && !probe.snapshot().raf, "plaque");
   const { x, y, width, height } = host.getBoundingClientRect();
 
   return { ...status(), ...bloom(), rect: { x, y, width, height } };

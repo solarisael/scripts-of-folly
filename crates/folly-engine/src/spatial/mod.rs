@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::{Event, Table};
+use crate::Event;
 
 mod camera;
 mod model;
@@ -13,6 +13,7 @@ mod model_tests;
 mod tests;
 
 use camera::Camera;
+use model::Slots;
 use pick::Index;
 
 pub const SPATIAL_FLAG_HIDDEN: u32 = 1;
@@ -36,7 +37,7 @@ struct Territory {
 struct Motion {
     start: [f32; 3],
     destination: [f32; 3],
-    remaining: f32,
+    elapsed_ms: f64,
 }
 
 #[derive(PartialEq)]
@@ -63,20 +64,21 @@ struct Edge {
 
 struct World {
     camera: Camera,
-    territories: Table<Territory>,
+    territories: Vec<(u32, Territory)>,
     anchor: [f32; 3],
     nodes: Vec<Node>,
+    node_slots: Slots,
     edges: Vec<Edge>,
+    edge_slots: Slots,
     moving: usize,
     hover: u32,
     selected: u32,
     index: Index,
     index_dirty: bool,
-    // Resolved endpoint indices survive camera changes and motion, but not
-    // edits that move a node or edge to a different slot in its array.
-    endpoints: Vec<[usize; 2]>,
+    // [edge, source, destination] slots in draw order, cached across frames.
+    endpoints: Vec<[usize; 3]>,
     projected: Vec<packing::Projection>,
-    order: Vec<usize>,
+    order: Vec<(u64, usize)>,
     packed_nodes: Vec<f32>,
     packed_edges: Vec<f32>,
     edge_floats: usize,
@@ -88,10 +90,12 @@ impl World {
     fn new() -> Self {
         Self {
             camera: Camera::new(),
-            territories: Table::new(),
+            territories: Vec::new(),
             anchor: [0.0; 3],
             nodes: Vec::new(),
+            node_slots: Slots::default(),
             edges: Vec::new(),
+            edge_slots: Slots::default(),
             moving: 0,
             hover: 0,
             selected: 0,
@@ -117,14 +121,14 @@ impl World {
 }
 
 pub struct State {
-    worlds: Table<World>,
+    worlds: Vec<(u32, World)>,
     last_id: u32,
 }
 
 impl State {
     pub fn new() -> Self {
         Self {
-            worlds: Table::new(),
+            worlds: Vec::new(),
             last_id: 0,
         }
     }
@@ -143,16 +147,21 @@ impl State {
         };
 
         self.last_id = h;
-        self.worlds.insert(h, World::new());
+        self.worlds.push((h, World::new()));
         h
     }
 
+    fn slot(&self, h: u32) -> Option<usize> {
+        self.worlds.iter().position(|(id, _)| *id == h)
+    }
+
     fn get(&self, h: u32) -> Option<&World> {
-        self.worlds.get(&h)
+        Some(&self.worlds[self.slot(h)?].1)
     }
 
     fn get_mut(&mut self, h: u32) -> Option<&mut World> {
-        self.worlds.get_mut(&h)
+        let i = self.slot(h)?;
+        Some(&mut self.worlds[i].1)
     }
 
     fn camera(&mut self, h: u32, edit: impl FnOnce(&mut Camera) -> bool) -> bool {
@@ -171,7 +180,9 @@ engine_api! {
         if self.stopped { 0 } else { self.spatial.create() }
     }
     fn spatial_dispose(&mut self, h: u32) -> bool {
-        self.spatial.worlds.remove(&h).is_some()
+        let Some(i) = self.spatial.slot(h) else { return false };
+        self.spatial.worlds.swap_remove(i);
+        true
     }
     fn spatial_territory(&mut self, h: u32, id: u32, x: f32, y: f32, z: f32, radius: f32, flags: u32) -> bool {
         self.spatial.get_mut(h).is_some_and(|w| w.territory(id, Territory {
@@ -182,7 +193,7 @@ engine_api! {
         self.spatial.get_mut(h).map_or(0, |w| w.anchor(territory, id))
     }
     fn spatial_remove_territory(&mut self, h: u32, id: u32) -> bool {
-        self.spatial.get_mut(h).is_some_and(|w| w.territories.remove(&id).is_some())
+        self.spatial.get_mut(h).is_some_and(|w| w.remove_territory(id))
     }
     fn spatial_node(&mut self, h: u32, id: u32, x: f32, y: f32, z: f32, radius: f32,
                     color: u32, kind: u32, weight: f32, flags: u32) -> bool {
@@ -250,18 +261,21 @@ engine_api! {
         self.spatial.get(h).map_or(0, |w| w.generation)
     }
     fn spatial_nodes_ptr(&mut self, h: u32) -> usize {
-        self.spatial.get(h).map_or(0, |w| w.packed_nodes.as_ptr() as usize)
+        self.spatial.get(h).filter(|w| !w.order.is_empty()).map_or(0, |w| w.packed_nodes.as_ptr() as usize)
     }
     fn spatial_nodes_len(&mut self, h: u32) -> u32 {
         self.spatial.get(h).map_or(0, |w| w.order.len() as u32 * SPATIAL_LAYOUT_NODE_FLOATS)
     }
     fn spatial_edges_ptr(&mut self, h: u32) -> usize {
-        self.spatial.get(h).map_or(0, |w| w.packed_edges.as_ptr() as usize)
+        self.spatial.get(h).filter(|w| w.edge_floats != 0).map_or(0, |w| w.packed_edges.as_ptr() as usize)
     }
     fn spatial_edges_len(&mut self, h: u32) -> u32 {
         self.spatial.get(h).map_or(0, |w| w.edge_floats as u32)
     }
     fn spatial_matrix_ptr(&mut self, h: u32) -> usize {
         self.spatial.get(h).map_or(0, |w| w.camera.matrix().as_ptr() as usize)
+    }
+    fn spatial_origin_ptr(&mut self, h: u32) -> usize {
+        self.spatial.get(h).map_or(0, |w| w.camera.origin().as_ptr() as usize)
     }
 }

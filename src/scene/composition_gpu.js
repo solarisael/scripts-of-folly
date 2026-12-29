@@ -1,7 +1,7 @@
 import scene_shader from "./wgsl.generated.js";
 import { FRAG, VERT } from "./glsl.generated.js";
 import { shader_module } from "../webgl2/shader_module.js";
-import { first_group, scaled_size } from "./passes.js";
+import { first_group, PAIR_FORMAT, scaled_size } from "./passes.js";
 import { validated } from "../gpu/shared.js";
 
 const shader = shader_module(scene_shader, { frag: FRAG, vert: VERT });
@@ -118,7 +118,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
       if (images) return images;
 
       const pair = ["scene-a", "scene-b"].map((label) =>
-        keep(target([1, 1], "rgba8unorm", label)),
+        keep(target([1, 1], PAIR_FORMAT, label)),
       );
       const sampler = api.sampler(gpu, {
         minFilter: "linear",

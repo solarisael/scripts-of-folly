@@ -1,3 +1,5 @@
+export const PAIR_FORMAT = "rgba8unorm";
+
 // A group starts with a clear or a draw that samples the previous group.
 // Direct planes share that group's open color attachment.
 export function composition_plan(layers, prepared) {

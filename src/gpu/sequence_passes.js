@@ -210,6 +210,25 @@ export function create_sequence({ api, gpu, format, span_of }, layout, capture, 
     if (steps.length === 1) return steps[0].draw;
 
     const { width, height } = tile;
+    const awake = tile.item?.awake ?? 1;
+    stats.scale = density / clock[3];
+
+    // The letters land on whole pixels at the center, as in a plain tile.
+    const letters_width = Math.min(width, Math.ceil(capture.width * density));
+    const letters_height = Math.min(height, Math.ceil(capture.height * density));
+    const letters = [
+      Math.floor((width - letters_width) / 2) / density,
+      Math.floor((height - letters_height) / 2) / density,
+      letters_width / density,
+      letters_height / density,
+    ];
+
+    if (awake === 0) {
+      // The mix still needs a valid image binding after a previous rest().
+      mix.set({ image: capture.texture, letters, amount: ZERO });
+      stats.passes = 1;
+      return mix;
+    }
 
     if (images?.width !== width || images.height !== height) {
       const next = allocate(width, height);
@@ -234,23 +253,12 @@ export function create_sequence({ api, gpu, format, span_of }, layout, capture, 
     inner[2] = quad.frame[2] = time;
     inner[3] = quad.frame[3] = clock[3];
     const full = [0, 0, inner[0], inner[1]];
-
-    // The letters land on whole pixels at the center, as in a plain tile.
-    const letters_width = Math.min(width, Math.ceil(capture.width * density));
-    const letters_height = Math.min(height, Math.ceil(capture.height * density));
-    const letters = [
-      Math.floor((width - letters_width) / 2) / density,
-      Math.floor((height - letters_height) / 2) / density,
-      letters_width / density,
-      letters_height / density,
-    ];
     steps[0].draw.set({ frame: inner, rect: letters, clip: full });
     pass(pair[0], steps[0].draw);
 
     // pair[at] holds the finished image of the group before this one.
     let at = 0;
     let final;
-    const awake = tile.item?.awake ?? 1;
 
     function blur(step) {
       const rounds = blur_rounds(blur_sigma(step.blur.intensity, clock[3]) * density)
@@ -328,7 +336,6 @@ export function create_sequence({ api, gpu, format, span_of }, layout, capture, 
 
     stats.passes = passes + 1;
     stats.bytes = images.bytes;
-    stats.scale = density / clock[3];
 
     return final;
   }

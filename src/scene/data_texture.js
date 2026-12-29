@@ -8,10 +8,31 @@ export function DataTexture(gpu, { size, label = "DataTexture" }) {
   if (!Number.isSafeInteger(size) || size < 0)
     throw new RangeError(`${label}: invalid byte size.`);
 
-  const rows = Math.max(1, Math.ceil(size / DATA_ROW_BYTES));
-  const limit = gpu.device.limits?.maxTextureDimension2D ?? gpu.gl?.getParameter(gpu.gl.MAX_TEXTURE_SIZE);
-  if (rows > limit) throw new RangeError(`${label}: ${rows} rows exceed the texture limit.`);
+  return allocate(gpu, size, texture_rows(gpu, size, label), label);
+}
 
+// Instance uploads can reuse spare rows. Public DataTexture writes still
+// respect the exact requested byte size, including a partial last row.
+export function instance_texture(gpu, bytes, previous_rows, label) {
+  const rows = texture_rows(gpu, bytes, label, previous_rows * 2);
+
+  return allocate(gpu, rows * DATA_ROW_BYTES, rows, label);
+}
+
+function texture_rows(gpu, bytes, label, reserve = 0) {
+  const rows = Math.max(1, Math.ceil(bytes / DATA_ROW_BYTES));
+  const limit = gpu.device.limits?.maxTextureDimension2D ?? gpu.gl?.getParameter(gpu.gl.MAX_TEXTURE_SIZE);
+
+  // A lost WebGL context returns null. Let texture creation report the loss.
+  if (typeof limit === "number") {
+    if (rows > limit) throw new RangeError(`${label}: ${rows} rows exceed the texture limit.`);
+    reserve = Math.min(reserve, limit);
+  }
+
+  return Math.max(rows, reserve);
+}
+
+function allocate(gpu, size, rows, label) {
   const texture = gpu.device.createTexture({
     kind: "2d",
     size: [WIDTH, rows],
@@ -70,6 +91,9 @@ export function DataTexture(gpu, { size, label = "DataTexture" }) {
       staging.fill(0, bytes.length);
       upload(staging);
     },
-    dispose() { texture.dispose(); },
+    dispose() {
+      staging = undefined;
+      texture.dispose();
+    },
   };
 }

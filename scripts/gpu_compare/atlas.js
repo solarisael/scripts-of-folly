@@ -199,6 +199,8 @@ async function inspect(page, run, photo, reduced) {
   assert.equal(native, true);
 
   assert.equal(leases, 1);
+
+  assert(reduced ? samples.length === 1 : samples.length >= 3, `Unexpected bloom samples: ${samples}`);
   assert.equal(samples[0], reduced ? 1 : 0);
   assert.equal(samples.at(-1), 1);
 
@@ -218,7 +220,7 @@ async function inspect(page, run, photo, reduced) {
   }
 
   assert(relief > 5000, `Only ${relief} textured pixels in the composited plaque`);
-  return { bloom_frames: samples.length, early, late, relief };
+  return { image, bloom_frames: samples.length, early, late, relief };
 }
 
 async function idle(run) {
@@ -228,6 +230,7 @@ async function idle(run) {
     assert.equal(after[key] - before[key], 0, `${key} at rest`);
 
   assert.equal(after.raf, 0, "Frame loop survived rest");
+  assert.equal(after.timers, 0, "Timer survived rest");
 }
 
 async function retire(run) {
@@ -275,6 +278,7 @@ async function trial(page, backend, url, directory, reduced) {
 
   const hits = await run("hits");
   assert(hits.found > 0 && hits.found < hits.runs && hits.hit_ms < 0.5, JSON.stringify(hits));
+  assert(hits.intersections > 0 && hits.intersections < hits.runs && hits.ray_ms < 0.5, JSON.stringify(hits));
 
   const initial = await photo("initial");
   const { trimmed, ...coverage } = await scrub(page, run, photo, backend, initial);
@@ -283,15 +287,16 @@ async function trial(page, backend, url, directory, reduced) {
   await idle(run);
 
   await approach(page, run);
-  const plaque = await inspect(page, run, photo, false);
+  const { image: plaque, ...bloom } = await inspect(page, run, photo, false);
+
   await idle(run);
   await retire(run);
 
   console.log(`atlas ${backend} ${ready.adapter}:`, {
-    nodes: ready.stats.nodes, edges: ready.stats.edges, hit_ms: round(hits.hit_ms),
-    ...motion, ...coverage, ...plaque, idle_frames: 0, idle_uploads: 0, leaked_resources: 0, leaked_timers: 0,
+    nodes: ready.stats.nodes, edges: ready.stats.edges, hit_ms: round(hits.hit_ms), ray_ms: round(hits.ray_ms),
+    ...motion, ...coverage, ...bloom, idle_frames: 0, idle_uploads: 0, leaked_resources: 0, leaked_timers: 0,
   });
-  return { initial, trimmed, moved };
+  return { initial, trimmed, moved, plaque };
 }
 
 export async function check_atlas(browser, url, directory) {

@@ -1,12 +1,12 @@
 use super::{Camera, Node};
+use crate::{math::sqrt, order::select_by};
 use alloc::vec::Vec;
 use core::ops::Range;
 
 const LEAF_SIZE: usize = 8;
 
-// A preorder BVH over world-space centers. Each subtree records its largest
-// radius separately: screen padding is in pixels, not world units. Orbiting,
-// changing the slice, and changing visibility all reuse the same tree.
+// The center bounds drive splitting, clipping and slicing. The union of
+// sphere bounds encloses both ray targets and camera-facing discs.
 pub(super) struct Index {
     order: Vec<usize>,
     blocks: Vec<Block>,
@@ -15,19 +15,36 @@ pub(super) struct Index {
 struct Block {
     min: [f32; 3],
     max: [f32; 3],
-    radius: f32,
+    spheres: [[f64; 2]; 3],
     range: Range<usize>,
-    after: usize,
+    axis: usize,
+    right: usize,
+}
+
+fn sphere_bounds(nodes: &[Node], order: &[usize]) -> [[f64; 2]; 3] {
+    let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+
+    for &i in order {
+        let node = &nodes[i];
+        let r = f64::from(node.radius);
+
+        for (pair, p) in bounds.iter_mut().zip(node.position) {
+            pair[0] = pair[0].min(f64::from(p) - r);
+            pair[1] = pair[1].max(f64::from(p) + r);
+        }
+    }
+
+    // Expand before union and round outwards: at LIMIT even f64 can
+    // round away a small radius before the camera origin is subtracted.
+    bounds.map(|[lo, hi]| [lo.next_down(), hi.next_up()])
 }
 
 fn build(blocks: &mut Vec<Block>, nodes: &[Node], order: &mut [usize], start: usize) {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
-    let mut radius = 0.0_f32;
 
     for &i in order.iter() {
         let node = &nodes[i];
-        radius = radius.max(node.radius);
 
         for axis in 0..3 {
             min[axis] = min[axis].min(node.position[axis]);
@@ -39,12 +56,14 @@ fn build(blocks: &mut Vec<Block>, nodes: &[Node], order: &mut [usize], start: us
     blocks.push(Block {
         min,
         max,
-        radius,
+        spheres: [[0.0; 2]; 3],
         range: start..start + order.len(),
-        after: index + 1,
+        axis: 0,
+        right: 0,
     });
 
     if order.len() <= LEAF_SIZE {
+        blocks[index].spheres = sphere_bounds(nodes, order);
         return;
     }
 
@@ -58,14 +77,21 @@ fn build(blocks: &mut Vec<Block>, nodes: &[Node], order: &mut [usize], start: us
     }
 
     let mid = order.len() / 2;
-    order.select_nth_unstable_by(mid, |&a, &b| {
+    select_by(order, mid, |&a, &b| {
         nodes[a].position[axis].total_cmp(&nodes[b].position[axis])
     });
 
     let (left, right) = order.split_at_mut(mid);
     build(blocks, nodes, left, start);
+    let sibling = blocks.len();
     build(blocks, nodes, right, start + mid);
-    blocks[index].after = blocks.len();
+    blocks[index].axis = axis;
+    blocks[index].right = sibling;
+    blocks[index].spheres = core::array::from_fn(|i| {
+        let a = blocks[index + 1].spheres[i];
+        let b = blocks[sibling].spheres[i];
+        [a[0].min(b[0]), a[1].max(b[1])]
+    });
 }
 
 impl Index {
@@ -90,38 +116,45 @@ impl Index {
         &self,
         nodes: &[Node],
         camera: &Camera,
-        overlaps: impl Fn(&Block) -> bool,
+        direction: [f32; 3],
+        overlaps: impl Fn(&Block, f64) -> bool,
         hit: impl Fn(&Node) -> Option<f64>,
     ) -> u32 {
         let mut best = f64::INFINITY;
         let mut id = 0;
+        // Median splits halve the range at each level. Defer the far side
+        // of each split until the near side has tightened the hit bound.
+        let mut pending = [0; usize::BITS as usize];
+        let mut count = 0;
         let mut cursor = 0;
-
         while let Some(block) = self.blocks.get(cursor) {
-            if !overlaps(block) {
-                cursor = block.after;
-                continue;
-            }
-
-            cursor += 1;
-            if cursor != block.after {
-                continue; // The next block is the left child.
-            }
-
-            for &i in &self.order[block.range.clone()] {
-                let node = &nodes[i];
-
-                if !node.visible() || camera.alpha(node.position[2]) <= 0.0 {
+            if camera.overlaps_slice(block.min[2], block.max[2]) && overlaps(block, best) {
+                if block.right != 0 {
+                    let children = [cursor + 1, block.right];
+                    let first = usize::from(direction[block.axis] < 0.0);
+                    cursor = children[first];
+                    pending[count] = children[1 - first];
+                    count += 1;
                     continue;
                 }
 
-                if let Some(distance) = hit(node)
-                    && (distance < best || (distance == best && node.id > id))
-                {
-                    best = distance;
-                    id = node.id;
+                for &i in &self.order[block.range.clone()] {
+                    let node = &nodes[i];
+                    if node.visible()
+                        && camera.alpha(node.position[2]) > 0.0
+                        && let Some(distance) = hit(node)
+                        && (distance < best || (distance == best && node.id > id))
+                    {
+                        best = distance;
+                        id = node.id;
+                    }
                 }
             }
+            if count == 0 {
+                break;
+            }
+            count -= 1;
+            cursor = pending[count];
         }
         id
     }
@@ -139,10 +172,13 @@ impl Index {
         }
 
         let padding = padding.max(0.0);
+        let cone = Cone::new(camera, x, y, padding);
+        let m = camera.matrix();
         self.nearest(
             nodes,
             camera,
-            |block| block.screen(camera, x, y, padding),
+            [m[3], m[7], m[11]],
+            |block, best| block.screen(camera, &cone, best),
             |node| {
                 let [cx, cy, radius, depth] = camera.project(node.position, node.radius)?;
 
@@ -166,8 +202,8 @@ impl Index {
         }
 
         let origin = origin.map(f64::from);
-        let direction = direction.map(f64::from);
-        let length_sq = dot(direction, direction);
+        let dir = direction.map(f64::from);
+        let length_sq = dot(dir, dir);
 
         if length_sq == 0.0 {
             return 0;
@@ -176,20 +212,58 @@ impl Index {
         self.nearest(
             nodes,
             camera,
-            |block| block.ray(origin, direction),
-            |node| sphere(node, origin, direction, length_sq),
+            direction,
+            |block, best| block.ray(origin, dir, best),
+            |node| sphere(node, origin, dir, length_sq),
         )
+    }
+}
+
+// Each padded CSS edge gives a homogeneous half-space, e.g.
+// width/2 * clip.x + (width/2 - x + padding) * clip.w >= 0.
+// No division by the nearest corner, which can be behind the eye.
+struct Cone {
+    planes: [[f64; 4]; 4],
+    scale: f64,
+}
+
+impl Cone {
+    fn new(camera: &Camera, x: f32, y: f32, padding: f32) -> Self {
+        let m = camera.matrix();
+        let width = f64::from(camera.width);
+        let height = f64::from(camera.height);
+        let x = f64::from(x);
+        let y = f64::from(y);
+        let padding = f64::from(padding);
+        let planes = core::array::from_fn(|i| {
+            let row = i / 2;
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let (half, point) = if row == 0 {
+                (width * 0.5, x)
+            } else {
+                (height * 0.5, y)
+            };
+            let w = sign * (half - point) + padding;
+            let axis = if row == 0 { sign * half } else { -sign * half };
+            core::array::from_fn(|j| axis * f64::from(m[4 * j + row]) + w * f64::from(m[4 * j + 3]))
+        });
+        Self {
+            planes,
+            scale: width + height + x.abs() + y.abs() + padding,
+        }
     }
 }
 
 impl Block {
     // Bound one homogeneous coordinate by choosing the two extreme corners
     // for its matrix row. Keep the same arithmetic order as Camera::project.
-    fn clip(&self, matrix: &[f32; 16], row: usize) -> (f32, f32) {
+    fn clip(&self, camera: &Camera, row: usize) -> (f32, f32) {
+        let matrix = camera.matrix();
         let extent = |axis: usize| {
             let weight = matrix[row + 4 * axis];
-            let a = self.min[axis] * weight;
-            let b = self.max[axis] * weight;
+            let origin = camera.origin()[axis];
+            let a = (self.min[axis] - origin) * weight;
+            let b = (self.max[axis] - origin) * weight;
             (a.min(b), a.max(b))
         };
 
@@ -200,39 +274,46 @@ impl Block {
         (x0 + y0 + z0 + offset, x1 + y1 + z1 + offset)
     }
 
-    fn screen(&self, camera: &Camera, x: f32, y: f32, padding: f32) -> bool {
-        let matrix = camera.matrix();
-        let (near, far) = self.clip(matrix, 3);
-
-        if near <= 0.0 {
-            // A box straddling the eye plane has no finite projection bound.
-            return far > 0.0;
+    fn screen(&self, camera: &Camera, cone: &Cone, best: f64) -> bool {
+        let (near, far) = self.clip(camera, 3);
+        if far <= 0.0 {
+            return false;
+        }
+        let (z_min, z_max) = self.clip(camera, 2);
+        if z_max < 0.0 {
+            return false;
         }
 
-        let radius = f64::from(self.radius * camera.height / near + padding);
-        let overlaps = |row, point: f32, size: f32| {
-            let (lo, hi) = self.clip(matrix, row);
-            let (lo, hi) = if row == 1 { (-hi, -lo) } else { (lo, hi) };
+        let mut extent = f64::from(camera.matrix()[15]);
+        let relative: [[f64; 2]; 3] = core::array::from_fn(|i| {
+            let pair = self.spheres[i].map(|p| p - f64::from(camera.origin()[i]));
+            extent += pair[0].abs().max(pair[1].abs());
+            pair
+        });
+        // z is an affine function of w with slope > 1, so z - depth*w
+        // is smallest at the near corner for any drawable depth. Allow
+        // for f32 rounding in the separate clip rows and the CSS divide.
+        let error = 16.0 * f64::from(f32::EPSILON) * extent;
+        if f64::from(z_min) - best.min(1.0) * f64::from(near) > error {
+            return false;
+        }
 
-            let lo = lo / if lo < 0.0 { near } else { far };
-            let hi = hi / if hi > 0.0 { near } else { far };
-            let min = (1.0 + lo) * 0.5 * size;
-            let max = (1.0 + hi) * 0.5 * size;
-
-            f64::from(min) - f64::from(point) <= radius
-                && f64::from(point) - f64::from(max) <= radius
-        };
-
-        overlaps(0, x, camera.width) && overlaps(1, y, camera.height)
+        cone.planes.iter().all(|plane| {
+            let mut support = plane[3];
+            for i in 0..3 {
+                support += plane[i] * relative[i][usize::from(plane[i] >= 0.0)];
+            }
+            support >= -error * cone.scale
+        })
     }
 
-    fn ray(&self, origin: [f64; 3], direction: [f64; 3]) -> bool {
+    fn ray(&self, origin: [f64; 3], direction: [f64; 3], best: f64) -> bool {
         let mut enter = 0.0_f64;
-        let mut exit = f64::INFINITY;
+        let mut exit = best * (1.0 + 16.0 * f64::EPSILON);
 
         for i in 0..3 {
-            let lo = f64::from(self.min[i]) - f64::from(self.radius) - origin[i];
-            let hi = f64::from(self.max[i]) + f64::from(self.radius) - origin[i];
+            let lo = self.spheres[i][0] - origin[i];
+            let hi = self.spheres[i][1] - origin[i];
 
             if direction[i] == 0.0 {
                 if lo > 0.0 || hi < 0.0 {
@@ -286,7 +367,7 @@ fn sphere(node: &Node, origin: [f64; 3], dir: [f64; 3], length_sq: f64) -> Optio
         return None;
     }
 
-    Some(outside / (along + libm::sqrt(discriminant)))
+    Some(outside / (along + sqrt(discriminant)))
 }
 
 #[cfg(test)]
@@ -334,6 +415,21 @@ mod tests {
         for dz in [-1.0, -1.0e-30, -1.0e30] {
             assert_eq!(index.ray(&nodes, &camera, [0.0; 3], [0.0, -0.0, dz]), 1);
         }
+    }
+
+    #[test]
+    fn tiny_disc_survives_sphere_bounds_at_large_world_offset() {
+        let mut camera = Camera::new();
+        camera.viewport(1.0 / 64.0, 1.0 / 64.0, 1.0);
+        let center = [crate::spatial::LIMIT, 0.0, 0.0];
+        camera.fly_to(center, 10_000.0, 0.0, 0.0, true);
+        let nodes = [node(1, center, 5.0e-8)];
+        let mut index = Index::new();
+        index.rebuild(&nodes, &camera);
+
+        let mid = 1.0 / 128.0;
+        assert_eq!(index.screen(&nodes, &camera, mid + 0.0004, mid, 0.0), 1);
+        assert_eq!(index.screen(&nodes, &camera, mid + 0.0006, mid, 0.0), 0);
     }
 
     #[test]

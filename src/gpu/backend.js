@@ -725,7 +725,7 @@ export async function create_gpu_backend(
     };
     if (steps.length === 1) values.base = base;
     const sequence = create_sequence(
-      { api, gpu, format: canvas_format, span_of }, layout, { width, height }, draws, mix,
+      { api, gpu, format: canvas_format, span_of }, layout, { width, height, texture }, draws, mix,
     );
     const handle = {
       // The draw of the last pass. encode_text sets it from the sequence.

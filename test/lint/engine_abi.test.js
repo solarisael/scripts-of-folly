@@ -21,6 +21,9 @@ beforeEach(async () => {
     pub const FRAME_ACTION_REQUEST_FRAME: u32 = 2;
     pub const WINDOW_STATE_EMPTY: u32 = 0;
     pub const WINDOW_ACTION_RESET: u32 = 16;
+    pub const SPATIAL_FLAG_HIDDEN: u32 = 1;
+    pub const SPATIAL_LOD_MACRO: u32 = 0;
+    pub const SPATIAL_LAYOUT_ROW_FLOATS: u32 = 4096;
   `);
   await Bun.write(budget, `
     pub const BUDGET_SOURCE_GAPS: u32 = 0;
@@ -58,6 +61,13 @@ test.each([
   await Bun.write(extra, declaration);
 
   expect(() => abi_module([actions, budget, extra])).toThrow(reason);
+});
+
+test.each(["SPATIAL_FLAG", "SPATIAL_LOD", "SPATIAL_LAYOUT"])("reject an incomplete ABI missing %s", async (group) => {
+  const source = await Bun.file(actions).text();
+  await Bun.write(actions, source.replace(group, "OTHER_GROUP"));
+
+  expect(() => abi_module([actions, budget])).toThrow(`Missing engine constants: ${group}`);
 });
 
 test("a nonliteral budget level must not be silently dropped from the JS index", async () => {

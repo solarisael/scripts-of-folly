@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { awakening } from "../../src/engine/awakening.js";
+import { engine } from "../../src/engine/index.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
 
 function page() {
-  const motion = { matches: false };
+  const motion = Object.assign(new EventTarget(), { matches: false });
   const doc = {
     defaultView: {
       innerWidth: 1000,
@@ -93,6 +94,47 @@ test("reduced motion and explicit still snap to a terminal picture", () => {
   expect(reduced.sample(0)).toBe(1);
   motion.matches = false;
   for (const item of [active, reduced, still]) expect(item.sample(30)).toBe(1);
+});
+
+test("a motion change between paints retires the whole document wave without a new tick", () => {
+  const { doc, host, motion } = page();
+  const { api } = engine(doc);
+  const active = awakening(host(500, 300));
+  const sibling = awakening(host(420, 200));
+
+  active.sample(0);
+  sibling.sample(0);
+  const pending = awakening(host(300, 250));
+
+  motion.matches = true;
+  motion.dispatchEvent(new Event("change"));
+  expect(api.awakening_enqueue(0, 0)).toBe(0);
+  const reduced = awakening({ ownerDocument: doc });
+
+  motion.matches = false;
+  motion.dispatchEvent(new Event("change"));
+  const fresh = awakening(host(250, 250));
+
+  for (const item of [active, sibling, pending, reduced]) expect(item.sample(50)).toBe(1);
+  expect(fresh.sample(50)).toBe(0);
+  expect(fresh.sample(70)).toBeGreaterThan(0);
+  fresh.dispose();
+});
+
+test("a sample observes a preference change before the media query event arrives", () => {
+  const { host, motion } = page();
+  const active = awakening(host(500, 300));
+  const sibling = awakening(host(550, 300));
+
+  active.sample(0);
+  sibling.sample(0);
+  const pending = awakening(host(520, 300));
+
+  motion.matches = true;
+  expect(active.sample(20, true)).toBe(1);
+  motion.matches = false;
+  expect(sibling.sample(40)).toBe(1);
+  expect(pending.sample(40)).toBe(1);
 });
 
 test("route replacement cancels both DOM registrations and active WASM clocks", () => {
