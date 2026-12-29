@@ -10,18 +10,22 @@ function create_watch(doc) {
   const notify = () => {
     for (const listener of listeners) listener();
   };
-  const view = doc.defaultView ?? globalThis;
-  const media = MEDIA.map((query) => view.matchMedia(query));
-  const observer = new MutationObserver(notify);
-  observer.observe(doc.documentElement, { attributes: true });
 
-  for (const query of media) query.addEventListener("change", notify);
+  const view = doc.defaultView ?? globalThis;
+  const media = MEDIA.map((query) => view.matchMedia?.(query)).filter(Boolean);
+  const observer = view.MutationObserver && doc.documentElement
+    ? new view.MutationObserver(notify)
+    : null;
+
+  observer?.observe(doc.documentElement, { attributes: true });
+
+  for (const query of media) query.addEventListener?.("change", notify);
 
   return {
     listeners,
     stop() {
-      observer.disconnect();
-      for (const query of media) query.removeEventListener("change", notify);
+      observer?.disconnect();
+      for (const query of media) query.removeEventListener?.("change", notify);
     },
   };
 }

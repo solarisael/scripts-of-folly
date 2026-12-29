@@ -1,5 +1,90 @@
-// Zero epoch denotes a visit-scoped request. Tokens 0 and 1 are reserved
-// for no work and retirement. Native requests can outlive their slot.
+use crate::Event;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+// Opening tokens and callback ids never overlap the two reserved results.
+pub const ROUTE_ACTION_NONE: u32 = 0;
+pub const ROUTE_ACTION_RETIRE: u32 = 1;
+pub const ROUTE_ACTION_DROP: u32 = 2;
+pub const ROUTE_ACTION_DEFER: u32 = 3;
+pub const ROUTE_ACTION_RUN: u32 = 4;
+
+pub const SESSION_ACTION_STALE: u32 = 0;
+pub const SESSION_ACTION_KEEP: u32 = 1;
+pub const SESSION_ACTION_CLOSE: u32 = 2;
+
+const FIRST_TOKEN: u32 = 2;
+const VISIT: u32 = 0;
+const RECOVERY_MS: f64 = 100.0;
+
+fn current(epoch: u32, scope: u32) -> bool {
+    scope == VISIT || scope == epoch
+}
+
+// The host sees only a generation, never a slab index. There are normally
+// one or two loader families. Keep live slots dense, reusing the storage but
+// never the generation, even if a native completion is arbitrarily late.
+#[derive(Default)]
+struct Sessions {
+    generation: u32,
+    slots: Vec<Session>,
+}
+
+#[derive(Default)]
+struct Session {
+    handle: u32,
+    ready: bool,
+    published: bool,
+    live: u32,
+    waiting: BTreeMap<u32, u32>, // ticket -> scope
+}
+
+impl Sessions {
+    fn open(&mut self) -> u32 {
+        let Some(handle) = self.generation.max(FIRST_TOKEN - 1).checked_add(1) else {
+            return 0;
+        };
+
+        self.generation = handle;
+
+        self.slots.push(Session {
+            handle,
+            ..Session::default()
+        });
+
+        handle
+    }
+
+    fn get(&mut self, handle: u32) -> Option<&mut Session> {
+        self.slots.iter_mut().find(|slot| slot.handle == handle)
+    }
+
+    fn close(&mut self, handle: u32) -> bool {
+        let Some(index) = self.slots.iter().position(|slot| slot.handle == handle) else {
+            return false;
+        };
+
+        self.slots.swap_remove(index);
+        true
+    }
+
+    fn refuse(&mut self, handle: u32, ticket: u32) -> u32 {
+        let Some(session) = self.get(handle) else {
+            return SESSION_ACTION_STALE;
+        };
+
+        if session.waiting.remove(&ticket).is_none() {
+            return SESSION_ACTION_STALE;
+        }
+        if session.published || !session.waiting.is_empty() {
+            return SESSION_ACTION_KEEP;
+        }
+
+        self.close(handle);
+        SESSION_ACTION_CLOSE
+    }
+}
+
 pub struct State {
     epoch: u32,
     serial: u32,
@@ -10,211 +95,394 @@ pub struct State {
     scope: u32,
     frame: u32,
     cutoff: u32,
+    sessions: Sessions,
 }
 
-// Each independent loader family carries an opaque session word. Keeping
-// these in the host handle table avoids a fixed cap on loaders per document.
-const READY: u32 = 1 << 31;
-const PUBLISHED: u32 = 1 << 30;
-const CLOSED: u32 = 1 << 29;
-const LIVE: u32 = 1 << 15;
-const WAITING: u32 = LIVE - 1;
-
 impl State {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             epoch: 1,
-            serial: 1,
+            serial: FIRST_TOKEN - 1,
             stopped: false,
             recovery: 0,
             posted: false,
             opening: 0,
-            scope: 0,
+            scope: VISIT,
             frame: 0,
             cutoff: 0,
+            sessions: Sessions::default(),
         }
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn recovery(&self) -> u32 {
+        self.recovery
     }
 
     fn token(&mut self) -> u32 {
-        self.serial = self.serial.wrapping_add(1).max(2);
+        self.serial = self.serial.wrapping_add(1).max(FIRST_TOKEN);
         self.serial
     }
 
-    fn current(&self, epoch: u32) -> bool {
-        epoch == 0 || epoch == self.epoch
-    }
-
-    pub fn step(&mut self, op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
-        match op {
-            4..=7 => self.admit(op, a, b, c),
-            12..=17 => self.frames(op, a, b),
-            20..=27 => self.session(op, a, b, c, d),
-            _ => self.visit(op, a),
+    pub fn transition(&mut self, event: Event) {
+        if self.stopped {
+            return;
         }
-    }
-
-    fn visit(&mut self, op: u32, a: u32) -> u32 {
-        match op {
-            1 if !self.stopped => {
+        match event {
+            Event::Swap => {
                 self.epoch = self.epoch.wrapping_add(1).max(1);
                 self.recovery = 0;
-                if self.scope != 0 {
+                if self.scope != VISIT {
                     self.opening = 0;
                 }
-                self.epoch
             }
-            2 => self.epoch,
-            3 if !self.stopped => {
+            Event::Stop => {
                 self.stopped = true;
                 self.opening = 0;
                 self.posted = false;
-                1
-            }
-            8 if !self.stopped => {
-                self.recovery = self.token();
-                self.recovery
-            }
-            9 if a == 0 || self.recovery == a => {
+                self.frame = 0;
+                self.cutoff = 0;
                 self.recovery = 0;
-                0
+                self.sessions.slots.clear();
             }
-            10 => (!self.stopped && self.recovery == 0) as u32,
-            11 => self.stopped as u32,
-            18 => 100, // Device recovery delay in milliseconds.
-            _ => 0,
+            Event::Lost => self.recovery = self.token(),
+            Event::Show | Event::Visibility(false) => self.recovery = 0,
+            Event::Hide(false) => {
+                self.sessions.slots.clear();
+                self.recovery = 0;
+            }
+            Event::Swapped | Event::Hide(true) | Event::Visibility(true) => {}
         }
     }
 
-    fn admit(&mut self, op: u32, a: u32, b: u32, c: u32) -> u32 {
-        match op {
-            6 | 7 if a != 0 && a == self.opening && (op == 7 || b == self.scope) => {
-                self.opening = 0;
-                1
-            }
-            4 if !self.stopped && !self.posted && (a != 0 || (b != 0 && self.opening == 0)) => {
-                self.posted = true;
-                1
-            }
-            5 if self.posted => {
-                self.posted = false;
-                if a != 0 {
-                    return 1;
-                }
-                if c == 0 || self.opening != 0 || !self.current(b) {
-                    return 0;
-                }
-                self.scope = b;
-                self.opening = self.token();
-                self.opening
-            }
-            _ => 0,
+    fn advance(&mut self, retiring: bool, scope: u32, waiting: bool) -> u32 {
+        if !core::mem::take(&mut self.posted) {
+            return ROUTE_ACTION_NONE;
         }
+        if retiring {
+            return ROUTE_ACTION_RETIRE;
+        }
+        if !waiting || self.opening != 0 || !current(self.epoch, scope) {
+            return ROUTE_ACTION_NONE;
+        }
+
+        self.scope = scope;
+        self.opening = self.token();
+        self.opening
     }
 
-    // Never use a recycled browser request id as a tick token.
-    fn frames(&mut self, op: u32, a: u32, b: u32) -> u32 {
-        match op {
-            17 => self.token(),
-            12 if self.frame == 0 => {
-                self.frame = self.token();
-                self.frame
-            }
-            13 if self.frame != 0 && a == self.frame => {
-                self.frame = 0;
-                self.cutoff = self.serial;
-                1
-            }
-            14 if a.wrapping_sub(self.cutoff) as i32 > 0 => 0,
-            14 if self.current(b) => 1,
-            14 => 2,
-            15 if a == 0 && self.frame != 0 => {
-                self.frame = 0;
-                1
-            }
-            16 => self.current(a) as u32,
-            _ => 0,
+    fn cancel(&mut self, token: u32) -> bool {
+        if token < FIRST_TOKEN || token != self.opening {
+            return false;
         }
+
+        self.opening = 0;
+        true
     }
 
-    // Join, device ready, refuse, publish, release, close. b is the
-    // caller epoch; c,d are the issued and still-registered tokens.
-    fn session(&self, op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
-        if a == CLOSED {
-            return match op {
-                24 | 25 => CLOSED,
-                26 => 1,
-                _ => 0,
-            };
+    fn dispatch(&self, id: u32, scope: u32) -> u32 {
+        if self.stopped || id < FIRST_TOKEN || !current(self.epoch, scope) {
+            return ROUTE_ACTION_DROP;
         }
-        match op {
-            20 if a & WAITING != WAITING => a + 1,
-            21 => a | READY,
-            22 if a & WAITING != 0 => {
-                if a & (PUBLISHED | WAITING) == 1 {
-                    CLOSED
-                } else {
-                    a - 1
-                }
-            }
-            23 if self.can_publish(a, b, c, d) => (a - 1 + LIVE) | PUBLISHED,
-            24 if a & (CLOSED - LIVE) != 0 => a - LIVE,
-            25 => CLOSED,
-            27 => (a & READY != 0) as u32,
-            _ => 0,
+
+        // A callback registered during dispatch belongs to the next tick.
+        if self.cutoff == 0 || id.wrapping_sub(self.cutoff) as i32 > 0 {
+            return ROUTE_ACTION_DEFER;
         }
+
+        ROUTE_ACTION_RUN
     }
 
-    fn can_publish(&self, session: u32, epoch: u32, ticket: u32, registered: u32) -> bool {
-        session & READY != 0
-            && session & WAITING != 0
-            && !self.stopped
-            && self.current(epoch)
-            && ticket != 0
-            && ticket == registered
-            && session & (CLOSED - LIVE) != CLOSED - LIVE
+    fn join(&mut self, handle: u32, scope: u32) -> u32 {
+        if self.stopped || self.recovery != 0 || !current(self.epoch, scope) {
+            return 0;
+        }
+
+        let Some(session) = self.sessions.get(handle) else {
+            return 0;
+        };
+
+        let ticket = self.serial.wrapping_add(1).max(FIRST_TOKEN);
+
+        if session.waiting.contains_key(&ticket) {
+            return 0;
+        }
+
+        self.serial = ticket;
+        session.waiting.insert(ticket, scope);
+
+        ticket
+    }
+
+    fn publish(&mut self, handle: u32, ticket: u32) -> bool {
+        let Some(session) = self.sessions.get(handle) else {
+            return false;
+        };
+
+        let Some(&scope) = session.waiting.get(&ticket) else {
+            return false;
+        };
+
+        if !session.ready || !current(self.epoch, scope) || session.live == u32::MAX {
+            return false;
+        }
+
+        session.waiting.remove(&ticket);
+        session.published = true;
+        session.live += 1;
+
+        true
+    }
+
+    #[cfg(test)]
+    pub fn assert_invariants(&self) {
+        assert_ne!(self.epoch, 0);
+        for id in [self.frame, self.cutoff, self.opening, self.recovery] {
+            assert!(id == 0 || id >= FIRST_TOKEN);
+        }
+        assert!(self.opening == 0 || current(self.epoch, self.scope));
+        if self.stopped {
+            assert!(!self.posted);
+            assert_eq!(
+                (self.opening, self.frame, self.cutoff, self.recovery),
+                (0, 0, 0, 0)
+            );
+            assert!(self.sessions.slots.is_empty());
+        }
+        for session in &self.sessions.slots {
+            assert!(session.handle >= FIRST_TOKEN);
+            assert!(session.live == 0 || session.published);
+            assert!(!session.published || session.ready);
+            assert!(session.waiting.keys().all(|&ticket| ticket >= FIRST_TOKEN));
+        }
+    }
+}
+
+engine_api! {
+    fn route_recovery(&mut self) -> u32 { self.route.recovery() }
+    fn route_recovery_ms(&mut self) -> f64 { RECOVERY_MS }
+
+    fn route_recovered(&mut self, token: u32) -> bool {
+        if token < FIRST_TOKEN || token != self.route.recovery {
+            return false;
+        }
+        self.route.recovery = 0;
+        true
+    }
+
+    fn route_post(&mut self, retiring: bool, waiting: bool) -> bool {
+        let route = &mut self.route;
+        if route.stopped || route.posted || !(retiring || (waiting && route.opening == 0)) {
+            return false;
+        }
+        route.posted = true;
+        true
+    }
+
+    fn route_advance(&mut self, retiring: bool, epoch: u32, waiting: bool) -> u32 {
+        self.route.advance(retiring, epoch, waiting)
+    }
+
+    fn route_finish(&mut self, token: u32, epoch: u32) -> bool {
+        self.route.scope == epoch && self.route.cancel(token)
+    }
+
+    fn route_cancel(&mut self, token: u32) -> bool { self.route.cancel(token) }
+    fn route_current(&mut self, epoch: u32) -> bool {
+        !self.route.stopped && current(self.route.epoch, epoch)
+    }
+
+    fn route_callback(&mut self) -> u32 {
+        if self.route.stopped { 0 } else { self.route.token() }
+    }
+
+    fn route_request_frame(&mut self) -> u32 {
+        let route = &mut self.route;
+        if route.stopped || route.frame != 0 {
+            return 0;
+        }
+        route.frame = route.token();
+        route.frame
+    }
+
+    fn route_tick(&mut self, token: u32) -> bool {
+        let route = &mut self.route;
+        if route.stopped || token < FIRST_TOKEN || token != route.frame {
+            return false;
+        }
+        route.frame = 0;
+        route.cutoff = route.serial;
+        true
+    }
+
+    fn route_dispatch(&mut self, id: u32, epoch: u32) -> u32 {
+        self.route.dispatch(id, epoch)
+    }
+
+    fn route_cancel_frame(&mut self) -> bool {
+        core::mem::take(&mut self.route.frame) != 0
+    }
+
+    fn session_open(&mut self) -> u32 {
+        if self.route.stopped || self.route.recovery != 0 {
+            return 0;
+        }
+        self.route.sessions.open()
+    }
+
+    fn session_join(&mut self, handle: u32, epoch: u32) -> u32 {
+        self.route.join(handle, epoch)
+    }
+
+    fn session_ready(&mut self, handle: u32) -> bool {
+        let Some(session) = self.route.sessions.get(handle) else {
+            return false;
+        };
+        !core::mem::replace(&mut session.ready, true)
+    }
+
+    fn session_is_ready(&mut self, handle: u32) -> bool {
+        self.route.sessions.get(handle).is_some_and(|s| s.ready)
+    }
+
+    fn session_publish(&mut self, handle: u32, ticket: u32) -> bool {
+        self.route.publish(handle, ticket)
+    }
+
+    fn session_refuse(&mut self, handle: u32, ticket: u32) -> u32 {
+        self.route.sessions.refuse(handle, ticket)
+    }
+
+    fn session_release(&mut self, handle: u32) -> bool {
+        let Some(session) = self.route.sessions.get(handle) else {
+            return false;
+        };
+        if session.live == 0 {
+            return false;
+        }
+        session.live -= 1;
+        true
+    }
+
+    fn session_close(&mut self, handle: u32) -> bool { self.route.sessions.close(handle) }
+    fn session_closed(&mut self, handle: u32) -> bool {
+        self.route.sessions.get(handle).is_none()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DocumentEngine;
 
     #[test]
     fn draining_cannot_free_the_winner() {
-        let mut s = State::new();
-        assert_eq!(s.step(4, 0, 1, 0, 0), 1);
-        let late = s.step(5, 0, 1, 1, 0);
-        assert_eq!(s.step(1, 0, 0, 0, 0), 2);
-        s.step(4, 0, 1, 0, 0);
-        let winner = s.step(5, 0, 2, 1, 0);
-        assert_eq!(s.step(6, late, 1, 0, 0), 0);
-        assert_eq!(s.step(6, winner, 1, 0, 0), 0);
-        assert_eq!(s.step(6, winner, 2, 0, 0), 1);
+        let mut e = DocumentEngine::new();
+        assert!(e.route_post(false, true));
+        let late = e.route_advance(false, 1, true);
+        assert_eq!(e.route_swap(), 2);
+        assert!(e.route_post(false, true));
+        let winner = e.route_advance(false, 2, true);
+        assert!(!e.route_finish(late, 1));
+        assert!(!e.route_finish(winner, 1));
+        assert!(e.route_finish(winner, 2));
     }
 
     #[test]
-    fn stale_recovery_does_not_rearm_a_second_loss_or_stop() {
-        let mut s = State::new();
-        let first = s.step(8, 0, 0, 0, 0);
-        s.step(1, 0, 0, 0, 0);
-        assert_eq!(s.step(10, 0, 0, 0, 0), 1);
-        let second = s.step(8, 0, 0, 0, 0);
-        s.step(9, first, 0, 0, 0);
-        assert_eq!(s.step(10, 0, 0, 0, 0), 0);
-        s.step(3, 0, 0, 0, 0);
-        s.step(9, second, 0, 0, 0);
-        assert_eq!(s.step(10, 0, 0, 0, 0), 0);
+    fn stopped_and_reserved_tokens_never_dispatch_or_rearm() {
+        let mut e = DocumentEngine::new();
+        let first = e.on_device_lost();
+        e.route_swap();
+        assert_eq!(e.route_recovery(), 0);
+        let second = e.on_device_lost();
+        assert!(!e.route_recovered(first));
+        assert_eq!(e.route_recovery(), second);
+        let callback = e.route_callback();
+        let frame = e.route_request_frame();
+        for id in [0, 1] {
+            assert!(!e.route_tick(id));
+            assert!(!e.route_recovered(id));
+            assert_eq!(e.route_dispatch(id, VISIT), ROUTE_ACTION_DROP);
+        }
+        assert!(e.route_tick(frame));
+        assert_eq!(e.route_dispatch(callback, VISIT), ROUTE_ACTION_RUN);
+        let queued = e.route_request_frame();
+        e.engine_stop();
+        assert!(!e.route_tick(queued));
+        assert_eq!(e.route_dispatch(callback, VISIT), ROUTE_ACTION_DROP);
+        assert_eq!(e.route_request_frame(), 0);
+        assert_eq!(e.route_callback(), 0);
+        assert!(!e.route_recovered(second));
+        assert_eq!(e.route_recovery(), 0);
     }
 
     #[test]
-    fn published_session_survives_zero_clients() {
-        let mut s = State::new();
-        let session = s.step(21, 2, 0, 0, 0);
-        s.step(1, 0, 0, 0, 0);
-        assert_eq!(s.step(23, session, 1, 3, 3), 0);
-        let persistent = s.step(22, session, 0, 0, 0);
-        let live = s.step(23, persistent, 0, 4, 4);
-        assert_eq!(s.step(24, live, 0, 0, 0), READY | PUBLISHED);
-        assert_eq!(s.step(22, READY | 1, 0, 0, 0), CLOSED);
+    fn closed_generations_cannot_change_a_reused_slot() {
+        let mut e = DocumentEngine::new();
+        let old = e.session_open();
+        let ticket = e.session_join(old, VISIT);
+        assert_eq!(e.session_refuse(old, ticket), SESSION_ACTION_CLOSE);
+        let winner = e.session_open();
+        assert_ne!(winner, old);
+        let fresh = e.session_join(winner, VISIT);
+        assert!(e.session_ready(winner));
+        assert!(e.session_publish(winner, fresh));
+        for handle in [0, 1, old] {
+            assert!(!e.session_ready(handle));
+            assert_eq!(e.session_join(handle, VISIT), 0);
+            assert_eq!(e.session_refuse(handle, ticket), SESSION_ACTION_STALE);
+            assert!(!e.session_publish(handle, fresh));
+            assert!(!e.session_release(handle));
+            assert!(!e.session_close(handle));
+            assert!(e.session_closed(handle));
+        }
+        assert!(e.session_release(winner));
+        assert!(!e.session_closed(winner));
+        e.engine_stop();
+        assert!(e.session_closed(winner));
+        assert_eq!(e.session_join(winner, VISIT), 0);
+        assert_eq!(e.session_open(), 0);
+    }
+
+    #[test]
+    fn unload_retires_all_families_without_stopping_future_admission() {
+        let mut e = DocumentEngine::new();
+        let mut open = Vec::new();
+
+        for _ in 0..300 {
+            let handle = e.session_open();
+            assert!(handle >= FIRST_TOKEN);
+            assert!(e.session_ready(handle));
+            open.push(handle);
+        }
+
+        e.page_hide(true);
+        assert!(open.iter().all(|&h| e.session_is_ready(h)));
+        e.page_show();
+        e.page_hide(false);
+        let fresh = e.session_open();
+        assert!(open.iter().all(|&h| e.session_closed(h)));
+        assert!(e.session_ready(fresh));
+    }
+
+    #[test]
+    fn a_visit_can_publish_once_and_survive_zero_live_leases() {
+        let mut e = DocumentEngine::new();
+        let handle = e.session_open();
+        let old = e.session_join(handle, 1);
+        let visit = e.session_join(handle, VISIT);
+        assert!(e.session_ready(handle));
+        e.route_swap();
+        assert!(!e.session_publish(handle, old));
+        assert_eq!(e.session_refuse(handle, old), SESSION_ACTION_KEEP);
+        assert!(e.session_publish(handle, visit));
+        assert!(!e.session_publish(handle, visit));
+        assert!(e.session_release(handle));
+        assert!(!e.session_release(handle));
+        let next = e.session_join(handle, 2);
+        assert!(e.session_publish(handle, next));
     }
 }

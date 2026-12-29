@@ -26,7 +26,7 @@ import "scripts-of-folly/auto";
 The [automatic entry](../src/js/index.js) processes text, interactions and terminals. It installs Pretext and the GPU controller once.
 It observes changes to the document. Leave the original words in the DOM. A visitor must be able to read them without a GPU.
 
-The GPU entry points compile the inline WebAssembly engine on first use. You do not need to serve a separate `.wasm` file. If your site sets `script-src`, permit `'wasm-unsafe-eval'` for these entry points or use native text without GPU effects.
+The GPU entry points compile the inline WebAssembly engine on first use. You do not need to serve a separate `.wasm` file. If your site sets `script-src`, permit `'wasm-unsafe-eval'` to enable GPU effects. If the policy blocks compilation, Folly keeps the native text visible.
 
 ## Control the lifetime yourself
 

@@ -1,85 +1,113 @@
+import { PAGE_ACTION } from "../engine/abi.generated.js";
 import { engine } from "../engine/index.js";
 import { create_renderer, dispose_renderer } from "./renderer.js";
-import { create_frame_budget } from "./budget.js";
+import { create_page_budget } from "./budget.js";
 import { create_frame_loop } from "./frame_loop.js";
 import { present_batch } from "./text_frame.js";
-import { restore_snapshot } from "./snapshot.js";
+import { restore_snapshot, surfaces } from "./snapshot.js";
 
 const pages = new WeakMap();
+const DEAD_PAGE = Object.freeze({
+  lifecycle: Object.freeze({
+    dead: true, failed: true, retrying: false, renderer: null,
+    is_alive: () => false, boot: () => null,
+  }),
+  leave() {},
+});
 
 export function zone_id(zone = 0) {
-  if (!Number.isInteger(zone) || zone < 0 || zone >= 16)
-    throw new RangeError("Expected GPU zone 0–15.");
+  if (!Number.isInteger(zone) || zone < 0 || zone > 0xffffffff)
+    throw new RangeError("Expected an unsigned 32-bit GPU zone.");
 
   return zone;
 }
 
 function attach(doc, canvas) {
-  const parent = doc.body || doc.documentElement;
+  const parent = doc.body ?? doc.documentElement;
 
   for (const clone of parent?.querySelectorAll?.(".folly-gpu-canvas") ?? [])
-    if (clone !== canvas) clone.remove();
+    if (!surfaces.has(clone)) clone.remove();
 
   if (canvas && canvas.parentElement !== parent) parent?.append(canvas);
 }
 
-function create_page(document_value, { backend = "auto", open_gpu }) {
-  const e = engine(document_value);
-  const view = document_value.defaultView;
-  const clock = view.setTimeout ? view : globalThis;
-  const texts = new Set(), compositions = new Set();
-  const budget = create_frame_budget({ doc: document_value, now: () => view.performance.now() });
+async function recover(client) {
+  try {
+    await client.recover();
+  } catch (error) {
+    console.warn("[Scripts of Folly] Recovery failed.", error);
+  }
+}
 
-  let renderer = null, opening = null, timer;
+function create_page(e, document_value, { backend = "auto", open_gpu }) {
+  const { api } = e;
+  const view = document_value.defaultView ?? globalThis;
+  const clock = view.setTimeout ? view : globalThis;
+  const performance = view.performance ?? globalThis.performance;
+
+  const texts = new Set(), compositions = new Set();
+  const groups = [texts, compositions];
+  const budget = create_page_budget({ doc: document_value, now: () => performance.now() });
+
+  let renderer = null, opening = null;
+  let hold_timer = null, retry_timer = null;
+  let detached = false;
+
   const lifecycle = {
     get renderer() { return renderer; },
     get canvas() { return renderer?.canvas; },
-    get dead() { return Boolean(e.step(65)); },
-    get failed() { return Boolean(e.step(64)); },
-    get epoch() { return e.step(62); },
-    is_alive: (token) => Boolean(e.step(63, token)),
-    rearm: () => apply(e.step(60)),
-    boot() {
-      if (e.step(53) & 16) {
-        const job = { ...Promise.withResolvers(), controller: new AbortController() };
+    get dead() { return detached || e.stopped; },
+    get failed() { return detached || Boolean(api.page_failed()); },
+    get retrying() { return retry_timer !== null; },
+    get epoch() { return api.page_epoch() >>> 0; },
+    is_alive: (token) => !detached && Boolean(api.page_alive(token)),
+    rearm() {
+      if (!detached) apply(api.page_rearm());
+    },
 
-        opening = job;
-        void open(job, lifecycle.epoch);
-        return job.promise;
-      }
-      return opening?.promise ?? renderer;
+    boot() {
+      if (detached || !api.page_active()) return null;
+      if (!(api.page_begin() & PAGE_ACTION.OPEN)) return opening?.promise ?? renderer;
+
+      const job = { ...Promise.withResolvers(), controller: new AbortController() };
+      opening = job;
+      void open(job, lifecycle.epoch);
+
+      return job.promise;
     },
   };
+
   const frame = create_frame_loop({ view, document_value, texts, compositions, budget, lifecycle });
 
-  function drop(reason = new Error("The page GPU was released.")) {
+  function drop(recoverable, reason = new Error("The page GPU was released.")) {
     const job = opening, previous = renderer;
 
     opening = renderer = null;
     job?.controller.abort(reason);
     job?.resolve(null);
-    frame.stop(true);
 
-    for (const group of [texts, compositions]) {
+    for (const group of groups) {
       for (const item of group) {
-        try { item.release(reason); }
+        try { item.release(reason, recoverable); }
         catch (error) { console.error("[Scripts of Folly] GPU resource cleanup failed.", error); }
       }
     }
 
-    dispose_renderer(previous);
-    previous?.canvas.remove();
+    if (previous) {
+      surfaces.delete(previous.canvas);
+      dispose_renderer(previous);
+      previous.canvas.remove();
+    }
   }
 
   async function open(job, token) {
-    const fail = (error) => {
-      const action = e.step(55, token);
-      if (!action) return;
-
-      job.reject(error);
-      apply(action, error);
-      console.warn("[Folly] Native CSS:", error);
+    const alive = () => lifecycle.is_alive(token);
+    const on_lost = (error) => {
+      // A shared lease reports loss after its session has already retired
+      // this epoch. Only an independent host renderer needs to announce it.
+      if (alive()) e.lost(error);
     };
+
     try {
       const canvas = document_value.createElement("canvas");
       canvas.className = "folly-gpu-canvas";
@@ -88,108 +116,137 @@ function create_page(document_value, { backend = "auto", open_gpu }) {
       canvas.setAttribute("aria-hidden", "true");
 
       const next = await create_renderer(canvas, {
-        backend, budget, open: open_gpu, present: present_batch, signal: job.controller.signal,
-        is_alive: () => lifecycle.is_alive(token), on_lost: fail,
+        backend, budget, open: open_gpu, present: present_batch,
+        signal: job.controller.signal, is_alive: alive, on_lost,
       });
 
-      const action = e.step(54, token);
-      if (!(action & 32)) {
+      const action = api.page_accept(token);
+      if (!(action & PAGE_ACTION.ACCEPT)) {
         dispose_renderer(next);
         canvas.remove();
         return;
       }
 
       renderer = next;
-      renderer.canvas.dataset.follyRenderer = next.backend;
+      surfaces.add(canvas);
+      canvas.dataset.follyRenderer = next.backend;
       apply(action);
       opening = null;
       job.resolve(next);
     } catch (error) {
-      fail(error);
+      const action = api.page_fail(token);
+      if (action & PAGE_ACTION.INVALID) return;
+
+      job.reject(error);
+      apply(action, error);
+      console.warn("[Folly] Native CSS:", error);
     }
   }
 
-  function pause() {
-    frame.stop();
-    for (const text of texts) text.restore_all_targets();
-  }
   function resume() {
-    if (!e.step(69)) return;
+    if (!api.page_active()) return;
+
     frame.invalidate();
     frame.schedule();
   }
-  const visibility = () => document_value.visibilityState === "hidden" ? pause() : resume();
-  const motion_changed = () => {
+
+  function motion_changed() {
     frame.reset_motion();
     for (const text of texts) text.restore_all_targets();
     resume();
-  };
-
-  function apply(action, reason) {
-    if (action & 2) clock.clearTimeout(timer);
-
-    if (action & 1) {
-      frame.stop();
-      const hold = e.step(68);
-      timer = clock.setTimeout(() => apply(e.step(52, hold)), action >>> 16);
-    }
-    if (action & 256) {
-      const token = lifecycle.epoch;
-      timer = clock.setTimeout(() => apply(e.step(61, token)), action >>> 16);
-    }
-
-    if (action & 4) drop(reason);
-    if (action & 8) {
-      for (const off of listeners) off();
-      document_value.removeEventListener("visibilitychange", visibility);
-      frame.motion?.removeEventListener?.("change", motion_changed);
-      frame.dispose();
-      budget.dispose();
-      pages.delete(document_value);
-    }
-
-    if (action & 64) attach(document_value, renderer?.canvas);
-    if (action & 128) {
-      for (const group of [texts, compositions])
-        for (const item of group)
-          item.recover().catch((error) => console.warn("[Scripts of Folly] Recovery failed.", error));
-    }
-    if (action & 512) pause();
-    if (action & 1024) resume();
   }
 
-  const listeners = [
-    e.on("swap", () => apply(e.step(67))),
-    e.on("swapped", () => apply(e.step(56))),
-    e.on("hide", (persisted) => apply(e.step(57, +persisted))),
-    e.on("show", () => apply(e.step(58))),
-    e.on("stop", (reason) => apply(e.step(59), reason)),
-  ];
+  function timers(action) {
+    if (action & PAGE_ACTION.CLEAR_HOLD) {
+      clock.clearTimeout(hold_timer);
+      hold_timer = null;
+    }
+    if (action & PAGE_ACTION.CLEAR_RETRY) {
+      clock.clearTimeout(retry_timer);
+      retry_timer = null;
+    }
 
-  document_value.addEventListener("visibilitychange", visibility);
+    if (action & PAGE_ACTION.HOLD) {
+      frame.stop();
+      const hold = api.page_hold();
+      hold_timer = clock.setTimeout(() => apply(api.page_expire(hold)), api.page_hold_ms());
+    }
+    if (action & PAGE_ACTION.RETRY) {
+      const retry = api.page_retry_token();
+      retry_timer = clock.setTimeout(() => apply(api.page_retry(retry)), api.page_retry_ms());
+    }
+  }
+
+  function detach() {
+    detached = true;
+    pages.delete(document_value);
+
+    unsubscribe();
+    frame.motion?.removeEventListener?.("change", motion_changed);
+
+    frame.dispose();
+    budget.dispose();
+  }
+
+  function apply(action, reason, transition = false) {
+    if (!action) return;
+    timers(action);
+
+    // Document transitions have already updated the frame in Rust.
+    if (!transition && (action & PAGE_ACTION.DROP)) frame.stop(true);
+    if (action & PAGE_ACTION.DETACH) detach();
+    if (action & PAGE_ACTION.DROP) drop(Boolean(action & PAGE_ACTION.TRANSIENT), reason);
+
+    if (action & PAGE_ACTION.ATTACH) attach(document_value, renderer?.canvas);
+
+    if (action & PAGE_ACTION.RECOVER) {
+      for (const group of groups)
+        for (const item of group) void recover(item);
+    }
+
+    if (action & PAGE_ACTION.PAUSE)
+      for (const text of texts) text.restore_all_targets();
+    if (action & PAGE_ACTION.RESUME) resume();
+  }
+
+  const unsubscribe = e.on("transition", (name, value) => {
+    const reason = name === "lost" || name === "stop" ? value : undefined;
+    apply(api.page_take_actions(), reason, true);
+  });
+
   frame.motion?.addEventListener?.("change", motion_changed);
-  return { texts, compositions, frame, lifecycle, budget, e, apply };
+
+  return { texts, compositions, frame, lifecycle, budget, apply };
 }
 
 export function join_gpu_page(document_value, options, client, kind) {
-  const zone = options.zone ?? 0;
+  const e = engine(document_value);
   if (kind === "text") restore_snapshot(client.root);
+  if (e.stopped) return DEAD_PAGE;
 
   let page = pages.get(document_value);
   if (!page) {
-    page = create_page(document_value, options);
+    page = create_page(e, document_value, options);
     pages.set(document_value, page);
-    if (page.e.step(11)) page.apply(page.e.step(59) || 8);
   }
 
+  const { zone = 0 } = options;
   const clients = kind === "text" ? page.texts : page.compositions;
+  if (clients.has(client)) throw new Error("GPU client already joined this page.");
+
+  const actions = e.api.page_join(zone);
+  if (actions & PAGE_ACTION.INVALID) throw new RangeError("Too many GPU clients.");
+
+  // A visible join may recover the old clients. The new client cannot use
+  // its membership until the caller receives it below.
+  page.apply(actions);
   clients.add(client);
-  page.apply(page.e.step(50, zone));
 
   return {
     frame: page.frame, lifecycle: page.lifecycle, budget: page.budget,
     leave() {
-      if (clients.delete(client)) page.apply(page.e.step(51, zone));
+      if (clients.delete(client) && !page.lifecycle.dead)
+        page.apply(e.api.page_leave(zone));
     },
   };
 }

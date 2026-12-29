@@ -150,6 +150,7 @@ export function create_page_transition({
 } = {}) {
   const view = document_value.defaultView;
   const frames = gpu_lifecycle(document_value);
+  const visit = frames.signalFor({ persistent: true });
   const root = document_value.documentElement;
   const motion = view.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -169,7 +170,7 @@ export function create_page_transition({
   let lead = null;
 
   const resolved_mode = () => {
-    if (disposed || motion.matches) return "off";
+    if (disposed || visit.aborted || motion.matches) return "off";
     if (typeof document_value.startViewTransition !== "function") return "off";
 
     const asked = mode();
@@ -505,7 +506,7 @@ export function create_page_transition({
     }
   };
 
-  return {
+  const controller = {
     mode: resolved_mode,
 
     // Opens the host painter before the first transition, and draws one
@@ -582,6 +583,7 @@ export function create_page_transition({
       if (disposed) return;
 
       disposed = true;
+      visit.removeEventListener("abort", controller.dispose);
       interrupt();
       end_lead();
       painter?.dispose();
@@ -594,4 +596,7 @@ export function create_page_transition({
       clip_style = null;
     },
   };
+
+  if (!visit.aborted) visit.addEventListener("abort", controller.dispose, { once: true });
+  return controller;
 }

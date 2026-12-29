@@ -1,350 +1,329 @@
-// Per-item words travel with the host's weak item handles. Times and costs
-// cross the ABI as f32 bits, except the wrapping millisecond hold clock.
-const GAPS: u32 = 0;
-const FENCES: u32 = 1;
-const STAMPS: u32 = 2;
-const DRAWN: u32 = 8;
-const DOWN: u32 = 16;
-const UP: u32 = 32;
-const HEADROOM: f32 = 0.7;
+use crate::Event;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
-fn weight(level: u32) -> f32 {
-    match level {
-        0 => 1.,
-        1 => 0.5625,
-        2 => 0.25,
-        3 => 0.125,
-        4 => 0.0625,
-        _ => 0.,
+pub const BUDGET_SOURCE_GAPS: u32 = 0;
+pub const BUDGET_SOURCE_FENCES: u32 = 1;
+pub const BUDGET_SOURCE_STAMPS: u32 = 2;
+pub const BUDGET_ITEM_NONE: u32 = 4294967295;
+pub const BUDGET_ACTION_CLEAR_FRAME: u32 = 1;
+pub const BUDGET_ACTION_CLEAR_ITEMS: u32 = 2;
+
+// Render scale and fraction of frames drawn, cheapest last. A still draws
+// once on entry. The build publishes this same ladder to the renderer.
+pub const BUDGET_LEVELS: [(f32, f32); 6] = [
+    (1.0, 1.0),
+    (0.75, 1.0),
+    (0.5, 1.0),
+    (0.5, 0.5),
+    (0.5, 0.25),
+    (0.5, 0.0),
+];
+const ALL_LEVELS: u32 = (1 << BUDGET_LEVELS.len()) - 1;
+const HEADROOM: f64 = 0.7;
+
+fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+mod item;
+mod settlement;
+#[cfg(test)]
+mod tests;
+
+use item::Item;
+
+// A batch has one id and one share or duration per row. Settlement
+// returns the resulting levels in the id column.
+#[derive(Default)]
+struct Rows {
+    ids: Vec<u32>,
+    values: Vec<f32>,
+    count: usize,
+}
+
+impl Rows {
+    fn prepare(&mut self, count: usize) {
+        self.count = count;
+        self.ids.resize(count, BUDGET_ITEM_NONE);
+        self.values.resize(count, 0.0);
     }
 }
 
-fn neighbor(level: u32, mask: u32, direction: u32) -> Option<u32> {
-    let mask = mask & 63;
-    let choices = match direction {
-        DOWN => mask & (!1u32 << level),
-        UP => mask & ((1 << level) - 1),
-        _ => 0,
-    };
-
-    if choices == 0 {
-        None
-    } else if direction == DOWN {
-        Some(choices.trailing_zeros())
-    } else {
-        Some(31 - choices.leading_zeros())
-    }
-}
-
+#[derive(Default)]
 pub struct State {
+    items: BTreeMap<u32, Item>,
+    next_id: u32,
+    rows: Rows,
+    actions: u32,
     generation: u32,
     source: u32,
     rejected: bool,
     fences: bool,
+    pending_fence: bool,
     fresh: bool,
-    fence: f32,
-    drew: bool,
+    fence: Option<f32>,
+    sampled: Vec<u32>,
     sum: f64,
-    direction: u32,
-    largest: f32,
-    selected: u32,
     checked: bool,
-    page: f32,
-    total: f32,
-    now: u32,
-    since: u32,
-    item: u32,
-    mask: u32,
-    cost: f32,
-    share: f32,
 }
 
 impl State {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
+            source: BUDGET_SOURCE_GAPS,
             generation: 1,
-            source: GAPS,
-            rejected: false,
-            fences: false,
-            fresh: false,
-            fence: f32::NAN,
-            drew: false,
-            sum: 0.,
-            direction: 0,
-            largest: -1.,
-            selected: 0,
-            checked: false,
-            page: 0.,
-            total: 0.,
-            now: 0,
-            since: 0,
-            item: 0,
-            mask: 0,
-            cost: 0.,
-            share: 0.,
+            ..Self::default()
         }
+    }
+
+    // Never reuse an identity. A finalizer or a GPU readback can outlive
+    // both its backend and a subsequent lease of this document's budget.
+    fn add(&mut self, mask: u32, inherit: u32) -> u32 {
+        if mask & 1 == 0 || mask & !ALL_LEVELS != 0 || self.next_id == BUDGET_ITEM_NONE {
+            return BUDGET_ITEM_NONE;
+        }
+
+        let level = self.items.get(&inherit).map_or(0, |prior| prior.level);
+        let id = self.next_id;
+
+        self.next_id += 1;
+        self.items.insert(id, Item::new(mask, level));
+        id
     }
 
     fn reset(&mut self) {
+        self.checked = false;
+        self.sum = 0.0;
+        self.sampled.clear();
+
         self.generation = self.generation.wrapping_add(1);
-        self.sum = 0.;
-        self.fence = f32::NAN;
+
+        self.pending_fence = false;
         self.fresh = false;
-        self.drew = false;
+        self.fence = None;
 
-        self.source = if self.fences { FENCES } else { GAPS };
+        for item in self.items.values_mut() {
+            item.reset();
+        }
     }
 
-    fn adjust(&mut self, id: u32, since: u32) -> u32 {
-        let level = self.item & 7;
-        let mut demand = if id == self.selected {
-            self.direction
+    fn open(&mut self, timestamps: bool, fences: bool) {
+        self.items.clear();
+        self.rows.count = 0;
+        self.reset();
+
+        self.fences = fences;
+        self.source = if timestamps && !self.rejected {
+            BUDGET_SOURCE_STAMPS
+        } else if fences {
+            BUDGET_SOURCE_FENCES
         } else {
-            0
+            BUDGET_SOURCE_GAPS
         };
-        if self.checked && self.cost.is_finite() {
-            let part = self.page * self.share / self.total;
-            if self.cost * weight(level) > part && neighbor(level, self.mask, DOWN).is_some() {
-                demand = DOWN;
-            } else if let Some(up) = neighbor(level, self.mask, UP) {
-                if self.cost * weight(up) < part * HEADROOM {
-                    demand = UP;
-                }
-            }
-        }
-
-        self.since = since;
-        if self.item & (UP | DOWN) != demand {
-            self.since = self.now;
-        } else if self.now.wrapping_sub(since) >= if demand == DOWN { 500 } else { 3000 } {
-            if let Some(next) = neighbor(level, self.mask, demand) {
-                return next;
-            }
-        }
-        (self.item & 15) | demand
     }
 
-    fn due(item: u32, elapsed: f32, frame: f32) -> bool {
-        item & DRAWN == 0
-            || match item & 7 {
-                3 => elapsed >= frame * 1.5,
-                4 => elapsed >= frame * 3.5,
-                5 => false,
-                _ => true,
+    pub fn transition(&mut self, event: Event) {
+        self.rows.count = 0;
+        self.actions |= BUDGET_ACTION_CLEAR_FRAME;
+
+        match event {
+            Event::Lost | Event::Hide(false) | Event::Stop => {
+                self.open(false, false);
+                self.actions |= BUDGET_ACTION_CLEAR_ITEMS;
             }
+            Event::Swap
+            | Event::Swapped
+            | Event::Hide(true)
+            | Event::Show
+            | Event::Visibility(_) => {
+                self.reset();
+            }
+        }
     }
 
-    fn accept(&mut self, generation: u32, ms: f32) -> u32 {
-        if self.source != STAMPS || generation != self.generation || !ms.is_finite() || ms < 0. {
-            return 0;
+    fn failed(&mut self, source: u32) {
+        if source != self.source || source == BUDGET_SOURCE_GAPS {
+            return;
         }
 
+        if source == BUDGET_SOURCE_FENCES {
+            self.fences = false;
+        }
+
+        self.reset();
+        self.source = if self.fences {
+            BUDGET_SOURCE_FENCES
+        } else {
+            BUDGET_SOURCE_GAPS
+        };
+    }
+
+    fn sample(&mut self, id: u32, generation: u32, ms: f32) -> bool {
+        if generation != self.generation
+            || self.source != BUDGET_SOURCE_STAMPS
+            || !ms.is_finite()
+            || ms < 0.0
+        {
+            return false;
+        }
+
+        let Some(item) = self.items.get_mut(&id) else {
+            return false;
+        };
+
+        if item.sample.is_none() {
+            self.sampled.push(id);
+        }
+
+        *item.sample.get_or_insert(0.0) += ms as f64;
         self.sum += ms as f64;
-        1
+        true
     }
 
-    fn finish(&mut self, gap: f32) -> u32 {
-        self.checked = self.source == STAMPS && gap > 0.;
-        if self.checked && self.sum as f32 > gap {
+    fn finish(&mut self, gap: f64) {
+        self.checked =
+            self.source == BUDGET_SOURCE_STAMPS && positive(gap) && !self.sampled.is_empty();
+
+        if self.checked && self.sum > gap {
             self.rejected = true;
-            self.checked = false;
-            self.reset();
-            return 2; // Clear pending holds on source change.
+            self.failed(BUDGET_SOURCE_STAMPS);
+            return;
         }
 
-        self.sum = 0.;
+        for id in self.sampled.drain(..) {
+            let Some(item) = self.items.get_mut(&id) else {
+                continue;
+            };
+            let sample = item.sample.take();
+
+            if let Some(ms) = sample.filter(|_| self.checked) {
+                item.smooth(ms);
+            }
+        }
+
+        self.sum = 0.0;
         self.generation = self.generation.wrapping_add(1);
-        self.checked as u32
     }
 
-    fn measurement(&mut self, op: u32, a: u32, b: u32) -> u32 {
-        let f = f32::from_bits;
+    #[cfg(test)]
+    pub fn assert_invariants(&self) {
+        assert!(self.source <= BUDGET_SOURCE_STAMPS);
+        assert!(!self.checked || self.source == BUDGET_SOURCE_STAMPS);
+        assert!(!self.pending_fence || self.source == BUDGET_SOURCE_FENCES);
+        assert!(!self.fresh || self.fence.is_some());
+        assert!(self.fence.is_none_or(|ms| ms.is_finite() && ms >= 0.0));
+        assert!(self.sum.is_finite() && self.sum >= 0.0);
 
-        match op {
-            150 => {
-                self.fences = b != 0;
-                self.reset();
-                if a != 0 && !self.rejected {
-                    self.source = STAMPS;
-                }
-            }
-            151 => return self.source,
-            152 => return self.generation,
-            153 => return self.accept(a, f(b)),
-            154 => return self.finish(f(a)),
-
-            155 if self.source == FENCES => {
-                self.fresh = true;
-                self.fence = f(a);
-            }
-            156 if self.source == a.max(FENCES) && self.source <= STAMPS => {
-                if self.source == FENCES {
-                    self.fences = false;
-                }
-                self.reset();
-                return 1;
-            }
-            157 => return self.fence.to_bits(),
-            _ => {}
+        for item in self.items.values() {
+            item.assert_invariants();
         }
-        0
-    }
-
-    // Normalize to a full-resolution draw, then smooth checked samples.
-    fn smooth(ms: f32, scale: f32, prior: f32) -> f32 {
-        if scale <= 0. || !scale.is_finite() {
-            return prior;
-        }
-
-        let sample = ms / (scale * scale);
-        let estimate = if prior.is_finite() {
-            prior + (sample - prior) * 0.2
-        } else {
-            sample
-        };
-
-        if estimate.is_finite() {
-            estimate
-        } else {
-            prior
-        }
-    }
-
-    fn begin(&mut self, gap: f32, frame: f32, page: f32, now: u32) -> u32 {
-        self.now = now;
-        self.page = page;
-        self.total = 0.;
-        self.largest = -1.;
-        self.selected = 0;
-
-        // A pending fence must not interrupt an existing hold.
-        let waiting = self.source == FENCES && self.drew && !self.fresh && gap > 0.;
-        self.drew = false;
-        self.direction = match self.source {
-            GAPS if gap > 0. => {
-                if gap > frame * 1.25 {
-                    DOWN
-                } else {
-                    UP
-                }
-            }
-            FENCES if gap > 0. && self.fresh && self.fence > page => DOWN,
-            FENCES if gap > 0. && self.fresh && self.fence < page * HEADROOM => UP,
-            _ => 0,
-        };
-        self.fresh = false;
-        (!waiting) as u32
-    }
-
-    pub fn step(&mut self, op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
-        let f = f32::from_bits;
-
-        match op {
-            150..=157 => return self.measurement(op, a, b),
-            158 => return Self::smooth(f(a), f(b), f(c)).to_bits(),
-            159 => return self.begin(f(a), f(b), f(c), d),
-            // Load one weakly held item for ranking or adjustment.
-            160 => {
-                self.item = a;
-                self.mask = b;
-                self.share = f(c);
-                self.cost = f(d);
-            }
-            161 => {
-                self.total += self.share;
-                let level = self.item & 7;
-                if let Some(next) = neighbor(level, self.mask, self.direction) {
-                    let score = self.share * f(b) * weight(level.min(next));
-                    if score > self.largest {
-                        self.largest = score;
-                        self.selected = a;
-                    }
-                }
-            }
-            162 => return self.adjust(a, b),
-            163 => return self.since,
-            164 => {
-                return (if self.source == STAMPS {
-                    f(b) * weight(a & 7)
-                } else {
-                    f32::NAN
-                })
-                .to_bits();
-            }
-            168 => {
-                let next = self.generation.wrapping_add(1);
-                *self = Self::new();
-                self.generation = next;
-            }
-            165 => return Self::due(a, f(b), f(c)) as u32,
-            166 => {
-                self.drew = true;
-                return a | DRAWN;
-            }
-            167 => return (f(a) * f(b) / f(c)).to_bits(),
-            _ => {}
-        }
-        0
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn page_reset_forgets_rejection_but_not_readback_identity() {
-        let mut s = State::new();
-        s.step(150, 1, 0, 0, 0);
-        let old = s.generation;
-        s.step(153, old, 20f32.to_bits(), 0, 0);
-        assert_eq!(s.step(154, 10f32.to_bits(), 0, 0, 0), 2);
-        s.step(168, 0, 0, 0, 0);
-        s.step(150, 1, 0, 0, 0);
-        assert_eq!(s.source, STAMPS);
-        assert_eq!(s.step(153, old, 20f32.to_bits(), 0, 0), 0);
-    }
-
-    #[test]
-    fn stale_batches_cannot_poison_a_later_gap() {
-        let mut s = State::new();
-        s.step(150, 1, 1, 0, 0);
-        let old = s.generation;
-        s.step(154, 0, 0, 0, 0);
-        assert_eq!(s.step(153, old, 50f32.to_bits(), 0, 0), 0);
-        assert_eq!(s.step(154, 1f32.to_bits(), 0, 0, 0), 1);
-        for _ in 0..2 {
-            s.step(153, s.generation, 9f32.to_bits(), 0, 0);
+engine_api! {
+    fn budget_open(&mut self, timestamps: bool, fences: bool) -> () {
+        if !self.stopped {
+            self.budget.open(timestamps, fences);
         }
-        assert_eq!(s.step(154, 16f32.to_bits(), 0, 0, 0), 2);
-        assert_eq!(s.source, FENCES);
-        s.step(150, 1, 0, 0, 0);
-        assert_eq!(s.source, GAPS);
+    }
+    fn budget_dispose(&mut self) -> () {
+        if !self.stopped {
+            self.budget.open(false, false);
+            self.budget.rejected = false;
+        }
+    }
+    fn budget_take_actions(&mut self) -> u32 {
+        core::mem::take(&mut self.budget.actions)
+    }
+    fn budget_source(&mut self) -> u32 { self.budget.source }
+    fn budget_generation(&mut self) -> u32 { self.budget.generation }
+    fn budget_failed(&mut self, source: u32) -> () {
+        self.budget.failed(source);
+    }
+    fn budget_fence(&mut self, ms: f32) -> () {
+        if self.budget.source == BUDGET_SOURCE_FENCES && ms.is_finite() && ms >= 0.0 {
+            self.budget.pending_fence = false;
+            self.budget.fence = Some(ms);
+            self.budget.fresh = true;
+        }
+    }
+    fn budget_fence_cost(&mut self) -> f32 { self.budget.fence.unwrap_or(f32::NAN) }
+    fn budget_add(&mut self, mask: u32, inherit: u32) -> u32 {
+        if self.stopped { BUDGET_ITEM_NONE } else { self.budget.add(mask, inherit) }
+    }
+    fn budget_remove(&mut self, id: u32) -> bool {
+        self.budget.items.remove(&id).is_some()
+    }
+    fn budget_level(&mut self, id: u32) -> u32 {
+        self.budget.items.get(&id).map_or(BUDGET_ITEM_NONE, |item| item.level)
+    }
+    fn budget_cost(&mut self, id: u32) -> f32 {
+        if self.budget.source != BUDGET_SOURCE_STAMPS {
+            return f32::NAN;
+        }
+
+        self.budget.items.get(&id).and_then(Item::cost).unwrap_or(f32::NAN)
+    }
+    fn budget_drawn(&mut self, id: u32, now: f64, frame: f64, pixels: f32, scale: f32) -> bool {
+        let Some(item) = self.budget.items.get_mut(&id) else { return false };
+        if !now.is_finite() || now < 0.0 || !positive(frame) {
+            return false;
+        }
+        item.drawn(now, frame, pixels, scale);
+        if self.budget.source == BUDGET_SOURCE_FENCES {
+            self.budget.pending_fence = true;
+        }
+        true
+    }
+    fn budget_due(&mut self, id: u32, now: f64) -> bool {
+        self.budget.items.get(&id).is_some_and(|item| item.due(now))
+    }
+    fn budget_inputs(&mut self, count: u32) -> u32 {
+        if self.stopped { return 0; }
+        self.budget.rows.prepare(count as usize);
+        self.budget.rows.ids.as_mut_ptr() as u32
+    }
+    fn budget_values(&mut self) -> u32 {
+        self.budget.rows.values.as_mut_ptr() as u32
+    }
+    fn budget_samples(&mut self, generation: u32) -> () {
+        let count = core::mem::take(&mut self.budget.rows.count);
+        for index in 0..count {
+            let id = self.budget.rows.ids[index];
+            let ms = self.budget.rows.values[index];
+            self.budget.sample(id, generation, ms);
+        }
+    }
+    fn budget_finish(&mut self, gap: f64) -> () {
+        if !self.stopped {
+            self.budget.finish(gap);
+        }
+    }
+    fn budget_settle(&mut self, now: f64, frame: f64, gap: f64, share: f32) -> () {
+        if !self.stopped {
+            self.budget.settle(now, frame, gap, share);
+        }
+    }
+}
+
+// Native trials can feed individual rows without exporting host pointers.
+#[cfg(test)]
+impl crate::DocumentEngine {
+    pub(crate) fn budget_include(&mut self, id: u32, share: f32) -> bool {
+        if !self.budget.items.contains_key(&id) {
+            return false;
+        }
+
+        let rows = &mut self.budget.rows;
+        let index = rows.count;
+        rows.prepare(index + 1);
+        rows.ids[index] = id;
+        rows.values[index] = share;
+        true
     }
 
-    #[test]
-    fn checked_cost_survives_bad_scale_and_smooths() {
-        let mut s = State::new();
-        let cost = s.step(158, 3f32.to_bits(), 0.5f32.to_bits(), f32::NAN.to_bits(), 0);
-        assert_eq!(s.step(158, 0, f32::NAN.to_bits(), cost, 0), cost);
-        assert_eq!(
-            s.step(158, 2f32.to_bits(), 1f32.to_bits(), cost, 0),
-            10f32.to_bits()
-        );
-    }
-
-    #[test]
-    fn custom_ladder_holds_across_clock_wrap() {
-        let mut s = State::new();
-        s.mask = 33;
-        s.direction = DOWN;
-        s.selected = 1;
-        s.now = u32::MAX - 99;
-        s.item = s.adjust(1, 0);
-        s.now = 399;
-        assert_eq!(s.adjust(1, s.since), DOWN);
-        s.now = 400;
-        assert_eq!(s.adjust(1, s.since), 5);
-        assert_eq!(neighbor(5, 33, UP), Some(0));
+    pub(crate) fn budget_sample(&mut self, id: u32, generation: u32, ms: f32) -> bool {
+        self.budget.sample(id, generation, ms)
     }
 }

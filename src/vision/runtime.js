@@ -53,6 +53,9 @@ export const create_gpu_effect_runtime = async ({
   dpr_cap = 2,
 }) => {
   const frames = gpu_lifecycle(canvas.ownerDocument);
+  signal = frames.signalFor({ persistent: true, signal });
+  if (signal.aborted) return null;
+
   let renderer = null;
   let handle = null;
   let current_image = image;
@@ -293,6 +296,8 @@ export const create_gpu_effect_runtime = async ({
   state.size = initialized.size;
 
   try {
+    signal.addEventListener("abort", dispose, { once: true });
+    listener_cleanups.push(() => signal.removeEventListener("abort", dispose));
     observe_effect_size(canvas, state, listener_cleanups, handle_resize);
     observe_effect_visibility(owner, state, listener_cleanups, update_activity);
 

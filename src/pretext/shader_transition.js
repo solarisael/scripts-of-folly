@@ -48,7 +48,7 @@ async function draw_warm_frame(doc, renderer) {
   }
 }
 
-async function open_stage(doc, backend, open_gpu) {
+async function open_stage(doc, backend, open_gpu, signal) {
   const stage = { renderer: null, canvas: null, loss: null, busy: false };
 
   const first_canvas = doc.createElement("canvas");
@@ -60,6 +60,7 @@ async function open_stage(doc, backend, open_gpu) {
   const renderer = await create_renderer(first_canvas, {
     backend,
     open: open_gpu,
+    signal,
     on_lost: (error) => {
       stage.loss = error;
     },
@@ -96,6 +97,7 @@ function close_stage(doc) {
 
   if (!stage) return;
 
+  gpu_lifecycle(doc).signalFor({ persistent: true }).removeEventListener("abort", stage.close);
   dispose_renderer(stage.renderer);
   stage.canvas.remove();
 }
@@ -112,10 +114,21 @@ export function warm_shader_transitions(
 
   if (known) return known.opening;
 
+  const visit = gpu_lifecycle(doc).signalFor({ persistent: true });
+  if (visit.aborted) return Promise.resolve(false);
+
   const entry = { stage: null, opening: null };
-  entry.opening = open_stage(doc, backend, open_gpu).then(
+  entry.opening = open_stage(doc, backend, open_gpu, visit).then(
     (stage) => {
       entry.stage = stage;
+
+      if (visit.aborted) {
+        close_stage(doc);
+        return false;
+      }
+
+      stage.close = () => close_stage(doc);
+      visit.addEventListener("abort", stage.close, { once: true });
 
       return true;
     },
@@ -143,6 +156,9 @@ export function create_shader_transition(
   const doc = root.ownerDocument;
   const view = doc.defaultView;
   const frames = gpu_lifecycle(doc);
+  signal = frames.signalFor({ persistent: true, signal });
+  if (signal.aborted) return null;
+
   const stage = stages.get(doc)?.stage;
 
   // enough: one shader transition for each document at a time, because one

@@ -159,6 +159,79 @@ test("async validation reaches only the issuing lease; a real loss closes all ac
   gpu_lifecycle(doc).stop();
 });
 
+test("native loss rejection blocks reentry until recovery; swap and stop disarm the view timer", async () => {
+  const timers = new Set();
+  const doc = { defaultView: {
+    scheduler: { postTask: (run) => Promise.resolve().then(run) },
+    setTimeout(callback) {
+      timers.add(callback);
+
+      return callback;
+    },
+    clearTimeout: (callback) => timers.delete(callback),
+  } };
+
+  const owner = gpu_lifecycle(doc);
+  const devices = [];
+  const closed = [];
+  const open = () => shared_gpu(doc, () => {
+    const loss = Promise.withResolvers();
+    devices.push(loss);
+
+    return {
+      kind: "webgpu", api: {},
+      gpu: { gpu: { lost: loss.promise }, dispose: () => closed.push(loss) },
+    };
+  });
+
+  const first = await open();
+  const reason = new Error("device unavailable");
+  devices[0].reject(reason);
+  expect(await first.gpu.lost).toBe(reason);
+  const [late] = timers;
+  expect(timers.size).toBe(1);
+  const second = await owner.swap(open);
+  expect(timers.size).toBe(0);
+
+  devices[1].resolve(reason);
+  await second.gpu.lost;
+  late();
+  await expect(open()).rejects.toThrow(/recovering/);
+
+  const [recover] = timers;
+  timers.delete(recover);
+  recover();
+  const third = await open();
+
+  devices[2].reject(reason);
+  await third.gpu.lost;
+  expect(timers.size).toBe(1);
+  owner.stop();
+  expect(timers.size).toBe(0);
+  expect(closed).toEqual(devices);
+});
+
+test("only a nonpersisted pagehide retires a shared device and allows a fresh join", async () => {
+  const view = new EventTarget();
+  const doc = { defaultView: view };
+  const first = physical();
+  const second = physical();
+  const lease = await shared_gpu(doc, first.start);
+
+  view.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+  expect(first.count()).toEqual([1, 0]);
+  view.dispatchEvent(new Event("pageshow"));
+
+  view.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: false }));
+  expect(first.count()).toEqual([1, 1]);
+  expect(lease.gpu.disposed).toBe(true);
+
+  const fresh = await shared_gpu(doc, second.start);
+  expect(fresh.gpu.disposed).toBe(false);
+  gpu_lifecycle(doc).stop();
+  expect(second.count()).toEqual([1, 1]);
+});
+
 test("overlapping page submissions claim only their own validation, even after a throw", async () => {
   const doc = {};
   const device = physical();

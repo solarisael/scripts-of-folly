@@ -1,20 +1,11 @@
-// Frame budget for one page. Active text effects and compositions share
-// each frame on the GPU. Each item gets a part of that time in
-// proportion to its share. An effect that costs more than its part steps
-// down: first a lower render scale, then a lower frame rate, then a still.
-// It steps up again when the next level up fits well inside its part.
-//
-// Timestamps measure individual passes. A fence measures the submission as
-// a whole. Neither a fence nor a missed frame identifies an individual pass.
-
+// Active text effects and compositions share the GPU's frame time. Rust
+// owns the adaptive ladder, timing, and item table. The host binds JS object
+// identities to the table and exposes the last frame to the reader.
+import { BUDGET_ACTION, BUDGET_LEVELS, BUDGET_SOURCE } from "../engine/abi.generated.js";
 import { engine } from "../engine/index.js";
+import { budget_items } from "./budget_items.js";
 
-// The part of each frame that all text effects together may use.
 export const TEXT_FRAME_SHARE = 0.5;
-
-// The share of each effect, relative to 1. Expensive effects (many noise
-// octaves or blur taps) get a larger share. A stacked effect adds the shares
-// of its layers.
 export const EFFECT_SHARES = Object.freeze({
   aura: 2,
   veil: 2,
@@ -24,26 +15,17 @@ export const EFFECT_SHARES = Object.freeze({
   sigil_pulse: 1.2,
 });
 const DEFAULT_SHARE = 1;
+export const LEVELS = BUDGET_LEVELS;
 
-// The levels, cheapest last: render scale, and the fraction of frames drawn.
-// A rate of 0 is a still: the effect draws once and keeps that picture.
-export const LEVELS = Object.freeze([
-  { scale: 1, rate: 1 },
-  { scale: 0.75, rate: 1 },
-  { scale: 0.5, rate: 1 },
-  { scale: 0.5, rate: 1 / 2 },
-  { scale: 0.5, rate: 1 / 4 },
-  { scale: 0.5, rate: 0 },
-]);
-
-// Numbers are indices into the public ladder; a client can skip any step
-// except full quality. Copy the declaration once, outside the frame loop.
+// A client can skip any step except full quality.
 export function accepted_levels(levels) {
   if (levels === undefined) return undefined;
   const accepted = Array.isArray(levels) ? [...levels] : [];
+
   if (accepted[0] !== 0 || !accepted.every((n, i) =>
     Number.isInteger(n) && n < LEVELS.length && (i === 0 || n > accepted[i - 1])))
-    throw new RangeError("Budget levels must increase from 0 through at most 5.");
+    throw new RangeError(`Budget levels must increase from 0 through at most ${LEVELS.length - 1}.`);
+
   return Object.freeze(accepted);
 }
 
@@ -52,194 +34,188 @@ export const effect_share = (names = [], shares = EFFECT_SHARES) =>
     ? names.reduce((sum, name) => sum + (shares[name] ?? DEFAULT_SHARE), 0)
     : DEFAULT_SHARE;
 
-const floats = new Float32Array(1);
-const words = new Uint32Array(floats.buffer);
-function bits(value) {
-  floats[0] = value;
-  return words[0];
-}
+const sources = {
+  [BUDGET_SOURCE.GAPS]: "frame_gaps",
+  [BUDGET_SOURCE.FENCES]: "fences",
+  [BUDGET_SOURCE.STAMPS]: "timestamps",
+};
+const milliseconds = (value) => Number.isFinite(value) ? Math.round(value * 1e6) / 1e6 : null;
 
-function milliseconds(word) {
-  words[0] = word;
-  return Number.isFinite(floats[0]) ? Math.round(floats[0] * 1e6) / 1e6 : null;
-}
+function settings({ frame_share = TEXT_FRAME_SHARE, shares = EFFECT_SHARES } = {}) {
+  const weights = { ...shares };
+  const share_of = (item) => item.share ?? effect_share(item.names, weights);
 
-const sources = ["frame_gaps", "fences", "timestamps"];
+  function tune({ frame_share: next, shares: updates } = {}) {
+    if (Number.isFinite(next) && next > 0) frame_share = Math.min(1, next);
 
-export function create_frame_budget({
-  doc,
-  now = () => performance.now(),
-  frame_share = TEXT_FRAME_SHARE,
-  shares = EFFECT_SHARES,
-} = {}) {
-  let states = new WeakMap();
-  let text_by_target = new WeakMap();
-  const tuning = { frame_share, shares: { ...shares } };
-  let last = { items: [], frame_ms: 0 };
-  const e = engine(doc);
-  if (doc) e.step(168);
-  const spans = new Map();
-  const share_of = (item) => item.share ?? effect_share(item.names, tuning.shares);
-
-  function state_of(item) {
-    let state = states.get(item);
-    if (state) return state;
-
-    const names = item.kind === "text" ? item.names : undefined;
-    const prior = names && text_by_target.get(item.target);
-    const same = prior && names.length === prior.names.length &&
-      names.every((name, i) => name === prior.names[i]);
-
-    state = {
-      names, flags: same ? prior.flags & 7 : 0, since: 0, cost: bits(NaN),
-      mask: item.levels?.reduce((mask, level) => mask | (1 << level), 0) ?? 63,
-      pixels: 1, scale: NaN, time: 0, frame: 0,
-    };
-
-    states.set(item, state);
-    if (names) text_by_target.set(item.target, state);
-    return state;
-  }
-
-  function clear_holds() {
-    for (const item of last.items) state_of(item).flags &= 15;
-  }
-
-  function timing_failed(source) {
-    if (!e.step(156, source)) return;
-    spans.clear();
-    clear_holds();
-  }
-
-  function finish_timestamps(gap) {
-    const action = e.step(154, bits(gap));
-    if (action === 2) clear_holds();
-
-    if (action === 1) {
-      for (const item of last.items) {
-        const ms = spans.get(item.handle?.span_name);
-        if (ms === undefined) continue;
-        const state = state_of(item);
-        state.cost = e.step(158, bits(ms), bits(state.scale), state.cost);
-      }
+    for (const [name, share] of Object.entries(updates ?? {})) {
+      if (Number.isFinite(share) && share > 0) weights[name] = share;
     }
-    spans.clear();
   }
 
-  function load(item) {
-    const state = state_of(item);
-    e.step(160, state.flags, state.mask, bits(share_of(item)), state.cost);
-    return state;
+  function report(source = null, fence_ms = null, frame_ms = 0, effects = []) {
+    return {
+      source, fence_ms, frame_share, shares: { ...weights },
+      default_share: DEFAULT_SHARE, levels: LEVELS,
+      frame_ms, page_ms: frame_ms * frame_share, effects,
+    };
+  }
+
+  return { share_of, tune, report, get frame_share() { return frame_share; } };
+}
+
+export function native_budget(options) {
+  const { tune, report } = settings(options);
+  return { tune, report: () => report() };
+}
+
+// A blocked WASM module means no presentation, not a second JS policy.
+function unavailable_budget(options) {
+  const unavailable = () => false;
+
+  return {
+    ...native_budget(options), source: null, generation: null,
+    level_of: () => LEVELS[0], due: unavailable, drawn: unavailable,
+
+    backend_opened: unavailable, settle: unavailable, dispose: unavailable,
+    timestamp_batch: unavailable, timestamp_failed: unavailable,
+    finish_timestamps: unavailable, fence_failed: unavailable, fence_sample: unavailable,
+  };
+}
+
+// Only the page owner may borrow the document's adaptive state. Supplying
+// a document to a public budget selects its clock, not its GPU session.
+export function create_frame_budget(options = {}) {
+  return bind_budget(engine(), options);
+}
+
+export function create_page_budget(options) {
+  return bind_budget(engine(options.doc), options);
+}
+
+function bind_budget(e, options) {
+  if (e.stopped) return unavailable_budget(options);
+
+  const { api } = e;
+  const view = options.doc?.defaultView ?? globalThis;
+  const clock = view.performance ?? globalThis.performance;
+  const now = options.now ?? (() => clock.now());
+
+  const tuning = settings(options);
+  const table = budget_items(e);
+
+  let items = [];
+  let frame_ms = 0;
+
+  let source;
+  let generation;
+  let disposed = false;
+
+  // One source and generation per submission, even for many timestamp passes.
+  function refresh() {
+    generation = api.budget_generation() >>> 0;
+    source = sources[api.budget_source()];
+    table.clear_spans();
+  }
+
+  function clear_frame() {
+    items = [];
+    frame_ms = 0;
+    refresh();
+  }
+
+  function transition() {
+    const actions = api.budget_take_actions();
+
+    if (actions & BUDGET_ACTION.CLEAR_ITEMS) table.clear_items();
+    if (actions & BUDGET_ACTION.CLEAR_FRAME) clear_frame();
+    if (e.stopped) disposed = true;
+  }
+
+  const unsubscribe = e.on("transition", transition);
+  transition();
+  if (generation === undefined) refresh();
+
+  function timing_failed(kind) {
+    if (disposed) return;
+    api.budget_failed(kind);
+    refresh();
+  }
+
+  function timestamp_batch(batch, stamp = generation) {
+    if (disposed || source !== "timestamps" || stamp !== generation) return;
+
+    table.samples(items, batch, stamp);
+  }
+
+  function settle(active, frame, gap = null) {
+    if (disposed) return;
+
+    table.settle(active, now(), frame, gap, tuning);
+    frame_ms = frame;
+    items = active;
+    refresh();
+  }
+
+  function report() {
+    if (disposed) return tuning.report();
+    const result = tuning.report(source, milliseconds(api.budget_fence_cost()), frame_ms);
+    let total = 0;
+
+    for (const item of items) {
+      const { id, level } = table.get(item);
+      const share = tuning.share_of(item);
+      total += share;
+      result.effects.push({
+        target: item.target, names: [...(item.names ?? [])], share, level,
+        cost_ms: milliseconds(api.budget_cost(id)),
+      });
+    }
+
+    for (const effect of result.effects) {
+      effect.budget_ms = total > 0 ? result.page_ms * (effect.share / total) : 0;
+    }
+    return result;
   }
 
   return {
-    finish_timestamps,
-    dispose() {
-      spans.clear();
-      last = { items: [], frame_ms: 0 };
-      e.step(168);
-    },
-    get source() { return sources[e.step(151)]; },
-    get generation() { return e.step(152); },
-
+    get source() { return disposed ? null : source; },
+    get generation() { return generation; },
+    tune: tuning.tune,
+    report, settle, timestamp_batch,
     backend_opened({ timestamps, fences }) {
-      states = new WeakMap();
-      text_by_target = new WeakMap();
-      last = { items: [], frame_ms: 0 };
+      if (disposed) return;
 
-      spans.clear();
-      e.step(150, +timestamps, +fences);
+      api.budget_open(Boolean(timestamps), Boolean(fences));
+      table.clear_items();
+      clear_frame();
     },
-
-    timestamp_failed() { timing_failed(2); },
-    fence_failed() { timing_failed(1); },
-
-    fence_sample(ms) { e.step(155, bits(ms)); },
-
-    timestamp_batch(batch, generation = e.step(152)) {
-      for (const [name, ms] of Object.entries(batch)) {
-        if (!e.step(153, generation, bits(ms))) continue;
-        const slash = name.indexOf("/");
-        const key = slash < 0 ? name : name.slice(0, slash);
-        spans.set(key, (spans.get(key) ?? 0) + ms);
-      }
+    timestamp_failed() { timing_failed(BUDGET_SOURCE.STAMPS); },
+    fence_failed() { timing_failed(BUDGET_SOURCE.FENCES); },
+    fence_sample(ms) {
+      if (!disposed) api.budget_fence(ms);
     },
-
-    level_of: (item) => LEVELS[state_of(item).flags & 7],
-
-    // Sets the part of each frame for all text effects (0 to 1), and the
-    // share of named effects. A share of an unnamed effect stays as it is.
-    tune({ frame_share: next_frame_share, shares: next_shares } = {}) {
-      if (Number.isFinite(next_frame_share) && next_frame_share > 0)
-        tuning.frame_share = Math.min(1, next_frame_share);
-      for (const [name, share] of Object.entries(next_shares ?? {})) {
-        if (Number.isFinite(share) && share > 0) tuning.shares[name] = share;
-      }
+    finish_timestamps(gap) {
+      if (disposed) return;
+      api.budget_finish(gap);
+      refresh();
     },
-
-    // The tuning in use, and each effect of the last settle: its names,
-    // level, checked per-pass cost (if available), and share of the frame.
-    report() {
-      const page_ms = last.frame_ms * tuning.frame_share;
-      let total_share = 0;
-      for (const item of last.items) total_share += share_of(item);
-      return {
-        source: sources[e.step(151)],
-        fence_ms: milliseconds(e.step(157)),
-        frame_share: tuning.frame_share,
-        shares: { ...tuning.shares },
-        default_share: DEFAULT_SHARE,
-        levels: LEVELS,
-        frame_ms: last.frame_ms,
-        page_ms,
-        effects: last.items.map((item) => {
-          const state = state_of(item);
-          const share = share_of(item);
-          return {
-            target: item.target,
-            names: [...(item.names ?? [])],
-            share,
-            budget_ms: total_share ? (page_ms * share) / total_share : 0,
-            level: state.flags & 7,
-            cost_ms: milliseconds(e.step(164, state.flags, state.cost)),
-          };
-        }),
-      };
+    level_of(item) {
+      return disposed ? LEVELS[0] : LEVELS[table.get(item).level];
     },
-
-    // True when the effect should draw on this frame. At full rate the
-    // runtime's own frame pacing decides, so the budget never gates it.
     due(item, frame_time) {
-      const state = state_of(item);
-      return Boolean(e.step(165, state.flags, bits(frame_time - state.time), bits(state.frame)));
+      return !disposed && Boolean(api.budget_due(table.get(item).id, frame_time));
     },
-
-    drawn(item, frame_time, frame_ms, pixels, scale) {
-      const state = state_of(item);
-      state.flags = e.step(166, state.flags);
-      if (pixels !== state.pixels) state.cost = e.step(167, state.cost, bits(pixels), bits(state.pixels));
-
-      state.pixels = pixels;
-      state.scale = scale;
-      state.time = frame_time;
-      state.frame = frame_ms;
+    drawn(item, frame_time, frame, pixels, scale) {
+      return !disposed && table.drawn(item, frame_time, frame, pixels, scale);
     },
+    dispose() {
+      unsubscribe();
+      if (disposed) return;
 
-    settle(items, frame_ms, gap = null) {
-      finish_timestamps(gap);
-      last = { items, frame_ms };
-
-      if (!e.step(159, bits(gap), bits(frame_ms), bits(frame_ms * tuning.frame_share), now())) return;
-
-      let id = 0;
-      for (const item of items) e.step(161, ++id, bits(load(item).pixels));
-
-      id = 0;
-      for (const item of items) {
-        const state = load(item);
-        state.flags = e.step(162, ++id, state.since);
-        state.since = e.step(163);
-      }
+      disposed = true;
+      api.budget_dispose();
+      clear_frame();
     },
   };
 }

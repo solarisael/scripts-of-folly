@@ -134,6 +134,25 @@ test("Terminal keeps native styling until first settlement", async () => {
   });
 });
 
+test("stopping the document releases a terminal with a queued frame", async () => {
+  await with_terminal(async ({ host, mount, visible, draw }) => {
+    let draws = 0, releases = 0;
+    mount(async () => ({
+      rune_count: 1,
+      render() { draws++; },
+      dispose() { releases++; },
+    }));
+    visible(true);
+    await Promise.resolve();
+    gpu_lifecycle(host.ownerDocument).stop();
+    draw();
+
+    expect(releases).toBe(1);
+    expect(draws).toBe(0);
+    expect(host.dataset.follyTerminalRenderer).toBe("static");
+  });
+});
+
 test("a disconnected terminal withdraws a queued device request before acquisition", async () => {
   await with_terminal(async ({ host, mount, visible }) => {
     const lifecycle = gpu_lifecycle(host.ownerDocument);

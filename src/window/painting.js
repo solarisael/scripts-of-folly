@@ -20,27 +20,15 @@ function create_canvas(host) {
   return canvas;
 }
 
-// One opening of a window: its canvas, its scene and its clock. It resolves
-// after the first picture is on the canvas. `stay` throws when the window no
-// longer needs it, `signal` takes the canvas away at once, even while a request
-// hangs, and `fail` hears every later failure.
-export async function open_painting({
-  host, panel, definition, pictures, uniforms, open_gpu, visible, stay, fail, signal,
-}) {
-  const doc = host.ownerDocument;
-  const reduced_motion = doc.defaultView.matchMedia("(prefers-reduced-motion: reduce)");
-  const [files] = await Promise.all([load_pictures(doc, pictures), doc.fonts.ready]);
-  stay();
+function create_clock({ host, panel, definition, uniforms, visible }, request) {
+  const view = host.ownerDocument.defaultView ?? globalThis;
+  const reduced_motion = view.matchMedia?.("(prefers-reduced-motion: reduce)");
 
-  const canvas = create_canvas(host);
-  signal.addEventListener("abort", () => canvas.remove(), { once: true });
-  let compositor = null, render = null, layers = null;
   let motion = NO_MOTION;
-  let drawn = {};
   let restyled = false;
   let moving = true, resting = false;
+
   let last = null, seconds = 0;
-  let disposed = false;
 
   const wants_frame = () => {
     const wanted = moving && visible();
@@ -52,12 +40,13 @@ export async function open_painting({
   const wake = () => {
     moving = true;
 
-    if (!resting || disposed) return;
+    if (!resting) return;
 
     // A rest is not a long frame. A window that still moves keeps its clock.
     resting = false;
     last = null;
-    void render(false);
+
+    request();
   };
 
   // Every layer of one frame gets the same time. The first one advances.
@@ -72,71 +61,102 @@ export async function open_painting({
       Object.assign(uniforms, read_appearance(host, panel, definition.name));
     }
 
-    const still = reduced_motion.matches;
+    const still = reduced_motion?.matches;
+
     seconds = still ? 0 : seconds + step;
     uniforms.time = seconds;
     moving = !still && (motion.step(step) || !definition.still);
   };
+
+  return {
+    wake, advance, wants_frame,
+
+    attach(canvas) {
+      Object.assign(uniforms, read_appearance(host, panel, definition.name));
+      motion = definition.motion?.(canvas, uniforms, wake) ?? NO_MOTION;
+    },
+
+    restyle() {
+      restyled = true;
+      wake();
+    },
+
+    resume() {
+      last = null;
+      restyled = true;
+    },
+
+    refresh() {
+      restyled = true;
+      moving = true;
+      request();
+    },
+
+    dispose: () => motion.dispose(),
+  };
+}
+
+function compose(scene, canvas, options, clock, release, recover) {
+  const { definition, signal, open_gpu } = options;
+
+  return scene.compose(canvas, {
+    signal, open_gpu,
+    max_pixels: definition.max_pixels,
+    levels: definition.levels,
+    share: definition.share,
+
+    wants_frame: clock.wants_frame,
+    on_release: release,
+    on_recover: recover,
+  });
+}
+
+// One canvas and clock per opening. Each replacement device must present
+// a fresh frame before the window can hide its native ink again.
+export async function open_painting(options) {
+  const { host, definition, pictures, uniforms, stay, fail, signal, token, present } = options;
+  const doc = host.ownerDocument;
+  const [files] = await Promise.all([load_pictures(doc, pictures), doc.fonts?.ready]);
+
+  if (!stay()) return;
+
+  const canvas = create_canvas(host);
+  const clock = create_clock(options, () => render?.(false));
+
+  let compositor = null, render = null, layers = null;
+  let drawn = {};
+  let disposed = false;
 
   const fit = () => {
     Object.assign(uniforms, measure_window(host, canvas));
     drawn = draw_pictures(pictures, host, uniforms);
   };
 
-  const dispose = () => {
+  function drop_queue() {
+    render?.dispose();
+    render = null;
+  }
+
+  function dispose() {
     if (disposed) return;
 
     disposed = true;
-    render?.dispose();
-    motion.dispose();
+    signal.removeEventListener("abort", dispose);
+    drop_queue();
 
     try {
-      compositor?.dispose();
+      clock.dispose();
     } finally {
+      surfaces.delete(canvas);
       canvas.remove();
+      compositor?.dispose();
     }
-  };
-
-  try {
-    const scene = scene_for(doc);
-    compositor = await scene.compose(canvas, {
-      signal, open_gpu,
-      max_pixels: definition.max_pixels,
-      levels: definition.levels,
-      share: definition.share,
-      wants_frame,
-      on_release: fail,
-    });
-    stay();
-
-    Object.assign(uniforms, read_appearance(host, panel, definition.name));
-    // Motion can give its uniforms a first value. What Folly measures wins.
-    motion = definition.motion?.(canvas, uniforms, wake) ?? NO_MOTION;
-    fit();
-    layers = add_layers(compositor, scene.layer(host), {
-      definition, files, uniforms, advance, drawn: () => drawn,
-    });
-
-    const draw = () => compositor.render({
-      width: uniforms.resolution[0],
-      height: uniforms.resolution[1],
-    });
-    render = create_render_queue(draw, { report() {}, on_error: fail });
-    await draw();
-    stay();
-  } catch (error) {
-    dispose();
-    throw error;
   }
 
-  return {
-    wake,
+  const painting = {
+    wake: clock.wake,
+    restyle: clock.restyle,
     dispose,
-
-    restyle() {
-      restyled = true;
-      wake();
-    },
 
     fits() {
       const { resolution, pixel_ratio } = measure_window(host, canvas);
@@ -147,11 +167,70 @@ export async function open_painting({
 
     refit() {
       fit();
+      if (!render) return;
+
       layers.refit();
-      restyled = true;
-      moving = true;
-      // The compositor keeps the size of the last request.
-      void render(false);
+      clock.refresh();
     },
   };
+
+  function start() {
+    // A recovery during compose resolves with the new device. The initial
+    // setup below will request its first frame once the layers exist.
+    if (!layers || disposed) return;
+
+    const generation = token();
+    const draw = () => compositor.render({
+      width: uniforms.resolution[0],
+      height: uniforms.resolution[1],
+    });
+
+    const queue = create_render_queue(draw, {
+      report() {
+        if (generation === token() && stay()) present(painting, generation);
+      },
+
+      on_error(error) {
+        if (render === queue && generation === token()) fail(error);
+      },
+    });
+
+    render = queue;
+    void queue();
+  }
+
+  function release(error, recoverable) {
+    drop_queue();
+    if (!recoverable) fail(error);
+  }
+
+  function recover() {
+    clock.resume();
+    start();
+  }
+
+  signal.addEventListener("abort", dispose, { once: true });
+
+  try {
+    const scene = scene_for(doc);
+
+    compositor = await compose(scene, canvas, options, clock, release, recover);
+
+    if (!stay()) {
+      dispose();
+      return;
+    }
+
+    // Motion can give its uniforms a first value. What Folly measures wins.
+    clock.attach(canvas);
+    fit();
+
+    layers = add_layers(compositor, scene.layer(host), {
+      definition, files, uniforms, advance: clock.advance, drawn: () => drawn,
+    });
+    start();
+  } catch (error) {
+    dispose();
+    throw error;
+  }
 }

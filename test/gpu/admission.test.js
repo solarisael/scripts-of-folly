@@ -1,5 +1,35 @@
 import { expect, test } from "bun:test";
+import { engine } from "../../src/engine/index.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
+
+test("blocked Wasm leaves navigation functional without admitting graphics", () => {
+  // Compilation is cached by the module. Exercise first import in isolation
+  // so neither the CSP denial nor a successful compile leaks between tests.
+  const script = `
+    import assert from "node:assert/strict";
+    const blocked = new WebAssembly.CompileError("CSP blocked Wasm");
+    WebAssembly.Module = class { constructor() { throw blocked; } };
+    const { gpu_lifecycle } = await import("../../src/gpu/admission.js");
+    const { open_gpu } = await import("../../src/gpu/open_gpu.js");
+    const doc = {};
+    const owner = gpu_lifecycle(doc);
+    const calls = [];
+    const open = owner.open(() => calls.push("device"));
+    const shared = open_gpu("auto", { document: doc });
+
+    assert.ok(owner.failure);
+    await Promise.all([open, shared].map(request =>
+      assert.rejects(request, error => error === owner.failure)
+    ));
+    assert.equal(owner.requestFrame(() => calls.push("draw")), 0);
+    owner.swap(() => calls.push("content"));
+    owner.retire(() => calls.push("cleanup"));
+    assert.deepEqual(calls, ["content", "cleanup"]);
+  `;
+  const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: import.meta.dir });
+
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+});
 
 test("a burst shares one opening slot per document, including after a failure", async () => {
   const doc = {};
@@ -109,6 +139,72 @@ test("swap during dispatch cancels scoped frames and preserves unscoped callback
   expect(calls).toEqual(["persistent"]);
   frames.shift()(20);
   expect(calls).toEqual(["persistent", "fresh"]);
+});
+
+test("a stale queue head is rejected without reposting it or blocking the winner", async () => {
+  const tasks = [];
+  const doc = { defaultView: { scheduler: {
+    postTask(task) {
+      tasks.push(task);
+
+      return Promise.resolve();
+    },
+  } } };
+  const owner = gpu_lifecycle(doc);
+  const calls = [];
+
+  const stale = owner.open(() => calls.push("stale")).catch((error) => error.name);
+
+  // Simulate native task dispatch between the atomic route change and
+  // physical delivery of abort. No abort listener has removed the head.
+  const { api } = engine(doc);
+  api.route_swap();
+  api.route_swapped();
+  const next = owner.open(() => calls.push("next"));
+
+  await tasks.shift()();
+  expect(tasks).toEqual([]);
+  expect(calls).toEqual(["next"]);
+  expect(await stale).toBe("AbortError");
+  await next;
+});
+
+test("a native answer between route invalidation and abort cannot strand the caller", async () => {
+  const doc = {};
+  const owner = gpu_lifecycle(doc);
+  const { api } = engine(doc);
+  const discarded = [];
+
+  const late = owner.open(() => {
+    api.route_swap();
+    api.route_swapped();
+
+    return "old";
+  }, { discard: (answer) => discarded.push(answer) });
+
+  await expect(late).rejects.toMatchObject({ name: "AbortError" });
+  expect(discarded).toEqual(["old"]);
+  expect(await owner.open(() => "winner")).toBe("winner");
+});
+
+test("stop withdraws the outstanding frame and fences a late browser callback", () => {
+  const frames = [];
+  const cancelled = [];
+  const owner = gpu_lifecycle({ defaultView: {
+    requestAnimationFrame: (fn) => frames.push(fn),
+    cancelAnimationFrame: (id) => cancelled.push(id),
+  } });
+  const calls = [];
+
+  owner.requestFrame(() => calls.push("before"));
+  owner.requestFrame(() => calls.push("route"), { route: true });
+  owner.stop();
+  frames[0](42);
+
+  expect(owner.requestFrame(() => calls.push("after"))).toBe(0);
+  expect(cancelled).toEqual([1]);
+  expect(frames).toHaveLength(1);
+  expect(calls).toEqual([]);
 });
 
 test("explicit stop closes admission across swaps and still releases retired resources", async () => {

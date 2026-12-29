@@ -7,7 +7,7 @@ const DARK = 0.001;
 // when the pointer leaves. `win.light` is its place on the canvas in CSS pixels,
 // then its presence from 0 to 1.
 export function pointer_light(canvas, win, wake) {
-  const view = canvas.ownerDocument.defaultView;
+  const view = canvas.ownerDocument.defaultView ?? globalThis;
   const root = canvas.ownerDocument.documentElement;
   let pointer = null;
   win.light = [0, 0, 0, 0];
@@ -22,10 +22,10 @@ export function pointer_light(canvas, win, wake) {
     wake();
   };
 
-  view.addEventListener("pointermove", move, { passive: true });
-  view.addEventListener("pointerdown", move, { passive: true });
-  view.addEventListener("pointercancel", leave, { passive: true });
-  root.addEventListener("pointerleave", leave, { passive: true });
+  view.addEventListener?.("pointermove", move, { passive: true });
+  view.addEventListener?.("pointerdown", move, { passive: true });
+  view.addEventListener?.("pointercancel", leave, { passive: true });
+  root?.addEventListener?.("pointerleave", leave, { passive: true });
 
   return {
     step(seconds) {
@@ -57,10 +57,10 @@ export function pointer_light(canvas, win, wake) {
     },
 
     dispose() {
-      view.removeEventListener("pointermove", move);
-      view.removeEventListener("pointerdown", move);
-      view.removeEventListener("pointercancel", leave);
-      root.removeEventListener("pointerleave", leave);
+      view.removeEventListener?.("pointermove", move);
+      view.removeEventListener?.("pointerdown", move);
+      view.removeEventListener?.("pointercancel", leave);
+      root?.removeEventListener?.("pointerleave", leave);
     },
   };
 }

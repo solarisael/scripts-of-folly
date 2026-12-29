@@ -1,263 +1,480 @@
-const HOLD: u32 = 1;
-const CLEAR: u32 = 2;
-const DROP: u32 = 4;
-const DETACH: u32 = 8;
-const OPEN: u32 = 16;
-const ACCEPT: u32 = 32;
-const ATTACH: u32 = 64;
-const RECOVER: u32 = 128;
-const RETRY: u32 = 256;
-const PAUSE: u32 = 512;
-const RESUME: u32 = 1024;
+use crate::Event;
+use alloc::vec::Vec;
 
-#[derive(PartialEq)]
+pub const PAGE_ACTION_HOLD: u32 = 1;
+pub const PAGE_ACTION_CLEAR_HOLD: u32 = 2;
+pub const PAGE_ACTION_DROP: u32 = 4;
+pub const PAGE_ACTION_DETACH: u32 = 8;
+pub const PAGE_ACTION_OPEN: u32 = 16;
+pub const PAGE_ACTION_ACCEPT: u32 = 32;
+pub const PAGE_ACTION_ATTACH: u32 = 64;
+pub const PAGE_ACTION_RECOVER: u32 = 128;
+pub const PAGE_ACTION_RETRY: u32 = 256;
+pub const PAGE_ACTION_PAUSE: u32 = 512;
+pub const PAGE_ACTION_RESUME: u32 = 1024;
+pub const PAGE_ACTION_CLEAR_RETRY: u32 = 2048;
+pub const PAGE_ACTION_TRANSIENT: u32 = 4096;
+pub const PAGE_ACTION_INVALID: u32 = 8192;
+
+pub const ZONE_STATE_EMPTY: u32 = 0;
+pub const ZONE_STATE_ACTIVE: u32 = 1;
+pub const ZONE_STATE_PARKED: u32 = 2;
+
+const HOLD_MS: f64 = 1500.0;
+const RETRY_MS: f64 = 250.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Device {
     Idle,
     Opening,
     Ready,
+    // A navigation or visibility interruption is not a failed attempt.
+    Suspended,
     Failed,
-    Dead,
+    Stopped,
 }
 
-// A zero count parks a zone until the document hold expires. A disposing
-// slot remains observable until the next page starts, but owns no handles.
-#[derive(Clone, Copy)]
-enum Zone {
-    Empty,
-    Active(u32),
-    Parked,
-    Disposing,
+// Zone IDs are sparse host keys, not allocation sizes. Zero clients parks
+// one entry. The client releases its handles before leaving, so eviction is
+// synchronous: remove the entry without retiring the shared device.
+struct Zone {
+    id: u32,
+    clients: u32,
 }
 
 pub struct State {
-    zones: [Zone; 16],
+    zones: Vec<Zone>,
     clients: u32,
     device: Device,
-    token: u32,
-    hold: u32,
+    epoch: u32,
     serial: u32,
-    hidden: bool,
+    hold: u32,
+    retry: u32,
     retried: bool,
+    hidden: bool,
+    swapping: bool,
+    pending: u32,
 }
 
 impl State {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            zones: [Zone::Empty; 16],
+            zones: Vec::new(),
             clients: 0,
             device: Device::Idle,
-            token: 1,
-            hold: 0,
+            epoch: 1,
             serial: 0,
-            hidden: false,
+            hold: 0,
+            retry: 0,
             retried: false,
+            hidden: false,
+            swapping: false,
+            pending: 0,
         }
     }
 
-    fn retire(&mut self, device: Device) -> u32 {
-        self.device = device;
-        self.token = self.token.wrapping_add(1);
-        DROP
+    fn active(&self) -> bool {
+        self.clients != 0 && !self.hidden && !self.swapping && self.device != Device::Stopped
     }
 
-    fn close(&mut self, device: Device) -> u32 {
-        for zone in &mut self.zones {
-            if !matches!(zone, Zone::Empty) {
-                *zone = Zone::Disposing;
-            }
+    fn zone(&self, id: u32) -> Result<usize, usize> {
+        self.zones.binary_search_by_key(&id, |zone| zone.id)
+    }
+
+    fn zone_state(&self, id: u32) -> u32 {
+        match self.zone(id) {
+            Ok(index) if self.zones[index].clients == 0 => ZONE_STATE_PARKED,
+            Ok(_) => ZONE_STATE_ACTIVE,
+            Err(_) => ZONE_STATE_EMPTY,
+        }
+    }
+
+    fn evict(&mut self, id: u32) -> bool {
+        let Ok(index) = self.zone(id) else {
+            return false;
+        };
+        if self.zones[index].clients != 0 {
+            return false;
         }
 
-        self.clients = 0;
-        self.hold = 0;
-        self.hidden = false;
+        self.zones.remove(index);
+        true
+    }
+
+    fn next_timer(&mut self) -> u32 {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.serial
+    }
+
+    fn cancel_retry(&mut self) -> u32 {
+        if core::mem::take(&mut self.retry) == 0 {
+            return 0;
+        }
+
+        PAGE_ACTION_CLEAR_RETRY
+    }
+
+    fn join(&mut self, id: u32) -> u32 {
+        if self.device == Device::Stopped || self.clients == u32::MAX {
+            return PAGE_ACTION_INVALID;
+        }
+
+        match self.zone(id) {
+            Ok(index) => self.zones[index].clients += 1,
+            Err(index) => self.zones.insert(index, Zone { id, clients: 1 }),
+        }
+
+        self.clients += 1;
+
+        if self.clients != 1 {
+            // A non-persisted pagehide can be followed by a visible join
+            // without a pageshow (for example, an aborted navigation).
+            return if self.device == Device::Suspended {
+                self.rearm()
+            } else {
+                0
+            };
+        }
+
+        let mut actions = PAGE_ACTION_ATTACH;
+
+        if core::mem::take(&mut self.hold) != 0 {
+            actions |= PAGE_ACTION_CLEAR_HOLD;
+        }
+
+        if matches!(self.device, Device::Failed | Device::Suspended) {
+            self.device = Device::Idle;
+        }
+
         self.retried = false;
-        CLEAR | DETACH | self.retire(device)
+
+        actions
     }
 
-    fn recover(&mut self) -> u32 {
-        if self.hidden || self.clients == 0 || self.device != Device::Failed {
-            return 0;
-        }
-        self.device = Device::Idle;
-        CLEAR | RECOVER
-    }
-
-    pub fn step(&mut self, op: u32, a: u32, _: u32, _: u32, _: u32) -> u32 {
-        use Device::*;
-        use Zone::*;
-        match op {
-            62 => self.token,
-            63 => (self.device != Dead && self.token == a) as u32,
-            64 => matches!(self.device, Failed | Dead) as u32,
-            65 => (self.device == Dead) as u32,
-            66 => match self.zones.get(a as usize) {
-                Some(Active(_)) => 1,
-                Some(Parked) => 2,
-                Some(Disposing) => 3,
-                _ => 0,
-            },
-            68 => self.hold,
-            69 => (self.clients != 0 && !self.hidden) as u32,
-            _ if self.device == Dead => 0,
-            50 | 51 => self.membership(op, a),
-            52 if self.hold != 0 && self.hold == a => self.close(Idle),
-            53..=55 => self.boot(op, a),
-            _ => self.visit(op, a),
-        }
-    }
-
-    fn membership(&mut self, op: u32, id: u32) -> u32 {
-        use Zone::*;
-
-        let Some(zone) = self.zones.get_mut(id as usize) else {
-            return 0;
+    fn leave(&mut self, id: u32) -> u32 {
+        let Ok(index) = self.zone(id) else {
+            return PAGE_ACTION_INVALID;
         };
 
-        if op == 50 {
-            *zone = Active(if let Active(n) = *zone { n + 1 } else { 1 });
-            self.clients += 1;
-
-            if self.clients != 1 {
-                return 0;
-            }
-
-            self.hold = 0;
-            if self.device == Device::Failed {
-                self.device = Device::Idle;
-            }
-            return CLEAR | ATTACH;
+        let zone = &mut self.zones[index];
+        if zone.clients == 0 {
+            return PAGE_ACTION_INVALID;
         }
 
-        let Active(n) = *zone else { return 0 };
-        *zone = if n == 1 { Parked } else { Active(n - 1) };
+        zone.clients -= 1;
         self.clients -= 1;
 
         if self.clients != 0 {
             return 0;
         }
 
-        self.serial = self.serial.wrapping_add(1).max(1);
-        self.hold = self.serial;
-        CLEAR | HOLD | (1500 << 16)
+        self.hold = self.next_timer();
+        self.cancel_retry() | PAGE_ACTION_HOLD
     }
 
-    fn boot(&mut self, op: u32, a: u32) -> u32 {
-        use Device::*;
+    fn retire(&mut self, device: Device) -> u32 {
+        self.device = device;
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        PAGE_ACTION_DROP
+    }
 
-        match op {
-            53 if self.device == Idle && self.clients != 0 && !self.hidden => {
-                self.device = Opening;
-                OPEN
-            }
-            54 if self.token == a && self.device == Opening => {
-                self.device = Ready;
-                self.retried = false;
-                ACCEPT | ATTACH
-            }
-            55 if self.token == a && matches!(self.device, Ready | Opening) => {
-                let drop = self.retire(Failed);
-                if self.clients == 0 || self.hidden || self.retried {
-                    return drop;
-                }
-                self.retried = true;
-                drop | RETRY | (250 << 16)
-            }
-            _ => 0,
+    fn close(&mut self, device: Device) -> u32 {
+        let mut actions = self.cancel_retry();
+        if core::mem::take(&mut self.hold) != 0 {
+            actions |= PAGE_ACTION_CLEAR_HOLD;
         }
-    }
 
-    fn navigate(&mut self) -> u32 {
+        self.zones = Vec::new();
+        self.clients = 0;
         self.retried = false;
-        ATTACH | self.recover()
+
+        actions | PAGE_ACTION_DETACH | self.retire(device)
     }
 
-    fn visit(&mut self, op: u32, a: u32) -> u32 {
-        use Device::*;
+    fn expire(&mut self, token: u32) -> u32 {
+        if token == 0 || token != self.hold {
+            return PAGE_ACTION_INVALID;
+        }
 
-        match op {
-            56 => self.navigate(),
-            58 => {
-                self.hidden = false;
-                RESUME | self.navigate()
+        self.close(Device::Idle)
+    }
+
+    fn begin(&mut self) -> u32 {
+        if self.device != Device::Idle || !self.active() {
+            return 0;
+        }
+
+        self.device = Device::Opening;
+        PAGE_ACTION_OPEN
+    }
+
+    fn accept(&mut self, token: u32) -> u32 {
+        if token != self.epoch || self.device != Device::Opening {
+            return PAGE_ACTION_INVALID;
+        }
+
+        self.device = Device::Ready;
+        self.retried = false;
+        PAGE_ACTION_ACCEPT | PAGE_ACTION_ATTACH
+    }
+
+    fn fail(&mut self, token: u32) -> u32 {
+        if token != self.epoch || !matches!(self.device, Device::Opening | Device::Ready) {
+            return PAGE_ACTION_INVALID;
+        }
+        if !self.active() {
+            return self.retire(Device::Suspended) | PAGE_ACTION_TRANSIENT;
+        }
+
+        let drop = self.retire(Device::Failed);
+        if self.retried {
+            return drop;
+        }
+
+        self.retried = true;
+        self.retry = self.next_timer();
+        drop | PAGE_ACTION_RETRY | PAGE_ACTION_TRANSIENT
+    }
+
+    fn rearm(&mut self) -> u32 {
+        if !self.active() || !matches!(self.device, Device::Failed | Device::Suspended) {
+            return 0;
+        }
+
+        self.device = Device::Idle;
+        self.cancel_retry() | PAGE_ACTION_RECOVER
+    }
+
+    fn retry(&mut self, token: u32) -> u32 {
+        if token == 0 || token != self.retry {
+            return PAGE_ACTION_INVALID;
+        }
+
+        self.rearm()
+    }
+
+    fn interrupt(&mut self) -> u32 {
+        let mut actions = self.cancel_retry();
+
+        if self.device == Device::Opening {
+            actions |= self.retire(Device::Suspended) | PAGE_ACTION_TRANSIENT;
+        }
+        actions
+    }
+
+    fn resume(&mut self) -> u32 {
+        if !self.active() {
+            return 0;
+        }
+
+        self.retried = false;
+        PAGE_ACTION_ATTACH | PAGE_ACTION_RESUME | self.rearm()
+    }
+
+    pub fn transition(&mut self, event: Event, hidden: bool) {
+        if self.device == Device::Stopped {
+            return;
+        }
+
+        let attached = self.clients != 0 || self.hold != 0;
+        self.hidden = hidden;
+        let actions = match event {
+            Event::Swap => {
+                self.swapping = true;
+                self.interrupt()
             }
-            57 if a == 0 => self.close(Dead),
-            57 => {
-                self.hidden = true;
-                PAUSE
-                    | if self.device == Opening {
-                        self.retire(Failed)
-                    } else {
-                        0
-                    }
+            Event::Swapped => {
+                self.swapping = false;
+                self.resume()
             }
-            59 => self.close(Dead),
-            60 if self.device == Failed && !self.hidden => {
-                self.device = Idle;
-                CLEAR
+            Event::Hide(false) if !attached => 0,
+            Event::Hide(false) if self.clients == 0 => self.close(Device::Idle),
+            Event::Hide(false) => {
+                self.cancel_retry() | self.retire(Device::Suspended) | PAGE_ACTION_TRANSIENT
             }
-            61 if self.token == a => self.recover(),
-            67 if self.device == Opening => self.retire(Failed),
-            _ => 0,
+            Event::Hide(true) | Event::Show | Event::Visibility(_) if hidden => {
+                self.interrupt() | PAGE_ACTION_PAUSE
+            }
+            Event::Hide(true) | Event::Show | Event::Visibility(_) => self.resume(),
+            Event::Lost if matches!(self.device, Device::Opening | Device::Ready) => {
+                self.fail(self.epoch)
+            }
+            Event::Lost => 0,
+            Event::Stop => self.close(Device::Stopped),
+        };
+
+        // An initial visibility sync can precede the first page listener.
+        if attached {
+            self.pending |= actions;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn assert_invariants(&self) {
+        assert!(self.zones.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert_eq!(
+            self.clients,
+            self.zones.iter().map(|zone| zone.clients).sum::<u32>()
+        );
+
+        if self.hold != 0 {
+            assert_eq!(self.clients, 0);
+        }
+        if self.retry != 0 {
+            assert!(self.active() && self.retried && self.device == Device::Failed);
+        }
+        if self.device == Device::Opening {
+            assert!(!self.hidden && !self.swapping);
+        }
+        if self.device == Device::Stopped {
+            assert!(self.zones.is_empty() && self.hold == 0 && self.retry == 0);
+        }
+    }
+}
+
+engine_api! {
+    fn page_join(&mut self, zone: u32) -> u32 { self.page.join(zone) }
+    fn page_leave(&mut self, zone: u32) -> u32 { self.page.leave(zone) }
+    fn page_zone(&mut self, zone: u32) -> u32 { self.page.zone_state(zone) }
+    fn page_evict(&mut self, zone: u32) -> bool { self.page.evict(zone) }
+    fn page_clients(&mut self) -> u32 { self.page.clients }
+    fn page_hold(&mut self) -> u32 { self.page.hold }
+    fn page_hold_ms(&mut self) -> f64 { HOLD_MS }
+    fn page_expire(&mut self, hold: u32) -> u32 { self.page.expire(hold) }
+    fn page_retry_token(&mut self) -> u32 { self.page.retry }
+    fn page_retry_ms(&mut self) -> f64 { RETRY_MS }
+    fn page_retry(&mut self, retry: u32) -> u32 { self.page.retry(retry) }
+    fn page_rearm(&mut self) -> u32 { self.page.rearm() }
+    fn page_epoch(&mut self) -> u32 { self.page.epoch }
+    fn page_active(&mut self) -> bool { self.page.active() }
+    fn page_alive(&mut self, token: u32) -> bool {
+        self.page.device != Device::Stopped && self.page.epoch == token
+    }
+    fn page_ready(&mut self) -> bool { self.page.device == Device::Ready }
+    fn page_failed(&mut self) -> bool {
+        matches!(self.page.device, Device::Suspended | Device::Failed | Device::Stopped)
+    }
+    fn page_begin(&mut self) -> u32 { self.page.begin() }
+    fn page_accept(&mut self, token: u32) -> u32 { self.page.accept(token) }
+    fn page_fail(&mut self, token: u32) -> u32 { self.page.fail(token) }
+    fn page_take_actions(&mut self) -> u32 { core::mem::take(&mut self.page.pending) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    impl State {
-        fn send(&mut self, op: u32, a: u32) -> u32 {
-            self.step(op, a, 0, 0, 0)
+
+    fn ready() -> State {
+        let mut page = State::new();
+        page.join(0);
+        assert_eq!(page.begin(), PAGE_ACTION_OPEN);
+        assert_ne!(page.accept(page.epoch) & PAGE_ACTION_ACCEPT, 0);
+        page
+    }
+
+    #[test]
+    fn sparse_zones_park_and_evict_without_retiring_the_page() {
+        let mut page = ready();
+        let epoch = page.epoch;
+
+        for id in 1..=512 {
+            assert_eq!(page.join(id), 0);
         }
+        page.join(u32::MAX);
+        page.join(u32::MAX);
+        page.leave(u32::MAX);
+        assert!(!page.evict(u32::MAX));
+        assert_eq!(page.leave(u32::MAX), 0);
+        assert_eq!(page.zone_state(u32::MAX), ZONE_STATE_PARKED);
+        assert!(page.evict(u32::MAX));
+        assert_eq!(page.zone_state(u32::MAX), ZONE_STATE_EMPTY);
+        assert_eq!(page.leave(u32::MAX), PAGE_ACTION_INVALID);
+        assert_eq!(page.clients, 513);
+        assert!(page.device == Device::Ready && page.epoch == epoch);
+        page.assert_invariants();
     }
 
     #[test]
-    fn only_last_zone_starts_hold() {
-        let mut p = State::new();
-        p.send(50, 3);
-        p.send(50, 0);
-        assert_eq!(p.send(51, 3), 0);
-        assert_eq!(p.send(66, 3), 2);
-        assert_eq!(p.send(51, 0) >> 16, 1500);
-        p.send(50, 3);
-        assert_eq!(p.send(52, 1), 0);
-        p.send(51, 3);
-        assert_eq!(p.send(52, 1), 0);
-        assert_ne!(p.send(52, 2) & DETACH, 0);
-        assert_eq!(p.send(66, 3), 3);
-        assert_eq!(p.send(63, 1), 0);
+    fn hold_expiry_preserves_visibility_and_does_not_retain_zones() {
+        let mut page = ready();
+
+        page.transition(Event::Visibility(true), true);
+        assert_eq!(page.leave(0), PAGE_ACTION_HOLD);
+        let stale = page.hold;
+        assert_ne!(page.join(17) & PAGE_ACTION_CLEAR_HOLD, 0);
+        page.leave(17);
+        assert_eq!(page.expire(stale), PAGE_ACTION_INVALID);
+        assert_ne!(page.expire(page.hold) & PAGE_ACTION_DETACH, 0);
+        assert_eq!(page.zone_state(17), ZONE_STATE_EMPTY);
+        page.join(17);
+        assert_eq!(page.begin(), 0);
+        page.transition(Event::Show, true);
+        assert_eq!(page.begin(), 0);
+        page.transition(Event::Visibility(false), false);
+        assert_eq!(page.begin(), PAGE_ACTION_OPEN);
     }
 
     #[test]
-    fn late_boot_cannot_publish_after_swap_or_stop() {
-        let mut p = State::new();
-        p.send(50, 0);
-        assert_eq!(p.send(53, 0), OPEN);
-        assert_eq!(p.send(67, 0), DROP);
-        assert_ne!(p.send(56, 0) & RECOVER, 0);
-        assert_eq!(p.send(53, 0), OPEN);
-        assert_eq!(p.send(54, 1), 0);
-        assert_ne!(p.send(54, 2) & ACCEPT, 0);
-        assert_eq!(p.send(67, 0), 0);
-        p.send(59, 0);
-        assert_eq!(p.send(58, 0), 0);
-        assert_eq!(p.send(53, 0), 0);
+    fn loss_and_hold_cancel_only_their_own_timers() {
+        let mut page = ready();
+        page.transition(Event::Lost, false);
+        let retry = page.retry;
+
+        assert_ne!(retry, 0);
+        assert_eq!(page.leave(0), PAGE_ACTION_CLEAR_RETRY | PAGE_ACTION_HOLD);
+        let hold = page.hold;
+        assert_eq!(page.retry(retry), PAGE_ACTION_INVALID);
+        assert_eq!(page.rearm(), 0);
+        assert_eq!(page.hold, hold);
+        page.join(1);
+        page.begin();
+        page.leave(1);
+        let hold = page.hold;
+        assert_eq!(
+            page.fail(page.epoch),
+            PAGE_ACTION_TRANSIENT | PAGE_ACTION_DROP
+        );
+        assert_eq!(page.rearm(), 0);
+        assert_eq!(page.hold, hold);
+        assert_ne!(page.expire(hold) & PAGE_ACTION_DETACH, 0);
     }
 
     #[test]
-    fn retry_is_bounded_and_show_rearms_loss() {
-        let mut p = State::new();
-        p.send(50, 0);
-        p.send(53, 0);
-        assert_eq!(p.send(55, 1) >> 16, 250);
-        assert_ne!(p.send(61, 2) & RECOVER, 0);
-        p.send(53, 0);
-        assert_eq!(p.send(55, 2), DROP);
-        p.send(57, 1);
-        assert_eq!(p.send(61, 3), 0);
-        assert_ne!(p.send(58, 0) & RECOVER, 0);
-        p.send(53, 0);
-        p.send(57, 0);
-        assert_eq!(p.send(54, 3), 0);
+    fn retries_are_bounded_and_cannot_run_in_background() {
+        let mut page = ready();
+        page.transition(Event::Lost, false);
+        let retry = page.retry;
+
+        page.transition(Event::Hide(true), true);
+        assert_eq!(page.retry(retry), PAGE_ACTION_INVALID);
+        assert_eq!(page.rearm(), 0);
+        assert_eq!(page.begin(), 0);
+        page.transition(Event::Show, false);
+        assert_eq!(page.begin(), PAGE_ACTION_OPEN);
+        assert_ne!(page.fail(page.epoch) & PAGE_ACTION_RETRY, 0);
+        assert_ne!(page.retry(page.retry) & PAGE_ACTION_RECOVER, 0);
+        page.begin();
+        assert_eq!(page.fail(page.epoch), PAGE_ACTION_DROP);
+        assert_eq!(page.retry, 0);
+    }
+
+    #[test]
+    fn navigation_revokes_late_boot_but_only_stop_is_terminal() {
+        let mut page = ready();
+
+        page.transition(Event::Hide(false), false);
+        assert_ne!(page.join(7) & PAGE_ACTION_RECOVER, 0);
+        assert_eq!(page.begin(), PAGE_ACTION_OPEN);
+        let stale = page.epoch;
+        page.transition(Event::Swap, false);
+        assert_eq!(page.begin(), 0);
+        page.transition(Event::Swapped, false);
+        assert_eq!(page.begin(), PAGE_ACTION_OPEN);
+        assert_eq!(page.accept(stale), PAGE_ACTION_INVALID);
+        page.transition(Event::Stop, false);
+        page.transition(Event::Show, false);
+        assert_eq!(page.join(0), PAGE_ACTION_INVALID);
+        assert_eq!(page.begin(), 0);
+        page.assert_invariants();
     }
 }

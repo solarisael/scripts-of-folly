@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { engine } from "../../src/engine/index.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
 import { create_frame_budget } from "../../src/gpu/budget.js";
 import { create_frame_loop } from "../../src/gpu/frame_loop.js";
@@ -37,6 +38,17 @@ function make_item(parent = null) {
   };
 }
 
+function enqueue(queue, callback) {
+  queue.push(callback);
+  return callback;
+}
+
+function cancel(queue, callback) {
+  const index = queue.indexOf(callback);
+
+  if (index !== -1) queue.splice(index, 1);
+}
+
 // A page with one renderer whose `render` waits until the test releases it.
 function make_page({ reduced_motion, fps = null }) {
   const frames = [];
@@ -57,10 +69,10 @@ function make_page({ reduced_motion, fps = null }) {
       styles_read.push(node);
       return VISIBLE_STYLE;
     },
-    requestAnimationFrame: (callback) => frames.push(callback),
-    cancelAnimationFrame() {},
-    setTimeout: (callback) => timers.push(callback),
-    clearTimeout() {},
+    requestAnimationFrame: (callback) => enqueue(frames, callback),
+    cancelAnimationFrame: (callback) => cancel(frames, callback),
+    setTimeout: (callback) => enqueue(timers, callback),
+    clearTimeout: (callback) => cancel(timers, callback),
   };
   const document_value = {
     nodeType: 9,
@@ -165,6 +177,207 @@ test("swap inside capture drops the old batch but not a fresh route request", ()
   expect(calls).toEqual([]);
   page.run_frame();
   expect(calls).toEqual(["fresh"]);
+});
+
+test("a capture-only tick can start a draw without requesting a second rAF", async () => {
+  const page = make_page({ reduced_motion: true });
+  const item = make_item();
+
+  page.items.set(item.target, item);
+  page.frame.request_capture(() => page.frame.schedule());
+  page.run_frame();
+
+  expect(page.renders).toEqual([1]);
+  expect(page.frames).toEqual([]);
+  await page.finish_render();
+  expect(page.run_frame()).toBe(false);
+});
+
+test("cancelling a capture preserves a queued draw and drops capture-only rAFs", async () => {
+  const page = make_page({ reduced_motion: true });
+  const item = make_item();
+  const calls = [];
+  const capture = () => calls.push("capture");
+
+  page.frame.request_capture(capture);
+  page.frame.cancel_capture(capture);
+  expect(page.run_frame()).toBe(false);
+
+  page.items.set(item.target, item);
+  page.frame.request_capture(capture);
+  page.frame.schedule();
+  page.frame.cancel_capture(capture);
+  page.run_frame();
+  await page.finish_render();
+
+  expect(calls).toEqual([]);
+  expect(page.renders).toEqual([1]);
+});
+
+test("swap and disposal cancel pacing timers, ticks, and pending captures", async () => {
+  const page = make_page({ reduced_motion: false, fps: "5" });
+  const route = gpu_lifecycle(page.document_value);
+  const item = make_item();
+  const calls = [];
+
+  page.items.set(item.target, item);
+  page.frame.schedule();
+  page.run_frame(16);
+  await page.finish_render();
+
+  const [stale] = page.timers;
+
+  page.frame.request_capture(() => calls.push("old"));
+  route.swap(() => {});
+  expect(page.frames).toEqual([]);
+  expect(page.timers).toEqual([]);
+
+  page.frame.schedule();
+  page.run_frame(32);
+  await page.finish_render();
+  stale();
+  expect(page.timers).toHaveLength(1);
+  expect(page.frames).toEqual([]);
+
+  page.frame.request_capture(() => calls.push("disposed"));
+  page.frame.dispose();
+  page.frame.schedule();
+  page.frame.request_capture(() => calls.push("late"));
+  expect(page.run_frame()).toBe(false);
+  expect(calls).toEqual([]);
+  expect(page.timers).toEqual([]);
+});
+
+test("a capture can revoke a pacing timer and use its own tick for the new draw", async () => {
+  const page = make_page({ reduced_motion: true, fps: "5" });
+  const item = make_item();
+
+  page.items.set(item.target, item);
+  page.frame.schedule();
+  page.run_frame(16);
+  await page.finish_render();
+
+  page.frame.invalidate();
+  page.frame.schedule();
+  const [stale] = page.timers;
+
+  page.frame.request_capture(() => page.frame.reset_clock());
+  // A capture is due at the next refresh, before the pacing timeout.
+  page.frames.shift()(32);
+
+  expect(page.timers).toEqual([]);
+  expect(page.renders).toEqual([1, 1]);
+  stale();
+  expect(page.frames).toEqual([]);
+  await page.finish_render();
+  expect(page.run_frame()).toBe(false);
+});
+
+test("a released renderer settling late cannot present or finish its replacement", async () => {
+  const page = make_page({ reduced_motion: true });
+  const item = make_item();
+  const old = Promise.withResolvers();
+  const renderer = page.lifecycle.renderer;
+
+  page.items.set(item.target, item);
+  page.lifecycle.renderer = { ...renderer, render: () => old.promise };
+  page.frame.schedule();
+  page.run_frame();
+
+  const first = page.frame.drawing;
+
+  page.frame.stop(true);
+  page.lifecycle.renderer = renderer;
+  page.frame.schedule();
+  page.run_frame();
+
+  const replacement = page.frame.drawing;
+
+  old.resolve();
+  await first;
+  expect(page.frame.drawing).toBe(replacement);
+  expect(item.target.getAttribute("data-folly-gpu-text")).toBeNull();
+  await page.finish_render();
+  expect(item.target.getAttribute("data-folly-gpu-text")).toBe("ready");
+  expect(page.run_frame()).toBe(false);
+});
+
+test("visibility suspends a capture batch and resumes only unconsumed requests", () => {
+  const page = make_page({ reduced_motion: true });
+  const e = engine(page.document_value);
+  const calls = [];
+  const visibility = (hidden) => {
+    page.document_value.visibilityState = hidden ? "hidden" : "visible";
+    e.api.visibility_changed(hidden);
+    e.emit("visibility", hidden);
+  };
+
+  page.frame.request_capture(() => {
+    calls.push("hide");
+    visibility(true);
+  });
+  page.frame.request_capture(() => calls.push("resume"));
+  page.run_frame();
+  expect(calls).toEqual(["hide"]);
+  expect(page.run_frame()).toBe(false);
+
+  visibility(false);
+  page.run_frame();
+  expect(calls).toEqual(["hide", "resume"]);
+  expect(page.run_frame()).toBe(false);
+});
+
+test("a text submission error stops animation and cancels the pending refresh probe", async () => {
+  const page = make_page({ reduced_motion: false, fps: "display" });
+  const item = make_item();
+  const failure = new Error("text marker");
+  const errors = [];
+  const report = globalThis.reportError;
+
+  item.target.setAttribute = () => { throw failure; };
+  page.items.set(item.target, item);
+  globalThis.reportError = (error) => errors.push(error);
+
+  try {
+    page.frame.schedule();
+    page.run_frame();
+    await expect(page.frame.drawing).rejects.toBe(failure);
+    await Promise.resolve();
+  } finally {
+    if (report) globalThis.reportError = report;
+    else delete globalThis.reportError;
+  }
+
+  expect(errors).toEqual([failure]);
+  expect(page.frame.drawing).toBeNull();
+  expect(page.run_frame()).toBe(false);
+});
+
+test("changing motion revokes a pending presenter and repaints a still at time zero", async () => {
+  const page = make_page({ reduced_motion: false });
+  const item = make_item();
+
+  page.items.set(item.target, item);
+  page.frame.schedule();
+  page.run_frame(5_000_000);
+  await page.finish_render();
+  page.run_frame(5_000_020);
+  expect(page.frame.seconds).toBeCloseTo(0.02);
+
+  page.frame.motion.matches = true;
+  page.frame.reset_motion();
+  page.frame.invalidate();
+  page.frame.schedule();
+  item.presented = false;
+  item.target.setAttribute("data-folly-gpu-text", "pending");
+  await page.finish_render();
+
+  expect(item.target.getAttribute("data-folly-gpu-text")).toBe("pending");
+  page.run_frame(5_000_040);
+  await page.finish_render();
+  expect(item.target.getAttribute("data-folly-gpu-text")).toBe("ready");
+  expect(page.frame.seconds).toBe(0);
+  expect(page.run_frame()).toBe(false);
 });
 
 test("reduced motion: an effect added during a frame gets the next frame", async () => {
@@ -340,8 +553,8 @@ test("a shared tick clips across installs and doesn't inspect offscreen styles",
   expect(boxes).toBe(1);
 });
 
-test("numeric FPS uses the first eligible display tick, without an extra timer frame", async () => {
-  const page = make_page({ reduced_motion: false, fps: "60" });
+test.each([null, "60"])("60 Hz pacing (data-site-fps=%s) uses the first eligible display tick", async (fps) => {
+  const page = make_page({ reduced_motion: false, fps });
   const item = make_item();
   page.items.set(item.target, item);
   page.frame.schedule();

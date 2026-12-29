@@ -1,143 +1,1056 @@
-use super::DocumentEngine;
+use super::{DocumentEngine, budget::*, frame::*, page::*, route::*, window::*};
+use alloc::vec::Vec;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-impl DocumentEngine {
-    fn send(&mut self, op: u32, a: u32) -> u32 {
-        self.step(op, a, 0, 0, 0)
+const SEEDS: u64 = 5_000;
+const STEPS: usize = 192;
+const ZONES: [u32; 4] = [0, 1, 17, 257];
+const MAX_DELTA: f64 = 64.0;
+
+struct Random {
+    bits: u64,
+    clock: f64,
+    last_valid: Option<f64>,
+}
+
+impl Random {
+    fn index(&mut self, len: usize) -> usize {
+        // SplitMix64 keeps adjacent seeds independent even on the first event.
+        self.bits = self.bits.wrapping_add(0x9e37_79b9_7f4a_7c15);
+
+        let mut x = self.bits;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+
+        ((x ^ (x >> 31)) % len as u64) as usize
     }
 
-    fn navigate(&mut self, window: u32) {
-        let old = self.send(2, 0);
+    fn pick<T: Copy>(&mut self, choices: &[T]) -> T {
+        choices[self.index(choices.len())]
+    }
 
-        assert_eq!(self.send(1, 0), old + 1);
-        self.send(67, 0);
-        self.send(109, 0);
-        self.send(212, window);
-        self.send(56, 0);
-        self.step(219, window, 1, 0, 0);
+    fn coin(&mut self) -> bool {
+        self.index(2) == 0
+    }
+
+    fn slot(&mut self, len: usize) -> usize {
+        // Slot zero models callbacks with no handle. Never prune retired handles.
+        if self.coin() {
+            len - 1
+        } else {
+            self.index(len)
+        }
+    }
+
+    fn scope(&mut self, epoch: u32) -> u32 {
+        self.pick(&[epoch, epoch, 0, epoch - 1, u32::MAX])
+    }
+
+    fn now(&mut self, hits: &mut Coverage) -> f64 {
+        // Cross the former microsecond wrap boundary; a bad reading must not
+        // poison all subsequent readings from the simulated clock.
+        let delta = self.pick(&[8.33, 16.67, MAX_DELTA, -0.001, -16.67]);
+
+        self.clock += delta;
+        let t = self.clock;
+
+        let now = self.pick(&[
+            t,
+            t,
+            t,
+            t,
+            t,
+            -t,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]);
+        if now.is_nan() {
+            hits.nan_times += 1;
+        } else if now.is_infinite() {
+            hits.infinite_times += 1;
+        } else if now < 0.0 {
+            hits.negative_times += 1;
+        } else {
+            hits.backward_times += usize::from(self.last_valid.is_some_and(|last| now < last));
+            self.last_valid = Some(now);
+        }
+
+        now
+    }
+
+    fn period(&mut self) -> f64 {
+        self.pick(&[0.0, 0.0, 8.33, 16.67, 50.0, -1.0, f64::NAN, f64::INFINITY])
+    }
+
+    fn cost(&mut self) -> f32 {
+        self.pick(&[0.0, 0.5, 1.0, 4.0, 20.0, -1.0, f32::NAN, f32::INFINITY])
+    }
+}
+
+// Keep real requests across invalidation, not just random guesses at stale IDs.
+#[derive(Default)]
+struct Tokens {
+    newest: u32,
+    older: u32,
+}
+
+impl Tokens {
+    fn remember(&mut self, token: u32) {
+        if token != 0 && token != self.newest {
+            self.older = self.newest;
+            self.newest = token;
+        }
+    }
+
+    fn deliver(&self, r: &mut Random) -> u32 {
+        let t = self.newest;
+        r.pick(&[t, t, t, t, self.older, self.older, 0, 1, u32::MAX])
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    id: u32,
+    closed: bool,
+    tickets: Tokens,
+    pending: Vec<(u32, u32)>,
+    leases: u32,
+}
+
+impl Session {
+    fn join(&mut self, e: &mut DocumentEngine, scope: u32) {
+        let issued = e.session_join(self.id, scope);
+
+        if issued != 0 {
+            assert!(!self.closed && e.route_current(scope));
+            assert_eq!(e.route_recovery(), 0);
+            self.tickets.remember(issued);
+            self.pending.push((issued, scope));
+        }
+    }
+
+    fn publish(&mut self, e: &mut DocumentEngine, ticket: u32, hits: &mut Coverage) {
+        if !e.session_publish(self.id, ticket) {
+            return;
+        }
+
+        assert!(!self.closed);
+        let scope = self.take_ticket(ticket);
+        assert!(scope == 0 || scope == e.route_epoch());
+
+        self.leases += 1;
+        hits.publications += 1;
+    }
+
+    fn take_ticket(&mut self, ticket: u32) -> u32 {
+        let slot = self
+            .pending
+            .iter()
+            .position(|&(id, _)| id == ticket)
+            .expect("consumed a missing or already settled ticket");
+
+        self.pending.swap_remove(slot).1
+    }
+
+    fn release(&mut self, e: &mut DocumentEngine) {
+        let valid = !self.closed && self.leases > 0;
+
+        assert_eq!(e.session_release(self.id), valid);
+        if valid {
+            self.leases -= 1;
+        }
+    }
+
+    fn refuse(&mut self, e: &mut DocumentEngine, ticket: u32) {
+        let action = e.session_refuse(self.id, ticket);
+        if action == SESSION_ACTION_STALE {
+            return;
+        }
+
+        assert!(!self.closed);
+        self.take_ticket(ticket);
+        if action == SESSION_ACTION_CLOSE {
+            assert!(self.pending.is_empty());
+            assert_eq!(self.leases, 0);
+            self.closed = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    id: u32,
+    phase: u32,
+    openings: Tokens,
+}
+
+impl Window {
+    fn commit(&self, e: &mut DocumentEngine, r: &mut Random, hits: &mut Coverage) -> u32 {
+        let token = self.openings.deliver(r);
+        let valid = self.phase == WINDOW_STATE_OPENING && token == e.window_token(self.id);
+        let actions = e.window_commit(self.id, token, r.coin());
+
+        assert_eq!(actions & WINDOW_ACTION_DISCARD == 0, valid);
+        if valid {
+            assert_eq!(e.window_state(self.id), WINDOW_STATE_LIVE);
+            hits.commits += 1;
+        } else {
+            assert_eq!(e.window_state(self.id), self.phase);
+            if token != 0 && (token == self.openings.newest || token == self.openings.older) {
+                hits.discarded_openings += 1;
+            }
+        }
+
+        actions
+    }
+}
+
+#[derive(Default, Debug)]
+struct Coverage {
+    stops: usize,
+    swaps: usize,
+    losses: usize,
+    ticks: usize,
+    publications: usize,
+    boots: usize,
+    expired_holds: usize,
+    draws: usize,
+    nan_times: usize,
+    infinite_times: usize,
+    negative_times: usize,
+    backward_times: usize,
+    zero_pixel_draws: usize,
+    samples: usize,
+    commits: usize,
+    discarded_openings: usize,
+}
+
+#[derive(Default)]
+struct Model {
+    epoch: u32,
+    depth: u32,
+    stopped: bool,
+    hidden: bool,
+    persisted: bool,
+    clients: [u32; ZONES.len()],
+    sessions: Vec<Session>,
+    windows: Vec<Window>,
+    recovery: Tokens,
+    admission: Tokens,
+    callbacks: Tokens,
+    ticks: Tokens,
+    requested_tick: Option<u32>,
+    renderers: Tokens,
+    holds: Tokens,
+    retries: Tokens,
+    draws: Tokens,
+    timers: Tokens,
+    batches: Tokens,
+    items: [u32; 2],
+}
+
+impl Model {
+    fn blocked(&self) -> bool {
+        self.stopped || self.hidden || self.persisted || self.depth != 0
+    }
+
+    fn hide(&mut self, e: &mut DocumentEngine, persisted: bool) {
+        e.page_hide(persisted);
+        if self.stopped {
+            return;
+        }
+
+        self.persisted = persisted;
+        if !persisted {
+            for session in &mut self.sessions {
+                session.closed = true;
+            }
+        }
+    }
+
+    fn visit(&mut self, e: &mut DocumentEngine, r: &mut Random, hits: &mut Coverage) {
+        #[derive(Clone, Copy)]
+        enum Visit {
+            Swap,
+            Swapped,
+            Hide,
+            Show,
+            Visibility,
+            Lost,
+            Recover,
+        }
+        use Visit::*;
+
+        match r.pick(&[
+            Swap, Swapped, Swapped, Hide, Show, Visibility, Lost, Recover,
+        ]) {
+            Swap => {
+                let epoch = e.route_swap();
+                if self.stopped {
+                    assert_eq!(epoch, 0);
+                } else {
+                    self.depth += 1;
+                    self.epoch += 1;
+                    hits.swaps += 1;
+                    assert_eq!(epoch, self.epoch);
+                    assert_eq!(e.route_recovery(), 0);
+                }
+            }
+            Swapped => {
+                e.route_swapped();
+                self.depth = self.depth.saturating_sub(1);
+            }
+            Hide => self.hide(e, r.coin()),
+            Show => {
+                e.page_show();
+                if !self.stopped {
+                    self.persisted = false;
+                }
+            }
+            Visibility => {
+                let hidden = r.coin();
+                e.visibility_changed(hidden);
+                if !self.stopped {
+                    self.hidden = hidden;
+                }
+            }
+            Lost => {
+                let token = e.on_device_lost();
+                assert_eq!(token, e.route_recovery());
+                if !self.stopped {
+                    assert!(token >= 2);
+                    hits.losses += 1;
+                }
+            }
+            Recover => {
+                let token = self.recovery.deliver(r);
+                let current = e.route_recovery();
+                let valid = token >= 2 && token == current;
+                assert_eq!(e.route_recovered(token), valid);
+                assert_eq!(e.route_recovery(), if valid { 0 } else { current });
+            }
+        }
+    }
+}
+
+mod routing {
+    use super::*;
+
+    pub(super) fn admission(m: &mut Model, e: &mut DocumentEngine, r: &mut Random) {
+        #[derive(Clone, Copy)]
+        enum Admission {
+            Post,
+            Advance,
+            Finish,
+            Cancel,
+        }
+        use Admission::*;
+
+        let scope = r.scope(m.epoch);
+
+        match r.pick(&[Post, Advance, Finish, Cancel]) {
+            Post => {
+                let posted = e.route_post(r.coin(), r.coin());
+                assert!(!posted || !m.stopped);
+            }
+            Advance => {
+                let id = e.route_advance(r.coin(), scope, r.coin());
+                if id >= 2 {
+                    assert!(!m.stopped && (scope == 0 || scope == m.epoch));
+                    m.admission.remember(id);
+                }
+            }
+            Finish => {
+                let id = m.admission.deliver(r);
+                if e.route_finish(id, scope) {
+                    assert!(id >= 2 && !m.stopped && (scope == 0 || scope == m.epoch));
+                }
+            }
+            Cancel => {
+                e.route_cancel(m.admission.deliver(r));
+            }
+        }
+    }
+
+    pub(super) fn route(
+        m: &mut Model,
+        e: &mut DocumentEngine,
+        r: &mut Random,
+        hits: &mut Coverage,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Route {
+            Callback,
+            Request,
+            Tick,
+            Dispatch,
+            CancelFrame,
+        }
+        use Route::*;
+
+        match r.pick(&[Callback, Request, Tick, Dispatch, CancelFrame]) {
+            Callback => {
+                let id = e.route_callback();
+                assert!(if m.stopped { id == 0 } else { id >= 2 });
+                m.callbacks.remember(id);
+            }
+            Request => {
+                let id = e.route_request_frame();
+                if m.stopped || m.requested_tick.is_some() {
+                    assert_eq!(id, 0);
+                } else {
+                    assert!(id >= 2);
+                    m.requested_tick = Some(id);
+                    m.ticks.remember(id);
+                }
+            }
+            Tick => {
+                let id = m.ticks.deliver(r);
+                let valid = m.requested_tick == Some(id);
+
+                assert_eq!(e.route_tick(id), valid);
+                if valid {
+                    m.requested_tick = None;
+                    hits.ticks += 1;
+                }
+            }
+            Dispatch => {
+                let id = m.callbacks.deliver(r);
+                let scope = r.scope(m.epoch);
+                if e.route_dispatch(id, scope) == ROUTE_ACTION_RUN {
+                    assert!(id >= 2 && !m.stopped && (scope == 0 || scope == m.epoch));
+                }
+            }
+            CancelFrame => {
+                assert_eq!(e.route_cancel_frame(), m.requested_tick.take().is_some());
+            }
+        }
+    }
+
+    pub(super) fn session(
+        m: &mut Model,
+        e: &mut DocumentEngine,
+        r: &mut Random,
+        hits: &mut Coverage,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Lease {
+            Open,
+            Join,
+            Ready,
+            Publish,
+            Release,
+            Refuse,
+            Close,
+        }
+        use Lease::*;
+
+        let slot = r.slot(m.sessions.len());
+        let s = &mut m.sessions[slot];
+
+        let id = s.id;
+        let ticket = s.tickets.deliver(r);
+
+        match r.pick(&[Open, Join, Join, Ready, Publish, Release, Refuse, Close]) {
+            Open => {
+                let id = e.session_open();
+
+                if m.stopped || e.route_recovery() != 0 {
+                    assert_eq!(id, 0);
+                } else {
+                    assert_ne!(id, 0);
+                    assert!(!e.session_closed(id));
+                    m.sessions.push(Session {
+                        id,
+                        ..Session::default()
+                    });
+                }
+            }
+            Join => s.join(e, r.scope(m.epoch)),
+            Ready => assert!(!e.session_ready(id) || !s.closed),
+            Publish => s.publish(e, ticket, hits),
+            Release => s.release(e),
+            Refuse => s.refuse(e, ticket),
+            Close => {
+                assert_eq!(e.session_close(id), !s.closed);
+                s.closed = true;
+            }
+        }
+    }
+}
+
+mod lifecycle {
+    use super::*;
+
+    pub(super) fn membership(
+        m: &mut Model,
+        e: &mut DocumentEngine,
+        r: &mut Random,
+        hits: &mut Coverage,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Membership {
+            Join,
+            Leave,
+            Evict,
+            Expire,
+        }
+        use Membership::*;
+
+        let slot = if r.coin() { 0 } else { r.index(ZONES.len()) };
+        let zone = ZONES[slot];
+
+        match r.pick(&[Join, Join, Leave, Leave, Evict, Expire]) {
+            Join => {
+                let actions = e.page_join(zone);
+                assert_eq!(actions & PAGE_ACTION_INVALID != 0, m.stopped);
+                if !m.stopped {
+                    m.clients[slot] += 1;
+                }
+            }
+            Leave => {
+                let actions = e.page_leave(zone);
+                assert_eq!(actions & PAGE_ACTION_INVALID != 0, m.clients[slot] == 0);
+                m.clients[slot] = m.clients[slot].saturating_sub(1);
+            }
+            Evict => {
+                let parked = e.page_zone(zone) == ZONE_STATE_PARKED;
+                assert_eq!(e.page_evict(zone), parked);
+            }
+            Expire => {
+                let hold = m.holds.deliver(r);
+                let valid = hold != 0 && hold == e.page_hold();
+                let detached = e.page_expire(hold) & PAGE_ACTION_DETACH != 0;
+                assert_eq!(detached, valid);
+                hits.expired_holds += usize::from(detached);
+            }
+        }
+    }
+
+    pub(super) fn page(m: &mut Model, e: &mut DocumentEngine, r: &mut Random, hits: &mut Coverage) {
+        #[derive(Clone, Copy)]
+        enum Page {
+            Begin,
+            Accept,
+            Fail,
+            Rearm,
+            Retry,
+            Drain,
+        }
+        use Page::*;
+
+        let token = m.renderers.deliver(r);
+        let stale = !e.page_alive(token);
+
+        match r.pick(&[Begin, Begin, Accept, Fail, Rearm, Retry, Drain]) {
+            Begin => {
+                if e.page_begin() & PAGE_ACTION_OPEN != 0 {
+                    assert!(e.page_active());
+                    assert!(!m.blocked());
+                    hits.boots += 1;
+                }
+            }
+            Accept => {
+                if e.page_accept(token) & PAGE_ACTION_ACCEPT != 0 {
+                    assert!(!stale);
+                    assert!(e.page_ready());
+                }
+            }
+            Fail => {
+                let actions = e.page_fail(token);
+                if stale {
+                    assert_eq!(actions & (PAGE_ACTION_DROP | PAGE_ACTION_RETRY), 0);
+                }
+                if actions & PAGE_ACTION_RETRY != 0 {
+                    assert!(e.page_active() && e.page_retry_token() != 0);
+                }
+            }
+            Rearm => {
+                let actions = e.page_rearm();
+                assert!(e.page_active() || actions & PAGE_ACTION_RECOVER == 0);
+            }
+            Retry => {
+                let retry = m.retries.deliver(r);
+                let valid = retry != 0 && retry == e.page_retry_token();
+                if e.page_retry(retry) & PAGE_ACTION_RECOVER != 0 {
+                    assert!(valid && e.page_active());
+                }
+            }
+            Drain => {
+                e.page_take_actions();
+            }
+        }
+    }
+
+    pub(super) fn frame(
+        m: &mut Model,
+        e: &mut DocumentEngine,
+        r: &mut Random,
+        hits: &mut Coverage,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Frame {
+            Schedule,
+            Begin,
+            Submit,
+            Finish,
+            Sample,
+            Timer,
+            Reset,
+            Invalidate,
+            Stop,
+            Drain,
+        }
+        use Frame::*;
+
+        let draw = m.draws.deliver(r);
+        let stale = draw == 0 || draw != e.frame_token();
+
+        match r.pick(&[
+            Schedule, Schedule, Begin, Begin, Submit, Submit, Finish, Finish, Sample, Timer, Reset,
+            Invalidate, Stop, Drain,
+        ]) {
+            Schedule => {
+                let now = r.now(hits);
+                let period = r.period();
+                let actions = e.frame_schedule(now, period);
+
+                if m.blocked()
+                    || !now.is_finite()
+                    || now < 0.0
+                    || !period.is_finite()
+                    || period < 0.0
+                {
+                    assert_eq!(actions & (FRAME_ACTION_TICK | FRAME_ACTION_TIMER), 0);
+                }
+            }
+            Begin => {
+                let now = r.now(hits);
+                let period = r.period();
+
+                if e.frame_begin(now, period) & FRAME_ACTION_DRAW != 0 {
+                    assert!(now.is_finite() && now >= 0.0);
+                    assert!(period.is_finite() && period >= 0.0);
+                    assert!(!m.blocked());
+                    assert!(e.frame.drawing());
+                    hits.draws += 1;
+                }
+            }
+            Submit => {
+                let actions = e.frame_submit(draw, r.coin(), r.coin());
+                if stale {
+                    assert_eq!(actions, FRAME_ACTION_NONE);
+                }
+            }
+            Finish => {
+                let actions = e.frame_finish(draw, r.coin());
+                assert_eq!(actions & FRAME_ACTION_FINISHED != 0, !stale);
+            }
+            Sample => e.frame_sample(r.now(hits)),
+            Timer => {
+                let timer = m.timers.deliver(r);
+                let valid = timer != 0 && timer == e.frame_timer();
+                let actions = e.frame_timer_fired(timer);
+                assert_eq!(actions & FRAME_ACTION_TICK != 0, valid);
+            }
+            Reset => {
+                if r.coin() {
+                    e.frame_reset_clock()
+                } else {
+                    e.frame_reset_motion()
+                };
+            }
+            Invalidate => e.frame_invalidate(),
+            Stop => {
+                let waiting = e.frame_timer() != 0;
+                let actions = e.frame_stop(r.coin());
+                assert_eq!(actions & FRAME_ACTION_CLEAR_TIMER != 0, waiting);
+            }
+            Drain => {
+                e.frame_take_actions();
+            }
+        }
+    }
+}
+
+mod rendering {
+    use super::*;
+
+    fn add_item(m: &mut Model, e: &mut DocumentEngine, r: &mut Random) {
+        let all = (1 << BUDGET_LEVELS.len()) - 1;
+        let mask = r.pick(&[all, 1, 1 | (1 << (BUDGET_LEVELS.len() - 1))]);
+        let item = e.budget_add(mask, m.items[0]);
+
+        assert_eq!(item == BUDGET_ITEM_NONE, m.stopped);
+        if !m.stopped {
+            m.items = [item, m.items[0]];
+        }
+    }
+
+    pub(super) fn budget(
+        m: &mut Model,
+        e: &mut DocumentEngine,
+        r: &mut Random,
+        hits: &mut Coverage,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Budget {
+            Open,
+            Add,
+            Remove,
+            Sample,
+            Fence,
+            Finish,
+            Include,
+            Drawn,
+            Settle,
+            Fail,
+        }
+        use Budget::*;
+
+        let id = r.pick(&[m.items[0], m.items[0], m.items[1], 0, BUDGET_ITEM_NONE]);
+        let valid = e.budget_level(id) != BUDGET_ITEM_NONE;
+
+        match r.pick(&[
+            Open, Add, Add, Remove, Sample, Fence, Finish, Include, Drawn, Settle, Fail,
+        ]) {
+            Open => e.budget_open(r.coin(), r.coin()),
+            Add => add_item(m, e, r),
+            Remove => assert_eq!(e.budget_remove(id), valid),
+            Fail => e.budget_failed(r.pick(&[BUDGET_SOURCE_STAMPS, BUDGET_SOURCE_FENCES])),
+            Sample => {
+                let batch = m.batches.deliver(r);
+                let ms = r.cost();
+                let accepted = valid
+                    && ms.is_finite()
+                    && ms >= 0.0
+                    && batch == e.budget_generation()
+                    && e.budget_source() == BUDGET_SOURCE_STAMPS;
+
+                assert_eq!(e.budget_sample(id, batch, ms), accepted);
+                hits.samples += usize::from(accepted);
+            }
+            Fence => e.budget_fence(r.cost()),
+            Finish => e.budget_finish(r.period()),
+            Include => assert_eq!(e.budget_include(id, r.cost()), valid),
+            Drawn => {
+                let pixels = r.pick(&[0.0, 0.0, 1.0, 1920.0 * 1080.0]);
+                let drawn = e.budget_drawn(id, r.now(hits), r.period(), pixels, r.cost());
+
+                if drawn {
+                    assert!(valid);
+                    hits.zero_pixel_draws += usize::from(pixels == 0.0);
+                }
+            }
+            Settle => e.budget_settle(r.now(hits), r.period(), r.period(), r.cost()),
+        }
+    }
+
+    pub(super) fn window(
+        m: &mut Model,
+        e: &mut DocumentEngine,
+        r: &mut Random,
+        hits: &mut Coverage,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Paint {
+            Create,
+            Update,
+            Display,
+            Commit,
+            Fail,
+            Changed,
+            Refresh,
+            Drawn,
+            Leave,
+            Dispose,
+            Drain,
+        }
+        use Paint::*;
+
+        let slot = r.slot(m.windows.len());
+        let w = &mut m.windows[slot];
+
+        let id = w.id;
+        let phase = w.phase;
+
+        let actions = match r.pick(&[
+            Create, Update, Update, Display, Commit, Fail, Changed, Refresh, Drawn, Leave, Dispose,
+            Drain,
+        ]) {
+            Create => {
+                let id = e.window_create();
+                if m.stopped {
+                    assert_eq!(id, 0);
+                } else {
+                    assert_ne!(id, 0);
+                    assert_eq!(e.window_state(id), WINDOW_STATE_WAITING);
+                    m.windows.push(Window {
+                        id,
+                        phase: WINDOW_STATE_WAITING,
+                        ..Window::default()
+                    });
+                }
+                return;
+            }
+            Update => e.window_update(id, r.coin(), r.index(4) != 0, r.index(4) == 0),
+            Display => e.window_display(id, r.coin(), r.coin()),
+            Commit => w.commit(e, r, hits),
+            Fail => {
+                let token = w.openings.deliver(r);
+                let stale = token != e.window_token(id);
+                let actions = e.window_fail(id, token);
+                if stale {
+                    assert_eq!(e.window_state(id), phase);
+                }
+                actions
+            }
+            Changed => e.window_changed(id),
+            Refresh => e.window_refresh(id),
+            Drawn => e.window_drawn(id),
+            Leave => e.window_leave(id),
+            Dispose => {
+                // Disposal can also flush a pending CLOSE from an earlier transition.
+                e.window_dispose(id);
+                w.phase = WINDOW_STATE_DISPOSED;
+                return;
+            }
+            Drain => {
+                e.window_take_actions(id);
+                return;
+            }
+        };
+
+        if actions & WINDOW_ACTION_CLOSE != 0 {
+            assert!(matches!(phase, WINDOW_STATE_OPENING | WINDOW_STATE_LIVE));
+        }
+        assert!(!e.frame.drawing() || actions & WINDOW_ACTION_REFIT == 0);
+    }
+}
+
+impl Model {
+    // Only observations here: even a rejected or late delivery gets all checks,
+    // and no assertion drains a pending action or advances a second machine.
+    fn check(&mut self, e: &mut DocumentEngine) {
+        assert_eq!(e.engine_stopped(), self.stopped);
+        assert_eq!(e.route_epoch(), self.epoch);
+
+        assert_eq!(e.hidden, self.hidden || self.persisted);
+        assert_eq!(e.persisted, self.persisted);
+        assert_eq!(e.swapping, self.depth != 0);
+        assert_eq!(e.swap_depth, self.depth);
+
+        e.route.assert_invariants();
+        self.recovery.remember(e.route_recovery());
+
+        for s in &mut self.sessions[1..] {
+            s.closed |= self.stopped;
+            assert_eq!(e.session_closed(s.id), s.closed);
+        }
+
+        self.check_page(e);
+        self.check_frame(e);
+
+        self.check_budget(e);
+        self.check_windows(e);
+    }
+
+    fn check_page(&mut self, e: &mut DocumentEngine) {
+        e.page.assert_invariants();
+        let clients: u32 = self.clients.iter().sum();
+
+        assert_eq!(e.page_clients(), clients);
+        assert_eq!(e.page_active(), clients != 0 && !self.blocked());
+        assert!(!e.page_ready() || !e.page_failed());
+
+        assert!(e.page_hold() == 0 || clients == 0);
+        assert!(e.page_retry_token() == 0 || (e.page_active() && e.page_failed()));
+
+        for (zone, count) in ZONES.into_iter().zip(self.clients) {
+            assert_eq!(e.page_zone(zone) == ZONE_STATE_ACTIVE, count != 0);
+        }
+
+        self.renderers.remember(e.page_epoch());
+        self.holds.remember(e.page_hold());
+        self.retries.remember(e.page_retry_token());
+
+        if self.stopped {
+            assert_eq!(e.route_recovery(), 0);
+            assert_eq!(e.page_hold(), 0);
+            assert!(!e.page_ready());
+        }
+    }
+
+    fn check_frame(&mut self, e: &mut DocumentEngine) {
+        let draw = e.frame_token();
+        let timer = e.frame_timer();
+
+        self.draws.remember(draw);
+        self.timers.remember(timer);
+
+        assert_eq!(e.frame_available(), !self.blocked());
+        assert_eq!(e.frame.drawing(), draw != 0);
+        assert!(timer == 0 || (draw == 0 && !self.blocked()));
+
+        assert!(!e.frame_live(draw) || (draw != 0 && !self.blocked()));
+        assert!(!e.frame_text_live(draw) || e.frame_live(draw));
+
+        for ms in [
+            e.frame_delay(),
+            e.frame_period(),
+            e.frame_gap(),
+            e.frame_elapsed(),
+        ] {
+            assert!(ms.is_finite() && ms >= 0.0);
+        }
+
+        assert!(e.frame_gap() <= STEPS as f64 * MAX_DELTA);
+
+        if self.stopped {
+            assert_eq!(draw, 0);
+        }
+    }
+
+    fn check_budget(&mut self, e: &mut DocumentEngine) {
+        e.budget.assert_invariants();
+        self.batches.remember(e.budget_generation());
+
+        for id in self.items {
+            let level = e.budget_level(id);
+            assert!(level == BUDGET_ITEM_NONE || (level as usize) < BUDGET_LEVELS.len());
+        }
+    }
+
+    fn check_windows(&mut self, e: &mut DocumentEngine) {
+        let blocked = self.blocked();
+
+        for w in &mut self.windows[1..] {
+            let phase = e.window_state(w.id);
+            if w.phase == WINDOW_STATE_DISPOSED {
+                assert_eq!(phase, WINDOW_STATE_DISPOSED);
+            } else if w.phase == WINDOW_STATE_NATIVE || self.stopped {
+                assert_eq!(phase, WINDOW_STATE_NATIVE);
+            } else if blocked {
+                assert!(matches!(phase, WINDOW_STATE_WAITING | WINDOW_STATE_NATIVE));
+            } else {
+                assert!(matches!(
+                    phase,
+                    WINDOW_STATE_WAITING
+                        | WINDOW_STATE_OPENING
+                        | WINDOW_STATE_LIVE
+                        | WINDOW_STATE_NATIVE
+                ));
+            }
+
+            if phase == WINDOW_STATE_OPENING {
+                let token = e.window_token(w.id);
+                assert_ne!(token, 0);
+                w.openings.remember(token);
+            }
+            w.phase = phase;
+        }
     }
 }
 
 #[test]
-fn route_interleavings() {
-    for seed in 1..=5_000_u32 {
-        let mut bits = seed;
-        let mut random = || {
-            bits ^= bits << 13;
-            bits ^= bits >> 17;
-            bits ^= bits << 5;
-            bits
+fn document_interleavings() {
+    #[derive(Clone, Copy, Debug)]
+    enum Family {
+        Visit,
+        Admission,
+        Route,
+        Session,
+        Membership,
+        Page,
+        Frame,
+        Budget,
+        Window,
+        Stop,
+    }
+    use Family::*;
+
+    // Repetition weights the draw and renderer paths. Stop is independently
+    // possible on every step, including the first, but does not dominate runs.
+    let choices = [
+        Visit, Admission, Route, Session, Membership, Page, Frame, Frame, Budget, Budget, Window,
+        Window,
+    ];
+    let mut hits = Coverage::default();
+
+    for seed in 1..=SEEDS {
+        let mut r = Random {
+            bits: seed,
+            clock: 4_294_960.0,
+            last_valid: None,
         };
         let mut e = DocumentEngine::new();
-        let zone = random() % 16;
-        e.send(50, zone);
-        assert_ne!(e.send(53, 0) & 16, 0);
-        let renderer = e.send(62, 0);
-        assert_ne!(e.send(54, renderer) & 32, 0);
-        assert_ne!(e.send(51, zone) & 1, 0);
-        let hold = e.send(68, 0);
-        assert_eq!(e.send(66, zone), 2);
-        e.send(50, zone);
-        assert_eq!(e.send(52, hold) & 8, 0);
-        assert_eq!(e.send(63, renderer), 1);
+        let mut m = Model {
+            epoch: 1,
+            items: [BUDGET_ITEM_NONE; 2],
+            sessions: vec![self::Session {
+                closed: true,
+                ..Default::default()
+            }],
+            windows: vec![self::Window::default()],
+            ..Model::default()
+        };
+        let mut step = 0;
+        let mut family = Visit;
 
-        let w = e.send(200, 0);
-        assert_ne!(w, 0);
-        assert_ne!(e.step(201, w, 1, 0, 0) & 1, 0);
-        let opening = e.send(215, w);
-        let epoch = e.send(2, 0);
-        e.step(4, 0, 1, 0, 0);
-        let device = e.step(5, 0, epoch, 1, 0);
-        assert!(device >= 2);
-        e.navigate(w);
-        e.navigate(w);
-
-        let waiting = e.send(20, 0);
-        let ready = e.send(21, waiting);
-        let ticket = e.send(17, 0);
-        assert_eq!(e.step(23, ready, epoch, ticket, ticket), 0);
-        let current = e.send(2, 0);
-        let lease = e.step(23, ready, current, ticket, ticket);
-        assert_ne!(lease, 0);
-        let released = e.send(24, lease);
-        assert_eq!(e.send(24, released), 0);
-
-        // Deliver both old promises among history, clock and visibility events.
-        let mut events = [0, 1, 2, 3, 4, 5, 6, 7, 8];
-        for i in (1..events.len()).rev() {
-            events.swap(i, random() as usize % (i + 1));
-        }
-        for event in events {
-            match event {
-                0 => assert_eq!(e.step(6, device, epoch, 0, 0), 0),
-                1 => assert_ne!(e.step(205, w, 1, opening, 0) & 128, 0),
-                2 => {
-                    e.send(57, 1);
-                    e.send(216, w);
-                    e.send(58, 0);
-                    e.step(217, w, 1, 0, 0);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            for index in 0..STEPS {
+                step = index;
+                family = if r.index(STEPS) == 0 {
+                    Stop
+                } else {
+                    r.pick(&choices)
+                };
+                match family {
+                    Visit => m.visit(&mut e, &mut r, &mut hits),
+                    Admission => routing::admission(&mut m, &mut e, &mut r),
+                    Route => routing::route(&mut m, &mut e, &mut r, &mut hits),
+                    Session => routing::session(&mut m, &mut e, &mut r, &mut hits),
+                    Membership => lifecycle::membership(&mut m, &mut e, &mut r, &mut hits),
+                    Page => lifecycle::page(&mut m, &mut e, &mut r, &mut hits),
+                    Frame => lifecycle::frame(&mut m, &mut e, &mut r, &mut hits),
+                    Budget => rendering::budget(&mut m, &mut e, &mut r, &mut hits),
+                    Window => rendering::window(&mut m, &mut e, &mut r, &mut hits),
+                    Stop => {
+                        e.engine_stop();
+                        m.stopped = true;
+                        m.depth = 0;
+                        m.requested_tick = None;
+                        m.clients.fill(0);
+                        hits.stops += 1;
+                    }
                 }
-                3 => e.navigate(w),
-                4 => {
-                    e.send(104, 0);
-                    e.send(105, 0);
-                }
-                5 => {
-                    e.send(51, zone);
-                    e.send(50, zone);
-                }
-                6 => {
-                    e.send(150, 1);
-                    let generation = e.send(152, 0);
-                    e.send(154, 16_f32.to_bits());
-                    e.step(153, generation, 1000_f32.to_bits(), 0, 0);
-                    e.send(154, 16_f32.to_bits());
-                    assert_eq!(e.send(151, 0), 2);
-                }
-                7 => {
-                    let current = e.send(2, 0);
-                    assert_eq!(e.step(122, epoch, current, renderer, renderer), 0);
-                    assert_eq!(e.step(122, current, current, renderer, renderer), 1);
-                }
-                _ => {
-                    e.step(202, w, 1, 0, 0);
-                    e.step(201, w, 1, 0, 0);
-                }
+                m.check(&mut e);
             }
+        }));
+        if let Err(error) = outcome {
+            eprintln!("replay seed={seed} step={step} family={family:?}");
+            resume_unwind(error);
         }
-        e.send(8, 0);
-        e.send(55, renderer);
-        e.send(9, 0);
-        e.send(58, 0);
-        assert_eq!(e.send(10, 0), 1);
-        assert_eq!(e.send(63, renderer), 0);
-        assert_ne!(e.send(53, 0) & 16, 0);
-        let retry = e.send(62, 0);
-        e.send(55, retry);
-        e.send(60, 0);
-        assert_ne!(e.send(53, 0) & 16, 0);
-        let live = e.send(62, 0);
-        assert_ne!(e.send(54, live) & 32, 0);
-
-        e.step(201, w, 1, 0, 0);
-        let token = e.send(215, w);
-        e.step(205, w, 1, token, 0);
-        assert_eq!(e.send(214, w), 2);
-        e.step(101, 0, 0, 1, 0);
-        e.send(121, 0);
-        assert_ne!(e.send(103, 0) & 4, 0);
-        let draw = e.send(107, 0);
-        assert_eq!(e.send(100, 0), 1);
-        assert_eq!(e.step(209, w, 5, 0, 0) & 8, 0);
-        e.send(104, 0);
-        e.send(105, 0);
-        assert_ne!(e.send(108, draw) & 8, 0);
-        assert_ne!(e.step(210, w, 1, 0, 0) & 8, 0);
-        e.send(213, w);
-        e.send(51, zone);
-        e.send(59, 0);
-        e.send(3, 0);
-        assert_eq!(e.send(65, 0), 1);
-        assert_eq!(e.send(63, live), 0);
-        assert_eq!(e.send(1, 0), 0);
     }
+
+    eprintln!("{SEEDS} seeds × {STEPS} steps: {hits:?}");
+
+    assert!(hits.stops > 0);
+    assert!(hits.swaps > 0);
+    assert!(hits.losses > 0);
+    assert!(hits.ticks > 0);
+    assert!(hits.publications > 0);
+
+    assert!(hits.boots > 0);
+    assert!(hits.expired_holds > 0);
+    assert!(hits.draws > 0);
+    assert!(hits.nan_times > 0);
+    assert!(hits.infinite_times > 0);
+    assert!(hits.negative_times > 0);
+    assert!(hits.backward_times > 0);
+    assert!(hits.zero_pixel_draws > 0);
+    assert!(hits.samples > 0);
+    assert!(hits.commits > 0);
+    assert!(hits.discarded_openings > 0);
 }

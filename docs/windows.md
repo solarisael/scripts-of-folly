@@ -120,7 +120,9 @@ stateDiagram-v2
     opening --> waiting : left the screen
     live --> waiting : away for 450 ms, or forced colours
     opening --> native : failure
-    live --> native : failure or lost device
+    live --> opening : device loss
+    live --> native : failure or stop
+    waiting --> native : stop
     waiting --> disposed
     opening --> disposed
     live --> disposed
@@ -128,7 +130,8 @@ stateDiagram-v2
 ```
 
 Only a live window holds a canvas that shows. A waiting window holds no GPU resources.
-A failed window stays native, because a lost device cannot open again in the same document.
+If the device is lost, native text stays visible until a replacement draws its first picture.
+A fatal failure, a browser policy that blocks WebAssembly, or an explicit `stop()` leaves the window native until you call `dispose()`.
 One failed window does not stop another. The console names the window and the cause.
 
 `bun run gpu:compare --windows <directory>` checks each of these on both backends.

@@ -265,7 +265,7 @@ function draw_native_text({
 export function resize_key(element, dpr, names) {
   return with_native_ink(element, () => {
     const doc = element.ownerDocument;
-    const view = doc.defaultView;
+    const view = doc.defaultView ?? globalThis;
     const bounds = element.getBoundingClientRect();
     const key = [bounds.width, bounds.height, dpr];
     const style = view.getComputedStyle(element);
@@ -318,7 +318,7 @@ export function capture_text(
   const requestedDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
   const inset = Number.isFinite(padding) && padding >= 0 ? padding : 0;
   const doc = element.ownerDocument;
-  const view = doc.defaultView;
+  const view = doc.defaultView ?? globalThis;
   return with_native_ink(element, () => {
     const bounds = element.getBoundingClientRect();
     const width = Math.max(1, bounds.width + inset * 2);

@@ -1,234 +1,223 @@
+import { FRAME_ACTION } from "../engine/abi.generated.js";
 import { engine } from "../engine/index.js";
 import { gpu_lifecycle, report } from "./admission.js";
-import { draw_text } from "./text_frame.js";
-import { create_visible_clip } from "./visibility.js";
+import { draw_frame } from "./draw_frame.js";
 
-// One clock for the page. Capture requests use the next display tick, even
-// when a timer is pacing the GPU or the previous submission is in flight.
-export function create_frame_loop({ view, document_value, texts, compositions, budget, lifecycle }) {
+function fps_of(source) {
+  const value = source?.getAttribute?.("data-site-fps");
+
+  if (/display|refresh/i.test(value)) return 0;
+
+  const number = Number(value);
+
+  return number > 0 && Number.isFinite(number) && Number.isFinite(1000 / number) ? number : null;
+}
+
+// One clock for the page. Captures use the next display tick even when a
+// timer is pacing the GPU or the previous submission is still in flight.
+export function create_frame_loop({ document_value, view = document_value.defaultView ?? globalThis,
+  texts, compositions, budget, lifecycle }) {
   const e = engine(document_value);
-  let tick = null, timer = null, drawing = null;
-  const captures = new Set();
-  const unsubscribe = e.on("swap", () => {
-    captures.clear();
-    cancel_work();
-    e.step(109);
-  });
+  const { api } = e;
   const scheduler = gpu_lifecycle(document_value);
   const motion = view.matchMedia?.("(prefers-reduced-motion: reduce)");
+  const clock = view.performance ?? globalThis.performance;
+  const timers = view.setTimeout ? view : globalThis;
+  const page = { api, texts, compositions, budget, document_value, view, motion, clock, dispatch };
 
-  function fps_of(source) {
-    const value = source?.getAttribute?.("data-site-fps");
-
-    if (/display|refresh/i.test(value)) return 0;
-
-    const number = Number(value);
-
-    return Number.isFinite(number) && number > 0 ? number : null;
-  }
-
-  function current_fps() {
-    const page = fps_of(document_value.documentElement) ?? fps_of(document_value.body);
-
-    if (page !== null) return page;
-
-    for (const { root } of texts) {
-      const local = fps_of(root);
-
-      if (local !== null) return local;
-    }
-
-    return 60;
-  }
+  let disposed = e.stopped;
+  let tick = null, timer = null, drawing = null;
+  let captures = new Set(), batch = null;
 
   function period() {
-    const fps = current_fps();
+    let fps = fps_of(document_value.documentElement) ?? fps_of(document_value.body);
 
-    return fps ? Math.min(0xffffffff, Math.max(1, Math.round(1e6 / fps))) : 0;
+    if (fps === null) {
+      for (const { root } of texts) {
+        fps = fps_of(root);
+        if (fps !== null) break;
+      }
+    }
+
+    return fps === 0 ? 0 : 1000 / (fps ?? 60);
+  }
+
+  function cancel_tick() {
+    if (tick === null) return;
+
+    scheduler.cancelFrame(tick);
+    tick = null;
+  }
+
+  function request_tick() {
+    // Re-read demand after the entire capture batch: a draw requested inside
+    // a capture can use this very tick, not another orphaned rAF.
+    if (batch || tick !== null || disposed || !api.frame_available()) return;
+
+    tick = scheduler.requestFrame(on_tick, { route: true });
   }
 
   function dispatch(actions) {
-    if (actions & 32) view.clearTimeout(timer);
-    if (actions & 2) {
-      const token = e.step(119);
-      timer = view.setTimeout(() => dispatch(e.step(102, token)), e.step(120) / 1000);
+    if (actions & FRAME_ACTION.CLEAR_CAPTURES) {
+      captures.clear();
+      batch?.clear();
     }
-    if ((actions & 1) && tick === null) tick = scheduler.requestFrame(on_tick, { route: true });
+
+    if (actions & FRAME_ACTION.RELEASE) drawing = null;
+    if (actions & FRAME_ACTION.CANCEL_TICK) cancel_tick();
+
+    if (actions & FRAME_ACTION.CLEAR_TIMER) {
+      if (timer !== null) timers.clearTimeout(timer);
+      timer = null;
+    }
+
+    if (actions & FRAME_ACTION.TIMER) {
+      const token = api.frame_timer();
+
+      timer = timers.setTimeout(() => {
+        if (disposed) return;
+
+        const next = api.frame_timer_fired(token);
+
+        if (next & FRAME_ACTION.TICK) timer = null;
+        dispatch(next);
+      }, api.frame_delay());
+    }
+    if (actions & FRAME_ACTION.TICK) request_tick();
   }
 
-  function request_capture(capture) {
-    captures.add(capture);
+  function transition() {
+    if (disposed) return;
 
-    if (document_value.visibilityState !== "hidden") dispatch(e.step(101, 0, 0, 0, 1));
+    dispatch(api.frame_take_actions());
+    if (captures.size) request_tick();
+  }
+
+  const unsubscribe = disposed ? null : e.on("transition", transition);
+
+  // A page can be created long after a transition with no page listeners.
+  transition();
+
+  function request_capture(capture) {
+    if (disposed || e.stopped || batch?.has(capture)) return;
+
+    captures.add(capture);
+    request_tick();
+  }
+
+  function cancel_capture(capture) {
+    if (disposed) return;
+
+    batch?.delete(capture);
+    captures.delete(capture);
+    if (!captures.size && tick !== null && !api.frame_needs_tick()) cancel_tick();
+  }
+
+  function run_captures() {
+    batch = captures;
+    captures = new Set();
+
+    // Deleting before invocation lets callbacks requeue themselves, cancel
+    // siblings or replace the entire route without mutating the next batch.
+    for (const capture of batch) {
+      if (!api.frame_available()) break;
+
+      batch.delete(capture);
+      try {
+        capture()?.catch?.(report);
+      } catch (error) {
+        report(error);
+      }
+    }
+
+    for (const capture of batch) captures.add(capture);
+    batch = null;
   }
 
   function on_tick(now) {
     tick = null;
-    if (document_value.visibilityState === "hidden") return stop();
+    if (disposed || !api.frame_available()) return;
 
     const route = e.epoch;
-    e.step(121, now * 1000);
 
-    // A callback can cancel a sibling, enqueue itself or swap the route.
-    if (captures.size) {
-      for (const capture of [...captures]) {
-        if (!captures.delete(capture)) continue;
+    api.frame_sample(now);
+    if (captures.size) run_captures();
+    if (disposed) return;
 
-        try {
-          capture()?.catch?.(report);
-        } catch (error) {
-          report(error);
-        }
-
-        if (route !== e.epoch) return;
-      }
+    if (captures.size) request_tick();
+    if (route !== e.epoch) {
+      if (api.frame_needs_tick()) request_tick();
+      return;
     }
 
-    const interval = period();
-    const actions = e.step(103, now * 1000, interval);
+    const actions = api.frame_begin(now, period());
 
     dispatch(actions);
-    if (actions & 4) draw_frame(now, interval).catch(report);
-  }
-
-  function cancel_work() {
-    if (tick !== null) scheduler.cancelFrame(tick);
-    if (timer !== null) view.clearTimeout(timer);
-    tick = timer = null;
+    if (actions & FRAME_ACTION.DRAW) submit(now).catch(report);
   }
 
   function stop(release = false) {
-    cancel_work();
-    e.step(106, +release);
-    if (release) drawing = null;
+    if (disposed) return;
 
+    dispatch(api.frame_stop(release));
     budget.settle([], 0);
   }
 
+  function dispose() {
+    if (disposed) return;
+
+    disposed = true;
+    unsubscribe();
+    dispatch(api.frame_stop(true));
+  }
+
   function schedule() {
-    if (lifecycle.dead || document_value.visibilityState === "hidden") return;
+    if (disposed || lifecycle.dead) return;
 
-    dispatch(e.step(101, view.performance.now() * 1000, period(), +!!lifecycle.renderer, +!!captures.size));
+    if (lifecycle.renderer) dispatch(api.frame_schedule(clock.now(), period()));
+    if (captures.size) request_tick();
   }
 
-  function fail_scene(scene, error) {
-    if (!scene.requested) console.error("[Folly scene] Automatic frame failed.", error);
-
-    try {
-      scene.release(error);
-    } catch (cleanup) {
-      console.error("[Folly scene] Frame cleanup failed.", cleanup);
-    }
-  }
-
-  async function draw_frame(now, interval) {
+  async function submit(now) {
     const renderer = lifecycle.renderer;
-    const token = e.step(107);
-    const live = () => e.step(117, token) && renderer === lifecycle.renderer && !lifecycle.dead;
-    const text_live = () => live() && e.step(118, token);
+    const token = api.frame_token();
 
-    if (!renderer) { stop(true); return; }
+    if (!renderer) return stop(true);
+
+    const live = () => !disposed && api.frame_live(token) && renderer === lifecycle.renderer && !lifecycle.dead;
+    const current = draw_frame(page, renderer, now, token, live);
     let again = false;
-    const current = drawing = (async () => {
-      const still = motion?.matches === true;
-      const request = e.step(114);
-      const text_items = [];
-      let visible_clip;
 
-      if (!still || request) {
-        for (const client of texts) {
-          for (const item of client.items.values()) {
-            if (!request && !item.animated) continue;
-
-            visible_clip ??= create_visible_clip(document_value, view);
-
-            try {
-              if (!visible_clip(item)) {
-                client.restore_target(item.target);
-                continue;
-              }
-            } catch (error) {
-              visible_clip = null;
-              item.fail(error);
-              continue;
-            }
-            // DOM scrolling moves the presenter, not the pixels in it.
-            if (item.presented && (!item.animated || (still && request === 1))) continue;
-
-            text_items.push(item);
-            again ||= !still && item.animated;
-          }
-        }
-      }
-
-      const scenes = [];
-      for (const scene of compositions) {
-        try {
-          if (!scene.wants_frame(now)) continue;
-        } catch (error) {
-          fail_scene(scene, error);
-          continue;
-        }
-
-        scenes.push(scene);
-        again ||= scene.continues;
-      }
-
-      const active = !text_items.length ? scenes : !scenes.length ? text_items : text_items.concat(scenes);
-
-      if (!active.length) {
-        budget.settle(active, 0);
-        return;
-      }
-
-      if (!live()) return;
-      dispatch(e.step(110, now * 1000, interval, +still | (scenes.length ? 2 : 0), +again));
-      const frame_ms = e.step(111) / 1000;
-
-      budget.settle(active, frame_ms, e.step(112) / 1000 || null);
-
-      for (const scene of scenes) {
-        if (!compositions.has(scene) || (!scene.requested && !budget.due(scene, now))) continue;
-
-        try {
-          await scene.draw(now, frame_ms, budget.level_of(scene));
-        } catch (error) {
-          // Hiding a page invalidates the frame, not the outstanding request.
-          if (live() && compositions.has(scene)) fail_scene(scene, error);
-        }
-
-        if (!live()) return;
-      }
-
-      if (text_items.length && text_live()) {
-        await draw_text(text_items, renderer, budget, view, now, frame_ms, e.step(113) / 1000, text_live);
-      }
-
-      if (!again && live() && budget.source === "timestamps")
-        budget.finish_timestamps(view.performance.now() - now);
-    })();
+    // A synchronous renderer callback can release the device before returning.
+    if (!disposed && api.frame_token() === token) drawing = current;
 
     try {
-      await current;
+      again = await current;
     } finally {
-      const actions = e.step(108, token, +(again && live()));
-      if (actions & 8) {
-        drawing = null;
-        e.emit("drawn");
-        if (actions & 16) schedule();
-      }
+      if (!disposed) finish(token, again && live());
     }
+  }
+
+  function finish(token, again) {
+    const actions = api.frame_finish(token, again);
+
+    if (!(actions & FRAME_ACTION.FINISHED)) return;
+
+    drawing = null;
+    dispatch(actions);
+    e.emit("drawn");
+
+    if (actions & FRAME_ACTION.AGAIN) schedule();
+    else if (captures.size) request_tick();
   }
 
   return {
-    schedule, stop, motion, request_capture,
-    dispose: unsubscribe,
-    cancel_capture(capture) { captures.delete(capture); },
-    reset_clock() { dispatch(e.step(104)); },
-    reset_motion() { dispatch(e.step(116)); },
-    check_visibility() { e.step(115); schedule(); },
-    invalidate() { e.step(105); },
+    schedule, stop, dispose, motion, request_capture, cancel_capture,
+    reset_clock() { if (!disposed) dispatch(api.frame_reset_clock()); },
+    reset_motion() { if (!disposed) dispatch(api.frame_reset_motion()); },
+    check_visibility() { if (!disposed) api.frame_check_visibility(); schedule(); },
+    invalidate() { if (!disposed) api.frame_invalidate(); },
     get drawing() { return drawing; },
-    get seconds() { return e.step(113) / 1000; },
+    get seconds() { return disposed ? 0 : api.frame_elapsed() / 1000; },
   };
 }

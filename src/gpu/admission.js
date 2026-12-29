@@ -1,3 +1,4 @@
+import { ROUTE_ACTION } from "../engine/abi.generated.js";
 import { engine } from "../engine/index.js";
 
 const documents = new WeakMap();
@@ -7,20 +8,20 @@ export function report(error) {
   else console.error(error);
 }
 
-function frame_queue(doc, e) {
+function frame_queue(view, e) {
   const callbacks = new Map();
-  const view = () => doc.defaultView ?? globalThis;
   let scheduled;
 
   function tick(token, time) {
-    if (!e.step(13, token)) return;
+    if (!e.api.route_tick(token)) return;
 
+    scheduled = undefined;
     for (const [id, { callback, epoch }] of callbacks) {
-      const action = e.step(14, id, epoch);
+      const action = e.api.route_dispatch(id, epoch);
 
-      if (!action) break;
+      if (action === ROUTE_ACTION.DEFER) break;
       callbacks.delete(id);
-      if (action === 1) {
+      if (action === ROUTE_ACTION.RUN) {
         try { callback(time); }
         catch (error) { report(error); }
       }
@@ -28,32 +29,72 @@ function frame_queue(doc, e) {
   }
 
   function requestFrame(callback, { route } = {}) {
-    const id = e.step(17);
-    const token = e.step(12);
+    if (e.stopped) return 0;
+
+    const id = e.api.route_callback() >>> 0;
+    const token = e.api.route_request_frame() >>> 0;
 
     if (token) {
-      try { scheduled = view().requestAnimationFrame((time) => tick(token, time)); }
+      try { scheduled = view.requestAnimationFrame((time) => tick(token, time)); }
       catch (error) {
-        e.step(15, 0);
-
+        e.api.route_cancel_frame();
         throw error;
       }
     }
 
     callbacks.set(id, { callback, epoch: route ? e.epoch : 0 });
-
     return id;
   }
 
+  function cancel() {
+    if (scheduled !== undefined) view.cancelAnimationFrame(scheduled);
+    scheduled = undefined;
+  }
+
   function cancelFrame(id) {
-    if (callbacks.delete(id) && e.step(15, callbacks.size)) view().cancelAnimationFrame(scheduled);
+    if (callbacks.delete(id) && !callbacks.size && e.api.route_cancel_frame()) cancel();
   }
 
   e.on("swap", () => {
-    for (const [id, { epoch }] of callbacks) if (!e.step(16, epoch)) cancelFrame(id);
+    for (const [id, { epoch }] of callbacks) if (!e.api.route_current(epoch)) cancelFrame(id);
+  });
+  e.on("stop", () => {
+    callbacks.clear();
+    cancel();
   });
 
   return { requestFrame, cancelFrame };
+}
+
+function watch_recovery(clock, e) {
+  let timer;
+
+  function clear() {
+    if (timer !== undefined) clock.clearTimeout(timer);
+    timer = undefined;
+  }
+
+  e.on("lost", () => {
+    clear();
+    const token = e.api.route_recovery() >>> 0;
+
+    if (!token) return;
+
+    timer = clock.setTimeout(() => {
+      if (e.api.route_recovered(token)) timer = undefined;
+    }, e.api.route_recovery_ms());
+  });
+
+  function clear_retired() {
+    if (!e.api.route_recovery()) clear();
+  }
+
+  e.on("swap", clear_retired);
+  e.on("stop", clear);
+
+  e.on("show", clear_retired);
+  e.on("hide", clear_retired);
+  e.on("visibility", clear_retired);
 }
 
 function close_backend(opened) {
@@ -62,17 +103,33 @@ function close_backend(opened) {
 
 function create_admission(doc) {
   const e = engine(doc);
+  const view = doc.defaultView ?? globalThis;
+  const clock = view.setTimeout && view.clearTimeout ? view : globalThis;
+
   const pending = new Set();
   const releases = [];
+
   const visit = new AbortController();
   let route = new AbortController();
+
+  if (e.stopped) {
+    visit.abort(e.failure);
+    route.abort(e.failure);
+  } else {
+    watch_recovery(clock, e);
+  }
 
   // Yield a browser task between native calls, not a microtask. A detached
   // acquisition retains its own discard callback but no longer owns the slot.
   function schedule() {
-    if (!e.step(4, releases.length, pending.size)) return;
-    if (globalThis.scheduler?.postTask) scheduler.postTask(advance);
-    else setTimeout(advance, 0);
+    if (!e.api.route_post(releases.length > 0, pending.size > 0)) return;
+
+    if (view.scheduler?.postTask) view.scheduler.postTask(advance).catch(stop);
+    else clock.setTimeout(advance, 0);
+  }
+
+  function superseded(job) {
+    job.reject(job.signal.reason ?? new DOMException("Route superseded", "AbortError"));
   }
 
   async function acquire(job) {
@@ -82,23 +139,39 @@ function create_admission(doc) {
     try {
       opened = await start(signal);
     } catch (error) {
-      if (e.step(6, token, epoch)) job.reject(error);
+      if (e.api.route_finish(token, epoch)) job.reject(error);
+      else if (!signal.aborted) superseded(job);
+
       return;
     } finally {
       signal.removeEventListener("abort", job.cancel);
     }
 
-    if (e.step(6, token, epoch)) job.resolve(opened);
-    else discard(opened);
+    if (e.api.route_finish(token, epoch)) return job.resolve(opened);
+
+    if (!signal.aborted) superseded(job);
+    discard(opened);
+  }
+
+  function next_job() {
+    for (const job of pending) {
+      if (!job.signal.aborted && e.api.route_current(job.epoch)) return job;
+
+      // Physical abort delivery can lag the atomic Rust transition. Never
+      // repost a task with the same ineligible head still in the queue.
+      pending.delete(job);
+      job.signal.removeEventListener("abort", job.cancel);
+      superseded(job);
+    }
   }
 
   async function advance() {
-    const job = pending.values().next().value;
-    const token = e.step(5, releases.length, job?.epoch, pending.size);
+    const job = next_job();
+    const token = e.api.route_advance(releases.length > 0, job?.epoch ?? 0, Boolean(job)) >>> 0;
 
     try {
-      if (token === 1) releases.shift()();
-      else if (token) {
+      if (token === ROUTE_ACTION.RETIRE) releases.shift()();
+      else if (token !== ROUTE_ACTION.NONE) {
         pending.delete(job);
         job.token = token;
         await acquire(job);
@@ -118,18 +191,19 @@ function create_admission(doc) {
 
   function open(start, options = {}) {
     const signal = signalFor(options);
+    if (signal.aborted) return Promise.reject(signal.reason);
+    if (e.stopped) return Promise.reject(visit.signal.reason);
+
     const { discard = close_backend } = options;
     const epoch = options.persistent ? 0 : e.epoch;
 
     return new Promise((resolve, reject) => {
-      signal.throwIfAborted();
-
       const job = { start, signal, discard, resolve, reject, epoch, token: 0 };
       job.cancel = () => {
         pending.delete(job);
-        e.step(7, job.token);
-        reject(signal.reason);
+        e.api.route_cancel(job.token);
 
+        reject(signal.reason);
         schedule();
       };
 
@@ -140,27 +214,33 @@ function create_admission(doc) {
   }
 
   function retire(release) {
-    if (e.step(11)) return release();
+    if (e.stopped) return release();
+
     releases.push(release);
     schedule();
   }
 
   function swap(replace) {
-    const epoch = e.step(1);
+    if (e.stopped) return replace();
 
-    if (!epoch) return replace();
-
+    const epoch = e.api.route_swap() >>> 0;
     const previous = route;
     route = new AbortController();
-    previous.abort();
 
-    e.emit("swap", epoch);
-    try { return replace(); }
-    finally { e.emit("swapped", epoch); }
+    try {
+      previous.abort();
+      e.emit("swap", epoch);
+      return replace();
+    } finally {
+      e.api.route_swapped();
+      e.emit("swapped", epoch);
+    }
   }
 
   function stop(error) {
-    if (!e.step(3)) return;
+    if (e.stopped) return;
+
+    e.api.engine_stop();
 
     visit.abort(error);
     route.abort(error);
@@ -172,10 +252,8 @@ function create_admission(doc) {
     }
   }
 
-  e.on("show", () => e.step(9));
-
   return {
-    open, retire, swap, stop, signalFor, ...frame_queue(doc, e),
+    open, retire, swap, stop, signalFor, ...frame_queue(view, e),
     get failure() { return visit.signal.reason; },
   };
 }

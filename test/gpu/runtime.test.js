@@ -224,6 +224,8 @@ function make_page({ reduced_motion = false } = {}) {
     innerWidth: 800,
     innerHeight: 600,
     performance: { now: () => page.clock },
+    // Admission tasks are independent of the manual hold and retry clock.
+    scheduler: { postTask: (task) => new Promise((resolve) => setTimeout(resolve, 0)).then(task) },
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     CustomEvent: class {
       constructor(type, init = {}) {
@@ -354,9 +356,12 @@ test("history remount restores native ink before asynchronous GPU boot", () => {
   const page = make_page();
   const host = page.panel;
   host.setAttribute("data-folly-window-state", "live");
+  host.setAttribute("data-folly-window", "poem");
+  const style = new Map([["--folly_window_inset_x", "4px"], ["--folly_window_inset_y", "3px"], ["color", "red"]]);
+  host.style.removeProperty = (key) => style.delete(key);
   host.setAttribute("data-folly-gpu-text", "ready");
   host.setAttribute("data-folly-gpu-panel", "ready");
-  for (const name of ["folly-window-canvas", "folly-gpu-presenter"]) {
+  for (const name of ["folly-window-canvas", "folly-gpu-presenter", "folly-gpu-canvas"]) {
     const canvas = page.document.createElement("canvas");
     canvas.className = name;
     host.append(canvas);
@@ -364,6 +369,9 @@ test("history remount restores native ink before asynchronous GPU boot", () => {
 
   const runtime = page.install();
   expect(host.hasAttribute("data-folly-window-state")).toBe(false);
+  expect(host.hasAttribute("data-folly-window")).toBe(false);
+  expect([...style]).toEqual([["color", "red"]]);
+  expect(host.querySelector(".folly-gpu-canvas")).toBeNull();
   expect(host.hasAttribute("data-folly-gpu-text")).toBe(false);
   expect(host.hasAttribute("data-folly-gpu-panel")).toBe(false);
   expect(host.querySelector(".folly-window-canvas, .folly-gpu-presenter")).toBeNull();
@@ -1359,11 +1367,12 @@ test("device loss restores native ink and retries after backoff", async () => {
   await page.idle();
   page.resize();
   expect(page.frames.size).toBe(0);
-  expect(page.timers.size).toBe(1);
+  expect([...page.timers.values()].map(({ delay }) => delay).sort()).toEqual([100, 250]);
   expect(page.panel.children).toHaveLength(0);
   expect(page.panel.getAttribute("data-folly-gpu-panel")).toBeNull();
 
   page.leg = fake_leg();
+  page.advance(100);
   page.advance(250);
   await page.idle();
   page.run_frame();
@@ -1407,6 +1416,51 @@ test("a new device can publish before a lost device's upload completes", async (
   expect(ready(target)).toBe("ready");
   expect(page.leg.record.textures).toHaveLength(1);
   runtime.dispose();
+});
+
+test("a stopped document stays native when another text controller arrives", async () => {
+  const page = make_page();
+  const runtime = page.install();
+  await page.idle();
+  gpu_lifecycle(page.document).stop();
+
+  const next = page.install();
+  await next.refresh();
+  page.change_text();
+  page.visibility("visible");
+  await page.idle();
+
+  expect(page.opened).toBe(1);
+  expect(page.panel.children).toHaveLength(0);
+  expect(page.frames.size).toBe(0);
+  expect(page.timers.size).toBe(0);
+  expect(next.budget.report().effects).toEqual([]);
+  runtime.dispose();
+  next.dispose();
+});
+
+test("a hold expiring in a background tab cannot start a replacement renderer", async () => {
+  const page = make_page({ reduced_motion: true });
+  const first = page.install();
+  await page.idle();
+  first.dispose();
+  page.visibility("hidden");
+  page.advance(1500);
+
+  page.leg = fake_leg();
+  const next = page.install();
+  await page.idle();
+  expect(page.opened).toBe(1);
+  expect(page.frames.size).toBe(0);
+
+  page.visibility("visible");
+  page.run_frame();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(page.opened).toBe(2);
+  expect(page.panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  next.dispose();
 });
 
 test("hidden installs wait for visibility, then reuse the capture on a second wake", async () => {

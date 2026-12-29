@@ -31,7 +31,8 @@
 //   --shared <directory> Check a mixed page, its quality levels and device loss.
 //   --windows <directory> Check the window host on both backends: what it shows,
 //                        when it rests, and how each failure ends.
-//   --routes <rounds>    Stress body swaps and history restores on both backends.
+//   --routes <rounds>    Check animated swaps, history, BFCache and recovery
+//                        under CSP on both backends. Requires BFCache enabled.
 
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdirSync, statSync } from "node:fs";
@@ -149,13 +150,27 @@ const server = Bun.serve({
   port,
   hostname: "127.0.0.1",
   async fetch(request) {
-    const [, name, ...rest] = new URL(request.url).pathname.split("/");
+    const url = new URL(request.url);
+    const [, name, ...rest] = url.pathname.split("/");
+
+    if (routes && name === "away")
+      return new Response("<!doctype html><title>Other document</title><link rel=icon href=data:,>", {
+        headers: { "Content-Type": "text/html" },
+      });
+
     const file = Bun.file(
       join(work, `dist-${name}`, rest.join("/") || "index.html"),
     );
-    return (await file.exists())
-      ? new Response(file)
-      : new Response("not found", { status: 404 });
+
+    if (!(await file.exists())) return new Response("not found", { status: 404 });
+
+    const response = new Response(file);
+    if (routes)
+      response.headers.set("Content-Security-Policy", url.searchParams.has("block-wasm")
+        ? "script-src 'self'"
+        : "script-src 'self' 'wasm-unsafe-eval'");
+
+    return response;
   },
 });
 
@@ -170,6 +185,8 @@ const browser = browser_url
   : await puppeteer.launch({
       executablePath: executable,
       headless: true,
+      // Puppeteer disables history caching even when the browser supports it.
+      ignoreDefaultArgs: routes ? ["--disable-back-forward-cache"] : [],
       args: [
         "--no-sandbox",
         "--ignore-gpu-blocklist",

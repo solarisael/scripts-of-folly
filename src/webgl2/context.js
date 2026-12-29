@@ -11,11 +11,13 @@ import {
   write_texture,
 } from "./textures.js";
 
-export const init = async () => {
-  const canvas =
-    typeof OffscreenCanvas === "function"
-      ? new OffscreenCanvas(1, 1)
-      : document.createElement("canvas");
+function create_context(doc) {
+  const view = doc?.defaultView ?? globalThis;
+  const Canvas = view.OffscreenCanvas ?? globalThis.OffscreenCanvas;
+  const canvas = typeof Canvas === "function" ? new Canvas(1, 1) : doc?.createElement("canvas");
+
+  if (!canvas) throw new Error("No canvas is available for WebGL2.");
+
   const gl = canvas.getContext("webgl2", {
     alpha: true,
     premultipliedAlpha: true,
@@ -26,22 +28,13 @@ export const init = async () => {
 
   if (!gl) throw new Error("WebGL2 is unavailable.");
 
-  const listeners = new Set();
-  let resolve_lost;
-  const lost = new Promise((resolve) => {
-    resolve_lost = resolve;
-  });
-
-  // A restored canvas cannot make the programs of this GPU valid again.
-  canvas.addEventListener("webglcontextlost", () => {
-    gpu.context_lost = true;
-    gpu.programs.clear();
-    resolve_lost({ reason: "unknown", message: "WebGL2 context lost." });
-  });
-
   gl.bindVertexArray(gl.createVertexArray());
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
+  return { gl, canvas };
+}
+
+function error_scopes(gl, report) {
   // Mirrors pushErrorScope/popErrorScope: the scope opens with a clear error
   // flag, and the pop returns the first WebGL2 error inside it, or null.
   const read_error = () => {
@@ -55,8 +48,25 @@ export const init = async () => {
   const push_error_scope = () => {
     const earlier = read_error();
 
-    if (earlier) gpu.report(earlier);
+    if (earlier) report(earlier);
   };
+
+  return { read_error, push_error_scope };
+}
+
+export const init = async ({ document: doc = globalThis.document } = {}) => {
+  const { gl, canvas } = create_context(doc);
+  const listeners = new Set();
+
+  const { read_error, push_error_scope } = error_scopes(gl, (error) => gpu.report(error));
+  const { promise: lost, resolve: resolve_lost } = Promise.withResolvers();
+
+  // A restored canvas cannot make the programs of this GPU valid again.
+  function context_lost() {
+    gpu.context_lost = true;
+    gpu.programs.clear();
+    resolve_lost({ reason: "unknown", message: "WebGL2 context lost." });
+  }
 
   const gpu = {
     kind: "webgl2",
@@ -107,16 +117,19 @@ export const init = async () => {
       if (gpu.disposed) return;
 
       gpu.disposed = true;
+      canvas.removeEventListener?.("webglcontextlost", context_lost);
       gpu.programs.clear();
 
       for (const surface of [...gpu.surfaces.keys()]) surface.dispose();
 
       resolve_lost({ reason: "destroyed", message: "WebGL2 gpu disposed." });
-      gpu_lifecycle().retire(() => {
+      gpu_lifecycle(doc).retire(() => {
         if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
       });
     },
   };
+
+  canvas.addEventListener("webglcontextlost", context_lost, { once: true });
 
   return gpu;
 };

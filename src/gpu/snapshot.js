@@ -13,8 +13,14 @@ function restore(node) {
     node.removeAttribute(PANEL_READY_ATTRIBUTE);
     node.removeAttribute("data-folly-positioned");
   }
-  if (!windows.has(node)) node.removeAttribute("data-folly-window-state");
-  if (!surfaces.has(node) && node.matches?.(".folly-gpu-presenter, .folly-window-canvas"))
+  if (!windows.has(node)) {
+    node.removeAttribute("data-folly-window-state");
+    node.removeAttribute("data-folly-window");
+    node.style?.removeProperty?.("--folly_window_inset_x");
+    node.style?.removeProperty?.("--folly_window_inset_y");
+  }
+
+  if (!surfaces.has(node) && node.matches?.(".folly-gpu-presenter, .folly-window-canvas, .folly-gpu-canvas"))
     node.remove();
 }
 
@@ -23,7 +29,7 @@ export function restore_snapshot(root) {
 
   const nodes = (root.querySelectorAll ? root : root.documentElement)?.querySelectorAll?.(
     `[${TEXT_READY_ATTRIBUTE}], [${PANEL_READY_ATTRIBUTE}], [data-folly-positioned], ` +
-    "[data-folly-window-state], .folly-gpu-presenter, .folly-window-canvas",
+    "[data-folly-window], [data-folly-window-state], .folly-gpu-presenter, .folly-window-canvas, .folly-gpu-canvas",
   );
 
   for (const node of nodes ?? []) restore(node);

@@ -11,7 +11,7 @@ export function effect_dpr(view) {
 // Adds a presenter to `target`. Null when the target cannot hold one.
 export function create_presentation(target, width, height) {
   const document_value = target.ownerDocument;
-  const view = document_value.defaultView;
+  const view = document_value.defaultView ?? globalThis;
   const canvas = document_value.createElement("canvas");
   const needs_position_marker = !target.hasAttribute("data-folly-positioned");
   const needs_position = view.getComputedStyle(target).position === "static";
@@ -58,7 +58,10 @@ export function dispose_presentation(item) {
   if (!presentation) return;
 
   const { target } = item;
+
+  surfaces.delete(presentation.canvas);
   presentation.canvas.remove();
+
   if (presenters.get(target) === presentation.canvas) presenters.delete(target);
   if (presentation.owns_position)
     target.removeAttribute("data-folly-positioned");

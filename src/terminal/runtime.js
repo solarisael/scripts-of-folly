@@ -89,6 +89,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   const motion_query = matchMedia("(prefers-reduced-motion: reduce)");
   const frame_gate = create_frame_gate(options.read_frame_limit);
   const frames = gpu_lifecycle(host.ownerDocument);
+  const visit = frames.signalFor({ persistent: true });
   const values = {
     resolution: [1, 1],
     time: 0,
@@ -334,6 +335,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   document.addEventListener("visibilitychange", sync);
 
   const stop_observing = () => {
+    visit.removeEventListener("abort", controller.dispose);
     resize_observer.disconnect();
     intersection_observer?.disconnect();
     leave_display();
@@ -354,7 +356,11 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
     },
   };
   host[TERMINAL_RUNTIME] = controller;
-  sync();
+  if (visit.aborted) controller.dispose();
+  else {
+    visit.addEventListener("abort", controller.dispose, { once: true });
+    sync();
+  }
 
   return controller;
 };

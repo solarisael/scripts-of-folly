@@ -1,280 +1,544 @@
-// Browser timestamps and periods cross the ABI in wrapping microseconds.
-const TICK: u32 = 1;
-const TIMER: u32 = 2;
-const DRAW: u32 = 4;
-const FINISHED: u32 = 8;
-const AGAIN: u32 = 16;
-const CLEAR_TIMER: u32 = 32;
-const REFRESH: u32 = 16_667;
+use crate::Event;
 
-#[derive(PartialEq)]
+pub const FRAME_ACTION_NONE: u32 = 0;
+pub const FRAME_ACTION_TICK: u32 = 1;
+pub const FRAME_ACTION_TIMER: u32 = 2;
+pub const FRAME_ACTION_DRAW: u32 = 4;
+pub const FRAME_ACTION_FINISHED: u32 = 8;
+pub const FRAME_ACTION_AGAIN: u32 = 16;
+pub const FRAME_ACTION_CLEAR_TIMER: u32 = 32;
+pub const FRAME_ACTION_CANCEL_TICK: u32 = 64;
+pub const FRAME_ACTION_CLEAR_CAPTURES: u32 = 128;
+pub const FRAME_ACTION_RELEASE: u32 = 256;
+pub const FRAME_ACTION_INVALID: u32 = 512;
+
+pub const FRAME_STATE_CLEAN: u32 = 0;
+pub const FRAME_STATE_VISIBILITY: u32 = 1;
+pub const FRAME_STATE_DIRTY: u32 = 2;
+
+const DEFAULT_REFRESH_MS: f64 = 1000.0 / 60.0;
+const TICK_TOLERANCE_MS: f64 = 1.0;
+const MAX_TIMEOUT_MS: f64 = i32::MAX as f64;
+const SAMPLE_COUNT: usize = 9;
+
+struct Refresh {
+    probe: Option<f64>,
+    samples: [f64; SAMPLE_COUNT],
+    count: usize,
+    cursor: usize,
+    period: f64,
+}
+
+impl Refresh {
+    fn new() -> Self {
+        Self {
+            probe: None,
+            samples: [0.0; SAMPLE_COUNT],
+            count: 0,
+            cursor: 0,
+            period: DEFAULT_REFRESH_MS,
+        }
+    }
+
+    // A probe spans adjacent rAF timestamps, even when rendering takes several ticks.
+    fn sample(&mut self, now: f64) {
+        let Some(start) = self.probe.take() else {
+            return;
+        };
+
+        let delta = now - start;
+
+        // Exclude duplicate ticks and background suspensions (10–1000 Hz).
+        if !(1.0..=100.0).contains(&delta) {
+            return;
+        }
+
+        let Some(sample) = self.samples.get_mut(self.cursor) else {
+            return;
+        };
+
+        *sample = delta;
+        self.cursor = (self.cursor + 1) % SAMPLE_COUNT;
+        self.count = (self.count + 1).min(SAMPLE_COUNT);
+
+        if let Some(median) = self.median() {
+            self.period = median;
+        }
+    }
+
+    // Sort a copy so the next sample still replaces the oldest one.
+    fn median(&self) -> Option<f64> {
+        let mut ordered = self.samples;
+        let window = ordered.get_mut(..self.count)?;
+
+        window.sort_unstable_by(f64::total_cmp);
+
+        let lower = window.get(self.count.checked_sub(1)? / 2)?;
+        let upper = window.get(self.count / 2)?;
+        Some((lower + upper) / 2.0)
+    }
+}
+
+struct Draw {
+    timestamp: f64,
+    period: f64,
+    valid: bool,
+    motion: bool,
+    submitted: bool,
+    requested: bool,
+}
+
 enum Phase {
     Idle,
-    Waiting,
+    Waiting { delay: f64 },
     Queued,
-    Drawing,
+    Drawing(Draw),
 }
-use Phase::*;
 
 pub struct State {
     phase: Phase,
-    token: u32,
-    timer: u32,
-    delay: u32,
-    valid: bool,
-    motion: bool,
-    requested: bool,
+    draw_generation: u32,
+    timer_generation: u32,
+    pending: u32,
     text: u32,
     continuous: bool,
-    previous: Option<u32>,
-    elapsed: u64,
-    gap: u32,
-    period: u32,
-    probe: Option<u32>,
-    samples: [u32; 60],
-    cursor: usize,
+    previous: Option<f64>,
+    elapsed: f64,
+    gap: f64,
+    period: f64,
+    refresh: Refresh,
+}
+
+fn next_generation(current: u32) -> u32 {
+    current.wrapping_add(1).max(1)
+}
+
+fn valid_time(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
 }
 
 impl State {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            phase: Idle,
-            token: 0,
-            timer: 0,
-            delay: 0,
-            valid: false,
-            motion: false,
-            requested: false,
-            text: 2,
+            phase: Phase::Idle,
+            draw_generation: 0,
+            timer_generation: 0,
+            pending: FRAME_ACTION_NONE,
+            text: FRAME_STATE_DIRTY,
             continuous: false,
             previous: None,
-            elapsed: 0,
-            gap: 0,
-            period: 0,
-            probe: None,
-            samples: [u32::MAX; 60],
-            cursor: 0,
+            elapsed: 0.0,
+            gap: 0.0,
+            period: DEFAULT_REFRESH_MS,
+            refresh: Refresh::new(),
         }
     }
 
-    fn remaining(&self, now: u32, period: u32) -> u32 {
+    pub fn drawing(&self) -> bool {
+        matches!(self.phase, Phase::Drawing(_))
+    }
+
+    fn live(&self, token: u32) -> bool {
+        self.draw_generation == token && matches!(&self.phase, Phase::Drawing(draw) if draw.valid)
+    }
+
+    fn remaining(&self, now: f64, period: f64) -> f64 {
         self.previous
-            .map_or(0, |t| period.saturating_sub(now.wrapping_sub(t)))
+            .map_or(0.0, |prev| (period - (now - prev).max(0.0)).max(0.0))
     }
 
     fn queue(&mut self) -> u32 {
-        self.phase = Queued;
-        TICK
+        self.phase = Phase::Queued;
+        FRAME_ACTION_TICK
     }
 
-    fn schedule(&mut self, now: u32, period: u32) -> u32 {
-        if self.phase == Drawing {
-            self.requested = true;
-        }
-        if self.phase != Idle {
-            return 0;
+    fn schedule(&mut self, now: f64, period: f64) -> u32 {
+        if !valid_time(now) || !valid_time(period) {
+            return FRAME_ACTION_INVALID;
         }
 
-        // Wake one refresh early and check the deadline again on the actual tick.
-        self.delay = self.remaining(now, period).saturating_sub(REFRESH);
-        if self.delay > 1000 {
-            self.phase = Waiting;
-            self.timer = self.timer.wrapping_add(1);
-            TIMER
-        } else {
-            self.queue()
-        }
-    }
-
-    fn submit(&mut self, now: u32, period: u32, flags: u32, again: bool) -> u32 {
-        let delta = match self.previous {
-            Some(t) if self.continuous => now.wrapping_sub(t),
-            _ => 0,
-        };
-        self.gap = if flags == 1 { 0 } else { delta };
-        if flags & 1 != 0 {
-            self.elapsed = 0;
-        } else {
-            self.elapsed = self.elapsed.wrapping_add(delta as u64);
-        }
-
-        self.previous = Some(now);
-        self.period = period;
-
-        if period == 0 {
-            let min = self.samples.iter().copied().min().unwrap_or(u32::MAX);
-            self.period = if min == u32::MAX { REFRESH } else { min };
-
-            if again {
-                self.probe = Some(now);
-                return TICK;
+        match &mut self.phase {
+            Phase::Drawing(draw) => {
+                draw.requested = true;
+                return FRAME_ACTION_NONE;
             }
+            Phase::Waiting { .. } | Phase::Queued => return FRAME_ACTION_NONE,
+            Phase::Idle => {}
         }
-        0
+
+        // Wake one refresh early. Only the actual display tick can authorize a draw.
+        let delay = self.remaining(now, period) - self.refresh.period;
+
+        if delay <= TICK_TOLERANCE_MS {
+            return self.queue();
+        }
+
+        self.timer_generation = next_generation(self.timer_generation);
+        self.phase = Phase::Waiting {
+            delay: delay.min(MAX_TIMEOUT_MS),
+        };
+
+        FRAME_ACTION_TIMER
     }
 
-    fn begin(&mut self, now: u32, period: u32) -> u32 {
-        if self.remaining(now, period) > 1000 {
-            return TICK;
+    fn cancel_timer(&mut self) -> u32 {
+        if !matches!(self.phase, Phase::Waiting { .. }) {
+            return FRAME_ACTION_NONE;
         }
 
-        self.phase = Drawing;
-        self.token = self.token.wrapping_add(1);
+        self.timer_generation = next_generation(self.timer_generation);
+        self.phase = Phase::Idle;
+        FRAME_ACTION_CLEAR_TIMER
+    }
 
-        self.valid = true;
-        self.motion = true;
-        self.requested = false;
+    fn begin(&mut self, now: f64, period: f64) -> u32 {
+        if !matches!(self.phase, Phase::Queued) {
+            return FRAME_ACTION_NONE;
+        }
 
-        DRAW
+        if !valid_time(now) || !valid_time(period) {
+            return FRAME_ACTION_INVALID;
+        }
+
+        if self.remaining(now, period) > TICK_TOLERANCE_MS {
+            self.phase = Phase::Idle;
+            return self.schedule(now, period);
+        }
+
+        self.draw_generation = next_generation(self.draw_generation);
+        self.phase = Phase::Drawing(Draw {
+            timestamp: now,
+            period,
+            valid: true,
+            motion: true,
+            submitted: false,
+            requested: false,
+        });
+
+        FRAME_ACTION_DRAW
+    }
+
+    fn submit(&mut self, token: u32, still: bool, again: bool) -> u32 {
+        let Phase::Drawing(draw) = &mut self.phase else {
+            return FRAME_ACTION_NONE;
+        };
+
+        if token != self.draw_generation || !draw.valid || draw.submitted {
+            return FRAME_ACTION_NONE;
+        }
+
+        draw.submitted = true;
+        let now = draw.timestamp;
+        let prev = self.previous.unwrap_or(now);
+
+        self.gap = if self.continuous && !still {
+            (now - prev).max(0.0)
+        } else {
+            0.0
+        };
+
+        self.elapsed = if still {
+            0.0
+        } else {
+            (self.elapsed + self.gap).min(f64::MAX)
+        };
+        self.previous = Some(prev.max(now));
+
+        if draw.period != 0.0 {
+            self.period = draw.period;
+            return FRAME_ACTION_NONE;
+        }
+
+        self.period = self.refresh.period;
+
+        if !again {
+            return FRAME_ACTION_NONE;
+        }
+
+        self.refresh.probe = Some(now);
+        FRAME_ACTION_TICK
+    }
+
+    fn finish(&mut self, token: u32, again: bool) -> u32 {
+        let Phase::Drawing(draw) = &self.phase else {
+            return FRAME_ACTION_NONE;
+        };
+
+        if self.draw_generation != token {
+            return FRAME_ACTION_NONE;
+        }
+
+        self.continuous = draw.requested || (draw.valid && again);
+        self.phase = Phase::Idle;
+
+        if self.continuous {
+            return FRAME_ACTION_FINISHED | FRAME_ACTION_AGAIN;
+        }
+
+        if self.refresh.probe.take().is_some() {
+            return FRAME_ACTION_FINISHED | FRAME_ACTION_CANCEL_TICK;
+        }
+
+        FRAME_ACTION_FINISHED
     }
 
     fn reset(&mut self, motion: bool) -> u32 {
         if motion {
-            self.motion = false;
-            self.elapsed = 0;
+            if let Phase::Drawing(draw) = &mut self.phase {
+                draw.motion = false;
+            }
+            self.elapsed = 0.0;
         }
 
         self.previous = None;
-        if self.phase == Waiting {
-            CLEAR_TIMER | self.queue()
-        } else {
-            0
+        self.gap = 0.0;
+        let actions = self.cancel_timer();
+
+        if actions == FRAME_ACTION_NONE {
+            return actions;
         }
+
+        actions | self.queue()
     }
 
-    fn stop(&mut self, release: bool, swap: bool) {
-        self.previous = None;
-        self.probe = None;
+    fn stop(&mut self, release: bool) -> u32 {
+        let actions = FRAME_ACTION_CANCEL_TICK | self.cancel_timer();
 
-        self.valid = false;
+        self.previous = None;
+        self.gap = 0.0;
         self.continuous = false;
-        self.requested = false;
 
-        // Hidden pages and swaps fence the output but must drain the submission.
-        if self.phase != Drawing || release {
-            self.phase = Idle;
-        }
-        if swap || release {
-            self.text = 2;
-        }
+        self.refresh.probe = None;
+        self.text = FRAME_STATE_DIRTY;
+
+        // Hide and swap fence the output but must drain a shared renderer. A
+        // released device may never complete, so its token loses ownership now.
         if release {
-            self.elapsed = 0;
-        }
-    }
-
-    fn finish(&mut self, token: u32, again: bool) -> u32 {
-        if self.phase != Drawing || self.token != token {
-            return 0;
+            self.elapsed = 0.0;
+            self.phase = Phase::Idle;
+            return actions | FRAME_ACTION_RELEASE | FRAME_ACTION_CLEAR_CAPTURES;
         }
 
-        self.phase = Idle;
-        self.continuous = self.requested || (self.valid && again);
-        self.valid = false;
-
-        FINISHED | if self.continuous { AGAIN } else { 0 }
-    }
-
-    pub fn step(&mut self, op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
-        match op {
-            100 => return (self.phase == Drawing) as u32,
-            101 => {
-                let action = if c != 0 { self.schedule(a, b) } else { 0 };
-                return action | (d & TICK);
-            }
-            102 if self.phase == Waiting && a == self.timer => return self.queue(),
-            // Re-read the phase after invoking captures: reset, stop or swap may have run.
-            103 if self.phase == Queued => return self.begin(a, b),
-            104 => return self.reset(false),
-            105 => {
-                self.text = 2;
-                self.requested |= self.phase == Drawing;
-            }
-
-            106 => self.stop(a != 0, false),
-            107 => return self.token,
-            108 => return self.finish(a, b != 0),
-            109 => self.stop(false, true),
-            _ => return self.clock(op, a, b, c, d),
-        }
-        0
-    }
-
-    fn clock(&mut self, op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
-        match op {
-            110 if self.valid => return self.submit(a, b, c, d != 0),
-            111 => return self.period,
-            112 => return self.gap,
-            113 => return (self.elapsed / 1000) as u32,
-            114 => return core::mem::take(&mut self.text),
-            115 => self.text = self.text.max(1),
-            116 => return self.reset(true),
-
-            121 => self.sample(a),
-            _ => return self.check(op, a, b, c, d),
+        if let Phase::Drawing(draw) = &mut self.phase {
+            draw.valid = false;
+            draw.requested = false;
+        } else {
+            self.phase = Phase::Idle;
         }
 
-        0
+        actions
     }
 
-    fn sample(&mut self, now: u32) {
-        if let Some(start) = self.probe.take() {
-            let delta = now.wrapping_sub(start);
-            if delta > 2000 && delta < 100_000 {
-                self.samples[self.cursor] = delta;
-                self.cursor = (self.cursor + 1) % self.samples.len();
-            }
-        }
-    }
+    pub fn transition(&mut self, event: Event) {
+        let actions = match event {
+            Event::Swap => self.stop(false) | FRAME_ACTION_CLEAR_CAPTURES,
+            Event::Hide(true) | Event::Visibility(true) => self.stop(false),
+            Event::Hide(false) | Event::Stop | Event::Lost => self.stop(true),
+            Event::Swapped | Event::Show | Event::Visibility(false) => FRAME_ACTION_NONE,
+        };
 
-    fn check(&self, op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
-        match op {
-            117 | 118 => (self.valid && self.token == a && (op == 117 || self.motion)) as u32,
-            119 => self.timer,
-            120 => self.delay,
-            122 => (a == b && c == d) as u32,
-            _ => 0,
+        self.pending |= actions;
+    }
+}
+
+engine_api! {
+    fn frame_available(&mut self) -> bool {
+        !self.stopped && !self.hidden && !self.swapping
+    }
+    fn frame_take_actions(&mut self) -> u32 {
+        core::mem::take(&mut self.frame.pending)
+    }
+    fn frame_schedule(&mut self, now: f64, period: f64) -> u32 {
+        if self.frame_available() { self.frame.schedule(now, period) } else { FRAME_ACTION_NONE }
+    }
+    fn frame_needs_tick(&mut self) -> bool {
+        matches!(self.frame.phase, Phase::Queued) || self.frame.refresh.probe.is_some()
+    }
+    fn frame_timer(&mut self) -> u32 {
+        if matches!(self.frame.phase, Phase::Waiting { .. }) { self.frame.timer_generation } else { 0 }
+    }
+    fn frame_delay(&mut self) -> f64 {
+        match self.frame.phase {
+            Phase::Waiting { delay } => delay,
+            _ => 0.0,
         }
     }
+    fn frame_timer_fired(&mut self, token: u32) -> u32 {
+        if token != 0 && token == self.frame_timer() { self.frame.queue() } else { FRAME_ACTION_NONE }
+    }
+    fn frame_sample(&mut self, now: f64) -> () {
+        self.frame.refresh.sample(now);
+    }
+    fn frame_begin(&mut self, now: f64, period: f64) -> u32 {
+        if self.frame_available() { self.frame.begin(now, period) } else { FRAME_ACTION_NONE }
+    }
+    fn frame_token(&mut self) -> u32 {
+        if self.frame.drawing() { self.frame.draw_generation } else { 0 }
+    }
+    fn frame_submit(&mut self, token: u32, still: bool, again: bool) -> u32 {
+        self.frame.submit(token, still, again)
+    }
+    fn frame_period(&mut self) -> f64 { self.frame.period }
+    fn frame_gap(&mut self) -> f64 { self.frame.gap }
+    fn frame_elapsed(&mut self) -> f64 { self.frame.elapsed }
+    fn frame_take_text(&mut self) -> u32 {
+        core::mem::replace(&mut self.frame.text, FRAME_STATE_CLEAN)
+    }
+    fn frame_check_visibility(&mut self) -> () {
+        self.frame.text = self.frame.text.max(FRAME_STATE_VISIBILITY);
+    }
+    fn frame_invalidate(&mut self) -> () {
+        self.frame.text = FRAME_STATE_DIRTY;
+        if self.frame_available() && let Phase::Drawing(draw) = &mut self.frame.phase {
+            draw.requested = true;
+        }
+    }
+    fn frame_live(&mut self, token: u32) -> bool { self.frame.live(token) }
+    fn frame_text_live(&mut self, token: u32) -> bool {
+        self.frame.live(token) && matches!(&self.frame.phase, Phase::Drawing(draw) if draw.motion)
+    }
+    fn frame_finish(&mut self, token: u32, again: bool) -> u32 {
+        self.frame.finish(token, again)
+    }
+    fn frame_reset_clock(&mut self) -> u32 { self.frame.reset(false) }
+    fn frame_reset_motion(&mut self) -> u32 { self.frame.reset(true) }
+    fn frame_stop(&mut self, release: bool) -> u32 { self.frame.stop(release) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DocumentEngine;
+
+    fn draw(engine: &mut DocumentEngine, now: f64, period: f64) -> u32 {
+        assert_eq!(engine.frame_schedule(now, period), FRAME_ACTION_TICK);
+        assert_eq!(engine.frame_begin(now, period), FRAME_ACTION_DRAW);
+        engine.frame_token()
+    }
 
     #[test]
     fn reset_during_capture_revokes_timer_and_draws_on_current_tick() {
-        let mut s = State::new();
-        let mut send = |op, a, b| s.step(op, a, b, 1, 0);
-        assert_eq!(send(101, 0, 50000), TICK);
-        assert_eq!(send(103, 0, 50000), DRAW);
-        send(110, 0, 50000);
-        send(108, 1, 0);
-        assert_eq!(send(101, 1, 50000), TIMER);
-        let timer = send(119, 0, 0);
-        assert_eq!(send(104, 0, 0), CLEAR_TIMER | TICK);
-        send(105, 0, 0);
-        assert_eq!(send(103, 2, 50000), DRAW);
-        assert_eq!(send(102, timer, 0), 0);
-        assert_eq!(send(114, 0, 0), 2);
+        let mut engine = DocumentEngine::new();
+        let token = draw(&mut engine, 0.0, 50.0);
+        engine.frame_submit(token, true, false);
+        engine.frame_finish(token, false);
+        assert_eq!(engine.frame_schedule(1.0, 50.0), FRAME_ACTION_TIMER);
+        let timer = engine.frame_timer();
+        assert_eq!(
+            engine.frame_reset_clock(),
+            FRAME_ACTION_CLEAR_TIMER | FRAME_ACTION_TICK
+        );
+        engine.frame_invalidate();
+        assert_eq!(engine.frame_begin(2.0, 50.0), FRAME_ACTION_DRAW);
+        assert_eq!(engine.frame_timer_fired(timer), FRAME_ACTION_NONE);
+        assert_eq!(engine.frame_take_text(), FRAME_STATE_DIRTY);
+    }
+
+    fn wait_for_next_frame(engine: &mut DocumentEngine, now: f64) -> u32 {
+        let token = draw(engine, now, 50.0);
+        engine.frame_submit(token, false, true);
+        engine.frame_finish(token, true);
+        assert_eq!(engine.frame_schedule(now + 1.0, 50.0), FRAME_ACTION_TIMER);
+        engine.frame_timer()
+    }
+
+    #[test]
+    fn cancellation_revokes_waiters_even_across_immediate_restart() {
+        let mut engine = DocumentEngine::new();
+        let timer = wait_for_next_frame(&mut engine, 0.0);
+
+        engine.route_swap();
+        assert_ne!(engine.frame_take_actions() & FRAME_ACTION_CLEAR_TIMER, 0);
+        assert_eq!(engine.frame_timer(), 0);
+        assert_ne!(engine.frame.timer_generation, timer);
+        assert_eq!(engine.frame_schedule(2.0, 50.0), FRAME_ACTION_NONE);
+
+        engine.route_swapped();
+        let replacement = wait_for_next_frame(&mut engine, 2.0);
+        assert_eq!(engine.frame_timer_fired(timer), FRAME_ACTION_NONE);
+        assert_eq!(engine.frame_timer(), replacement);
+        assert_ne!(engine.frame_stop(false) & FRAME_ACTION_CLEAR_TIMER, 0);
+    }
+
+    #[test]
+    fn lifecycle_interruptions_cancel_the_pacing_timer() {
+        let mut engine = DocumentEngine::new();
+        let timer = wait_for_next_frame(&mut engine, 0.0);
+
+        engine.page_hide(true);
+        assert_ne!(engine.frame_take_actions() & FRAME_ACTION_CLEAR_TIMER, 0);
+        assert_eq!(engine.frame_timer_fired(timer), FRAME_ACTION_NONE);
+        assert_eq!(engine.frame_schedule(1.0, 50.0), FRAME_ACTION_NONE);
+
+        engine.page_show();
+        wait_for_next_frame(&mut engine, 2.0);
+        engine.visibility_changed(true);
+        assert_ne!(engine.frame_take_actions() & FRAME_ACTION_CLEAR_TIMER, 0);
+        assert_eq!(engine.frame_schedule(3.0, 50.0), FRAME_ACTION_NONE);
+
+        engine.visibility_changed(false);
+        wait_for_next_frame(&mut engine, 4.0);
+        engine.on_device_lost();
+        assert_ne!(engine.frame_take_actions() & FRAME_ACTION_CLEAR_TIMER, 0);
+
+        let last = wait_for_next_frame(&mut engine, 6.0);
+        engine.engine_stop();
+        assert_ne!(engine.frame_take_actions() & FRAME_ACTION_CLEAR_TIMER, 0);
+        assert_eq!(engine.frame_timer_fired(last), FRAME_ACTION_NONE);
+        assert_eq!(engine.frame_schedule(7.0, 50.0), FRAME_ACTION_NONE);
     }
 
     #[test]
     fn swaps_drain_but_loss_releases_and_late_finish_is_inert() {
-        let mut s = State::new();
-        let mut send = |op, a| s.step(op, a, 0, 1, 0);
-        send(101, 0);
-        send(103, 0);
-        let old = send(107, 0);
-        send(109, 0);
-        assert_eq!(send(117, old), 0);
-        assert_eq!(send(100, 0), 1);
-        send(106, 1);
-        send(101, 0);
-        send(103, 1);
-        assert_eq!(send(108, old), 0);
-        assert_eq!(send(100, 0), 1);
-        send(105, 0);
-        let current = send(107, 0);
-        assert_eq!(send(108, current), FINISHED | AGAIN);
+        let mut engine = DocumentEngine::new();
+        let old = draw(&mut engine, 0.0, 0.0);
+        engine.route_swap();
+        assert!(!engine.frame_live(old));
+        assert!(engine.frame.drawing());
+        engine.route_swapped();
+        engine.on_device_lost();
+        let current = draw(&mut engine, 1.0, 0.0);
+        assert_eq!(engine.frame_finish(old, true), FRAME_ACTION_NONE);
+        assert!(engine.frame_live(current));
+        engine.frame_invalidate();
+        assert_eq!(
+            engine.frame_finish(current, false),
+            FRAME_ACTION_FINISHED | FRAME_ACTION_AGAIN
+        );
+    }
+
+    #[test]
+    fn motion_is_monotonic_across_backward_ticks_and_zero_for_stills() {
+        let mut engine = DocumentEngine::new();
+        for (now, still, gap, elapsed) in [
+            (5_000_000.0, false, 0.0, 0.0),
+            (5_000_016.5, false, 16.5, 16.5),
+            (5_000_016.499, false, 0.0, 16.5),
+            (5_000_032.0, false, 15.5, 32.0),
+            (5_000_048.0, true, 0.0, 0.0),
+        ] {
+            let token = draw(&mut engine, now, 0.0);
+            engine.frame_submit(token, still, true);
+            assert_eq!(engine.frame_gap(), gap);
+            assert_eq!(engine.frame_elapsed(), elapsed);
+            engine.frame_finish(token, true);
+        }
+    }
+
+    #[test]
+    fn refresh_uses_raf_pairs_not_completion_time_or_the_fastest_outlier() {
+        let mut engine = DocumentEngine::new();
+        let mut now = 0.0;
+        for delta in [8.0, 8.0, 2.0, 8.0, 30.0, f64::NAN, -1.0] {
+            let token = draw(&mut engine, now, 0.0);
+            assert_eq!(engine.frame_submit(token, false, true), FRAME_ACTION_TICK);
+            engine.frame_sample(now + delta);
+            engine.frame_finish(token, true);
+            now += 48.0;
+        }
+        let token = draw(&mut engine, now, 0.0);
+        engine.frame_submit(token, false, false);
+        assert_eq!(engine.frame_period(), 8.0);
+        assert!(!engine.frame_needs_tick());
     }
 }

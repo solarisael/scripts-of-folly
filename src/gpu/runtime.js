@@ -7,6 +7,8 @@
 //   ./frame_loop.js    when a frame draws, and the frame itself
 //   ./lifecycle.js     the renderer: boot, loss and disposal
 import { engine } from "../engine/index.js";
+import { native_budget } from "./budget.js";
+import { restore_snapshot } from "./snapshot.js";
 import { WIDE_CAPTURE_PADDING } from "./blur_levels.js";
 import { capture_text, resize_key } from "./text_capture.js";
 import { read_effect_parameters } from "./parameters.js";
@@ -67,7 +69,7 @@ const STATIC_EFFECTS = new Set(["blur", "chroma", "gradient", "rainbow", "skill_
 function make_panel_capture(element) {
   const document_value = element.ownerDocument;
   const rect = element.getBoundingClientRect();
-  const style = document_value.defaultView.getComputedStyle(element);
+  const style = (document_value.defaultView ?? globalThis).getComputedStyle(element);
   const canvas = document_value.createElement("canvas");
   canvas.width = 1;
   canvas.height = 1;
@@ -92,16 +94,36 @@ export { gpu_lifecycle } from "./admission.js";
 export { shared_gpu } from "./shared.js";
 export { capture_text } from "./text_capture.js";
 export { open_webgpu, webgpu_init_options, within as within_gpu_limit } from "./open_gpu.js";
+function native_effects(root) {
+  let active = true;
+  if (root) restore_snapshot(root);
+
+  return {
+    budget: native_budget(),
+    async refresh() {
+      if (active && root) restore_snapshot(root);
+    },
+    dispose() { active = false; },
+  };
+}
+
 export function install_gpu_effects({
-  root = document,
+  root = globalThis.document,
   zone,
   backend = "auto",
   open_gpu = undefined,
   ignore_mutation = undefined,
   water,
 } = {}) {
-  const document_value = root.nodeType === 9 ? root : root.ownerDocument;
-  const view = document_value.defaultView || globalThis;
+  const document_value = root?.nodeType === 9 ? root : root?.ownerDocument;
+  if (!document_value) return native_effects(root);
+
+  const view = document_value.defaultView ?? globalThis;
+  const e = engine(document_value);
+  if (e.stopped || !view.getComputedStyle || !view.requestAnimationFrame)
+    return native_effects(root);
+
+  const clock = view.setTimeout ? view : globalThis;
   const scene = scene_for(document_value);
   const query_root =
     root.nodeType === 9 ? document_value.documentElement : root;
@@ -134,15 +156,17 @@ export function install_gpu_effects({
     root, items, restore_target, restore_all_targets,
     release: release_targets, recover: refresh,
   }, "text");
-  const e = engine(document_value);
-  const alive = (token) => !disposed && lifecycle.is_alive(token.device) &&
-    e.step(122, token.route, e.epoch, token.device, lifecycle.epoch);
+  if (lifecycle.dead) return native_effects(root);
+
+  const alive = (token) => !disposed && token.route === e.epoch && lifecycle.is_alive(token.device);
+
+  cleanup.push(e.on("stop", dispose));
 
   cleanup.push(e.on("swap", () => {
     capture_requested = queued_again = recheck_deferred = false;
     refresh_promise = refresh_epoch = null;
 
-    view.clearTimeout(settle_timer);
+    clock.clearTimeout(settle_timer);
     settle_timer = null;
     cancel_warm();
   }));
@@ -373,7 +397,7 @@ export function install_gpu_effects({
 
   function release_targets() {
     // After device loss there may be no discovery pass to release a departing page.
-    view.clearTimeout(settle_timer);
+    clock.clearTimeout(settle_timer);
     settle_timer = null;
     frame.cancel_capture(schedule_refresh);
     frame.cancel_capture(check_deferred);
@@ -731,8 +755,9 @@ export function install_gpu_effects({
       if (!alive(token) || capture_requested) return;
 
       // The loader waits for visible ink, not speculation or later scrolling.
-      if (mode === "refresh")
-        document_value.dispatchEvent(new view.CustomEvent("folly:gpu-settled"));
+      const Settled = view.CustomEvent ?? globalThis.CustomEvent;
+      if (mode === "refresh" && Settled)
+        document_value.dispatchEvent?.(new Settled("folly:gpu-settled"));
 
       if (recheck_deferred && deferred.size) frame.request_capture(check_deferred);
 
@@ -758,7 +783,7 @@ export function install_gpu_effects({
   function cancel_warm() {
     if (warm_task === null) return;
     if (view.cancelIdleCallback) view.cancelIdleCallback(warm_task);
-    else view.clearTimeout(warm_task);
+    else clock.clearTimeout(warm_task);
 
     warm_task = null;
   }
@@ -782,7 +807,7 @@ export function install_gpu_effects({
     };
     if (typeof view.requestIdleCallback === "function")
       warm_task = view.requestIdleCallback(warm, { timeout: 2000 });
-    else warm_task = view.setTimeout(warm, 200);
+    else warm_task = clock.setTimeout(warm, 200);
   }
 
   function handle_mutations(records) {
@@ -887,15 +912,18 @@ export function install_gpu_effects({
   }
 
   function attach_observers() {
-    const observer = new MutationObserver(handle_mutations);
-    observer.observe(root, {
+    const Mutation = view.MutationObserver ?? globalThis.MutationObserver;
+    const Resize = view.ResizeObserver ?? globalThis.ResizeObserver;
+    const observer = Mutation && new Mutation(handle_mutations);
+
+    observer?.observe(root, {
       subtree: true,
       childList: true,
       characterData: true,
       attributes: true,
       attributeOldValue: true,
     });
-    cleanup.push(() => observer.disconnect());
+    if (observer) cleanup.push(() => observer.disconnect());
 
     // Presentation follows the drag. Compare capture inputs once it stops.
     const settle = () => {
@@ -937,15 +965,15 @@ export function install_gpu_effects({
     const queue_resize = () => {
       if (!targets.size) return;
 
-      view.clearTimeout(settle_timer);
-      settle_timer = view.setTimeout(settle, 120);
+      clock.clearTimeout(settle_timer);
+      settle_timer = clock.setTimeout(settle, 120);
 
       if (items.size) frame.check_visibility();
     };
 
     resize_observer =
-      typeof ResizeObserver === "function"
-        ? new ResizeObserver((entries) => {
+      typeof Resize === "function"
+        ? new Resize((entries) => {
             let changed = false;
             for (const entry of entries) {
               if (!targets.has(entry.target)) continue;

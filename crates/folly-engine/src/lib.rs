@@ -1,6 +1,28 @@
 #![cfg(any(test, target_arch = "wasm32"))]
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
+extern crate alloc;
+
+// The native tests and the browser call the same named methods. Only the
+// browser needs the instance-local storage and C calling convention.
+macro_rules! engine_api {
+    ($(fn $name:ident(&mut $this:ident $(, $arg:ident: $ty:ty)* $(,)?) -> $out:ty $body:block)*) => {
+        impl crate::DocumentEngine {
+            $(pub(crate) fn $name(&mut $this, $($arg: $ty),*) -> $out $body)*
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        mod exports {
+            $(
+                #[unsafe(no_mangle)]
+                pub extern "C" fn $name($($arg: $ty),*) -> $out {
+                    crate::invoke(|engine| engine.$name($($arg),*))
+                }
+            )*
+        }
+    };
+}
+
 mod budget;
 mod frame;
 mod page;
@@ -10,48 +32,143 @@ mod window;
 #[cfg(test)]
 mod trials;
 
-struct DocumentEngine {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Event {
+    Swap,
+    Swapped,
+    Hide(bool),
+    Show,
+    Visibility(bool),
+    Lost,
+    Stop,
+}
+
+pub struct DocumentEngine {
     route: route::State,
     page: page::State,
     frame: frame::State,
     budget: budget::State,
     window: window::State,
+    stopped: bool,
+    hidden: bool,
+    document_hidden: bool,
+    persisted: bool,
+    swapping: bool,
+    swap_depth: u32,
 }
 
 impl DocumentEngine {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             route: route::State::new(),
             page: page::State::new(),
             frame: frame::State::new(),
             budget: budget::State::new(),
             window: window::State::new(),
+            stopped: false,
+            hidden: false,
+            document_hidden: false,
+            persisted: false,
+            swapping: false,
+            swap_depth: 0,
         }
     }
 
-    fn step(&mut self, op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
-        match op {
-            1..=49 => self.route.step(op, a, b, c, d),
-            50..=99 => self.page.step(op, a, b, c, d),
-            100..=149 => self.frame.step(op, a, b, c, d),
-            150..=199 => self.budget.step(op, a, b, c, d),
-            200..=249 => self.window.step(op, a, b, c, d),
-            _ => 0,
+    // No imports or host callbacks during a transition. By the time any
+    // listener runs, even a reentrant one sees the new state everywhere.
+    fn transition(&mut self, event: Event) {
+        self.route.transition(event);
+
+        self.frame.transition(event);
+        self.budget.transition(event);
+        self.window.transition(event, self.hidden, self.swapping);
+        self.page.transition(event, self.hidden);
+    }
+}
+
+engine_api! {
+    fn route_epoch(&mut self) -> u32 { self.route.epoch() }
+    fn engine_stopped(&mut self) -> bool { self.stopped }
+
+    fn route_swap(&mut self) -> u32 {
+        if self.stopped { return 0; }
+
+        self.swap_depth += 1;
+        self.swapping = true;
+        self.transition(Event::Swap);
+        self.route.epoch()
+    }
+
+    fn route_swapped(&mut self) -> () {
+        if self.stopped || self.swap_depth == 0 { return; }
+
+        self.swap_depth -= 1;
+        if self.swap_depth == 0 {
+            self.swapping = false;
+            self.transition(Event::Swapped);
         }
     }
+
+    fn visibility_changed(&mut self, hidden: bool) -> () {
+        if self.stopped { return; }
+
+        self.document_hidden = hidden;
+        let effective = hidden || self.persisted;
+        if self.hidden != effective {
+            self.hidden = effective;
+            self.transition(Event::Visibility(effective));
+        }
+    }
+
+    fn page_hide(&mut self, persisted: bool) -> () {
+        if self.stopped { return; }
+
+        self.persisted = persisted;
+        self.hidden = self.document_hidden || persisted;
+        self.transition(Event::Hide(persisted));
+    }
+
+    fn page_show(&mut self) -> () {
+        if self.stopped { return; }
+
+        self.persisted = false;
+        self.hidden = self.document_hidden;
+        self.transition(Event::Show);
+    }
+
+    fn on_device_lost(&mut self) -> u32 {
+        if self.stopped { return 0; }
+
+        self.transition(Event::Lost);
+        self.route.recovery()
+    }
+
+    fn engine_stop(&mut self) -> () {
+        if self.stopped { return; }
+
+        self.stopped = true;
+        self.swap_depth = 0;
+        self.swapping = false;
+        self.transition(Event::Stop);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
+#[cfg(target_arch = "wasm32")]
+fn invoke<T>(command: impl FnOnce(&mut DocumentEngine) -> T) -> T {
+    static INSTANCE: spin::Mutex<Option<DocumentEngine>> = spin::Mutex::new(None);
+
+    let Some(mut instance) = INSTANCE.try_lock() else {
+        core::arch::wasm32::unreachable()
+    };
+    command(instance.get_or_insert_with(DocumentEngine::new))
 }
 
 #[cfg(target_arch = "wasm32")]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
-}
-
-#[cfg(target_arch = "wasm32")]
-#[unsafe(no_mangle)]
-pub extern "C" fn step(op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
-    static mut ENGINE: DocumentEngine = DocumentEngine::new();
-    // SAFETY: Each instance has private, single-threaded memory and no imports.
-    // JS can re-enter only after it receives the action word by value.
-    unsafe { (*(&raw mut ENGINE)).step(op, a, b, c, d) }
 }

@@ -40,12 +40,10 @@ jobs:
           bun run check:text-shader
           bun run check:terminal-shader
           bun run check:playbook-shaders
-      - name: Check the inline engine and compressed size
-        env:
-          RUSTUP_TOOLCHAIN: nightly-2026-12-17
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
-          bun run engine:check
+      - name: Install the pinned Rust toolchain and WebAssembly target
+        run: rustup toolchain install --no-self-update
+      - name: Check the generated ABI, inline engine and compressed size
+        run: bun run engine:check
       - name: Test the compiler, reader and engine
         run: cargo test --locked --workspace
       - name: Cache wasm-bindgen
@@ -58,9 +56,7 @@ jobs:
         if: steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
         run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
       - name: Package the WebAssembly runtime and sample book
-        run: |
-          rustup target add wasm32-unknown-unknown
-          bun run book:build
+        run: bun run book:build
       - name: Check the sample book in Chrome with software WebGL2
         run: CHROME_PATH="$(command -v google-chrome)" bun run book:check
       - name: Run tests

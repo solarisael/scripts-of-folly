@@ -67,7 +67,7 @@ function color_probe(element, value) {
   ].join(";");
   element.append(probe);
   try {
-    return document_value.defaultView.getComputedStyle(probe).color;
+    return (document_value.defaultView ?? globalThis).getComputedStyle(probe).color;
   } finally {
     probe.remove();
   }
@@ -120,7 +120,7 @@ export function color_value(element, value, fallback_value = null) {
 // keep its settings in the custom properties of that name. The site's
 // multipliers, ceilings and default color still apply.
 export function read_effect_parameters(element, effect_name, captured, controls) {
-  const style = element.ownerDocument.defaultView.getComputedStyle(element);
+  const style = (element.ownerDocument.defaultView ?? globalThis).getComputedStyle(element);
   const channel = (name) => controls
     ? clamp_channel(controls[name] ?? 1)
     : channel_value(style, effect_name, name);

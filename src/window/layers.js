@@ -76,11 +76,11 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
     });
     const file_names = Object.keys(files).filter(needs.has);
     const drawn_names = Object.keys(drawn()).filter(needs.has);
-    const target_format = format ?? (kind === "field" ? FIELD_FORMAT : compositor.format);
+    const field_format = format ?? FIELD_FORMAT;
 
     const input = compositor[kind](layer, {
       ...options,
-      ...(kind === "field" ? { format: target_format } : { reads: sources }),
+      ...(kind === "field" ? { format: field_format } : { reads: sources }),
 
       async build(gpu, api) {
         const sampled = (names) => names.filter((picture) => needs.has(`${picture}_sampler`));
@@ -119,7 +119,9 @@ export function add_layers(compositor, layer, { definition, files, drawn, unifor
               ...file_textures, ...state.textures, ...samplers,
             },
           });
-          await state.effect.compile({ colors: [target_format] });
+          // The replacement device may present to a different canvas format.
+          const target = kind === "field" ? field_format : format ?? compositor.format;
+          await state.effect.compile({ colors: [target] });
         } catch (error) {
           state.dispose();
           throw error;

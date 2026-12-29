@@ -129,11 +129,15 @@ for (const name of (params.get("windows") ?? "words").split(",")) mount(name);
 const host = document.querySelector("#words");
 window.window_test = {
   snapshot() {
+    const canvases = document.querySelectorAll(".folly-window-canvas");
+
     return {
       ...counts, warnings,
       states: Object.fromEntries(Object.entries(windows).map(([name, { state }]) => [name, state])),
       attribute: host.dataset.follyWindowState ?? null,
-      canvases: document.querySelectorAll(".folly-window-canvas").length,
+      canvases: canvases.length,
+      visible: [...canvases].some((canvas) =>
+        canvas.checkVisibility({ visibilityProperty: true, opacityProperty: true })),
       ink: getComputedStyle(host).color,
       renderer: document.querySelector(".folly-gpu-canvas")?.dataset.follyRenderer ?? null,
     };
@@ -157,10 +161,35 @@ window.window_test = {
   point(frames) { pointer = frames; wake(); },
   fail_next() { failing = true; },
   async lose() {
-    if (lease.gl) lease.gl.getExtension("WEBGL_lose_context").loseContext();
-    else lease.gpu.destroy();
+    const old = document.querySelector(".folly-gpu-canvas");
+    const lost = lease.lost;
+    const transition = Promise.withResolvers();
 
-    await lease.lost;
+    const observer = new MutationObserver(() => {
+      if (old.isConnected || host.dataset.follyWindowState === "live") return;
+
+      transition.resolve(window.window_test.snapshot());
+    });
+
+    observer.observe(document.body, {
+      subtree: true, childList: true, attributeFilter: ["data-folly-window-state"],
+    });
+
+    const timeout = Promise.withResolvers();
+    const timer = setTimeout(() => timeout.reject(new Error("Device loss left the window live.")), 5000);
+
+    try {
+      if (lease.gl) lease.gl.getExtension("WEBGL_lose_context").loseContext();
+      else lease.gpu.destroy();
+
+      const released = Promise.all([lost, transition.promise]);
+      const [, snapshot] = await Promise.race([released, timeout.promise]);
+
+      return snapshot;
+    } finally {
+      clearTimeout(timer);
+      observer.disconnect();
+    }
   },
   async late_font() {
     const face = new FontFace("Late", "local('DejaVu Serif'), local('Liberation Serif'), local('Noto Serif')");

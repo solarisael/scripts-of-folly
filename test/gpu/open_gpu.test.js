@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
-import { within } from "../../src/gpu/open_gpu.js";
+import { open_gpu, open_webgpu, webgpu_init_options, within } from "../../src/gpu/open_gpu.js";
 import { create_renderer } from "../../src/gpu/renderer.js";
 import { warm_shader_transitions } from "../../src/pretext/shader_transition.js";
 import { create_renderer as create_vision } from "../../src/vision/renderer.js";
@@ -105,6 +105,66 @@ test("a host can acquire the page device through the same admission queue", asyn
 
   expect(renderer.backend).toBe("webgl2");
   renderer.dispose();
+});
+
+test("open_gpu observes loss on the document's own hidden WebGL canvas, without a draw", async () => {
+  const canvases = [];
+  class Canvas extends EventTarget {
+    getContext() {
+      canvases.push(this);
+
+      return fake_gl().gl;
+    }
+  }
+
+  const doc = { defaultView: { OffscreenCanvas: Canvas } };
+  const owner = gpu_lifecycle(doc);
+  const open = () => open_gpu("webgl2", { document: doc });
+  const first = await open();
+  const second = await open();
+
+  canvases[0].dispatchEvent(new Event("webglcontextlost"));
+  expect(first.gpu.disposed).toBe(true);
+  expect(second.gpu.disposed).toBe(true);
+  await expect(open()).rejects.toThrow(/recovering/);
+
+  const next = await owner.swap(open);
+  expect(next.gpu.canvas).toBe(canvases[1]);
+  expect(next.gpu.disposed).toBe(false);
+  owner.stop();
+});
+
+test("host timing probes use the requesting document's adapter", async () => {
+  const features = new Set(["timestamp-query"]);
+  const gpu = { requestAdapter: async () => ({ features }) };
+  const document = { defaultView: { navigator: { gpu } } };
+
+  expect(await webgpu_init_options({ document, timing: true }))
+    .toEqual({ requiredFeatures: ["timestamp-query"] });
+  features.clear();
+  expect(await webgpu_init_options({ document, timing: true })).toBeUndefined();
+});
+
+test("cancellation during device wrapping releases the wrapper and native device exactly once", async () => {
+  const controller = new AbortController();
+  const closed = [];
+  const adapter = {
+    features: new Set(),
+    requestDevice: async () => ({ destroy: () => closed.push("device") }),
+  };
+
+  const navigator = { gpu: { requestAdapter: async () => adapter } };
+  const document = { defaultView: { navigator } };
+  const api = {
+    async initFromDevice() {
+      controller.abort(new Error("route changed"));
+
+      return { dispose: () => closed.push("wrapper") };
+    },
+  };
+
+  await expect(open_webgpu(api, controller.signal, { document })).rejects.toThrow("route changed");
+  expect(closed).toEqual(["wrapper", "device"]);
 });
 
 test("a timed-out acquisition lets the next open run and retires a late answer", async () => {

@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { create_frame_budget } from "../../src/gpu/budget.js";
+import { engine } from "../../src/engine/index.js";
+import { create_gpu_backend } from "../../src/gpu/backend.js";
+import { create_frame_budget, create_page_budget } from "../../src/gpu/budget.js";
 
 function page(items = ["glow", "aura"].map((name) => ({ names: [name], handle: { span_name: name } }))) {
   let now = 0;
@@ -221,4 +223,92 @@ test("a backend reopen clears text quality for the same target and stack", () =>
   budget.backend_opened(backend);
   budget.settle([{ ...original }], 16);
   expect(levels()).toEqual([0]);
+});
+
+test("an independent budget cannot replace a live page's timing or receive its loss", () => {
+  const doc = new EventTarget();
+  doc.defaultView = new EventTarget();
+  const live = create_page_budget({ doc });
+  const glow = { handle: { span_name: "glow" } };
+
+  live.backend_opened({ timestamps: true });
+  live.settle([glow], 16);
+  live.drawn(glow, 0, 16, 100, 1);
+  live.timestamp_batch({ glow: 2 });
+
+  const other = create_frame_budget({ doc });
+  other.backend_opened({ fences: true });
+  other.fence_sample(5);
+
+  live.finish_timestamps(16);
+  expect(live.report().effects[0].cost_ms).toBe(2);
+  expect(live.source).toBe("timestamps");
+
+  const stale = live.generation;
+  engine(doc).lost(new Error("test loss"));
+  expect(live.report().effects).toEqual([]);
+  expect(other.report()).toMatchObject({ source: "fences", fence_ms: 5 });
+
+  live.backend_opened({ timestamps: true });
+  live.settle([glow], 16);
+  live.drawn(glow, 16, 16, 100, 1);
+  live.timestamp_batch({ glow: 99 }, stale);
+  other.dispose();
+
+  live.finish_timestamps(16);
+  expect(live.source).toBe("timestamps");
+  expect(live.report().effects[0].cost_ms).toBeNull();
+  live.dispose();
+});
+
+test("bulk shares and pass times follow relocated scratch columns and detached views", () => {
+  const doc = new EventTarget();
+  const budget = create_page_budget({ doc });
+  const items = Array.from({ length: 513 }, (_, i) => ({
+    handle: { span_name: `effect${i}` }, share: 1,
+  }));
+
+  budget.backend_opened({ timestamps: true });
+  budget.settle([items[0]], 16);
+  engine(doc).memory.grow(0);
+  budget.settle(items, 16, 16);
+
+  for (const item of items) budget.drawn(item, 16, 16, 100, 1);
+  engine(doc).memory.grow(0);
+  budget.timestamp_batch({ "effect512/1": 1, "effect0/0": 3, "effect512/0": 4 });
+  budget.finish_timestamps(16);
+
+  const { effects } = budget.report();
+  expect(effects[0].cost_ms).toBe(3);
+  expect(effects[1].cost_ms).toBeNull();
+  expect(effects[512].cost_ms).toBe(5);
+  budget.dispose();
+});
+
+test("a rejected device loss during validation cannot open a timing source", async () => {
+  const reason = new Error("lost before validation");
+  const budget = create_frame_budget();
+  const released = [];
+  let loss;
+
+  const gpu = {
+    lost: Promise.reject(reason),
+    dispose() { released.push("device"); },
+  };
+  const api = {
+    async surface() {
+      return { dispose() { released.push("surface"); } };
+    },
+  };
+
+  const result = await create_gpu_backend(
+    { getContext() {} },
+    { api, gpu, kind: "webgpu" },
+    { budget, on_lost(error) { loss = error; } },
+  );
+
+  expect(loss).toBe(reason);
+  expect(result).toBeNull();
+  expect(released).toEqual(["surface", "device"]);
+  budget.dispose();
 });

@@ -138,7 +138,10 @@ export async function check_windows(browser, url, directory) {
     async function assert_native(now, state, snapshot) {
       assert.equal(now.attribute, state);
       assert.equal(now.ink, NATIVE_INK, "the words are hidden");
-      assert.equal(now.canvases, 0, "a canvas is left");
+
+      // A retry can have an unpainted, hidden canvas while it opens.
+      if (state === "opening") assert.equal(now.visible, false, "a lost canvas is still visible");
+      else assert.equal(now.canvases, 0, "a canvas is left");
       await released(now, snapshot);
     }
 
@@ -197,12 +200,27 @@ export async function check_windows(browser, url, directory) {
     }, { reduced: false });
 
     for (const reduced of [false, true]) {
-      await check(`device loss, ${reduced ? "at rest" : "moving"}`, "", async ({ state, run }) => {
-        await state("live");
-        await run("lose");
-        const now = await state("native");
+      await check(`device loss, ${reduced ? "at rest" : "moving"}`, "", async ({ state, run, snapshot, photo }) => {
+        const before = await state("live");
+        const now = await run("lose");
+
         assert.equal(now.leases, 0, "a lost device cannot be held");
-        await assert_native(now, "native");
+        assert.equal(now.renderer, null, "a lost renderer is still attached");
+        await assert_native(now, "opening", snapshot);
+
+        const after = await state("live");
+        assert.equal(after.opens, before.opens + 1);
+        assert.equal(after.renderer, backend);
+
+        assert.equal(after.leases, 1);
+        assert.equal(after.canvases, 1);
+        assert(after.frames > before.frames);
+
+        // The moving shader adds the same sinusoid (amplitude 0.05) to each channel.
+        const [red, green, blue] = pixel(await photo(), 200, 105);
+
+        assert(Math.abs(red - 200) <= 14, "missing recovered window");
+        near([red - green, green - blue], [20, 40]);
       }, { reduced });
     }
 

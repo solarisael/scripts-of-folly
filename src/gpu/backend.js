@@ -169,12 +169,29 @@ export async function create_gpu_backend(
   } = {},
 ) {
   const { kind: backend_kind, api, gpu } = opened;
+  const view = canvas?.ownerDocument?.defaultView ?? globalThis;
+  let disposed = false;
+  let device_lost = false;
+
+  // A custom opener can lose the device while surface validation is still
+  // pending. Its loss promise can signal that through either channel.
+  function lost(reason) {
+    if (disposed || !is_alive()) return;
+
+    device_lost = true;
+    on_lost(reason);
+  }
+
+  const loss = gpu.lost ?? gpu.gpu?.lost;
+  loss?.then(lost, lost);
 
   if (!canvas || typeof canvas.getContext !== "function") {
+    disposed = true;
     gpu.dispose();
     throw new Error("GPU backend requires a canvas");
   }
   if (!is_alive()) {
+    disposed = true;
     gpu.dispose();
 
     return null;
@@ -182,10 +199,8 @@ export async function create_gpu_backend(
 
   const webgpu = backend_kind === "webgpu";
   const canvas_format = webgpu
-    ? (navigator.gpu.getPreferredCanvasFormat?.() ?? "bgra8unorm")
+    ? (view.navigator?.gpu?.getPreferredCanvasFormat?.() ?? "bgra8unorm")
     : "rgba8unorm";
-  let disposed = false;
-  let device_lost = false;
   const alive = () => !disposed && !device_lost && !gpu.disposed && is_alive();
   const handles = new Set();
   let current_size = physical_size(canvas, {
@@ -225,16 +240,15 @@ export async function create_gpu_backend(
       ...(direct && { present: show }),
     }));
 
-    // A validation error belongs to the submitting effect. Only device
-    // loss invalidates every surface on the page.
-    const lost = gpu.lost ?? gpu.gpu?.lost;
+    if (!alive()) {
+      disposed = true;
+      canvas_surface.dispose();
+      gpu.dispose();
 
-    lost?.then((reason) => {
-      device_lost = true;
-
-      if (!disposed) on_lost(reason);
-    });
+      return null;
+    }
   } catch (error) {
+    disposed = true;
     gpu.dispose();
     throw error;
   }
@@ -280,8 +294,10 @@ export async function create_gpu_backend(
     open_timer(budget.generation >>> 8);
   }
 
+  // Keep both ends of every fence measurement on the same clock.
+  const host = view.performance && view.MessageChannel ? view : globalThis;
   const meter = budget && backend_kind === "webgl2" && gpu.gl?.fenceSync
-    ? create_fence_meter(gpu.gl, budget) : null;
+    ? create_fence_meter(gpu.gl, budget, host) : null;
 
   budget?.backend_opened({ timestamps: Boolean(timer), fences: Boolean(meter) });
 
@@ -304,7 +320,7 @@ export async function create_gpu_backend(
 
   const submit = (frame_time, encode) => {
     const fences = budget?.source === "fences";
-    const start = fences ? performance.now() : 0;
+    const start = fences ? host.performance.now() : 0;
 
     api.frame(gpu, encode);
 

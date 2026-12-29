@@ -1,64 +1,40 @@
+import { WINDOW_ACTION as ACTION, WINDOW_STATE as STATE } from "../engine/abi.generated.js";
 import { engine } from "../engine/index.js";
-import { watch_display } from "../gpu/display_watch.js";
 import { effect_seed } from "../gpu/parameters.js";
 import { restore_snapshot, windows } from "../gpu/snapshot.js";
-import { is_internal_node } from "../gpu/targets.js";
-import { scene_for } from "../scene/index.js";
+import { observe_window } from "./observe.js";
 import { open_painting } from "./painting.js";
 
 export { pointer_light } from "./light.js";
 export { letters } from "./pictures.js";
 
-const STATES = ["waiting", "opening", "live", "native", "disposed"];
-const LEFT = Symbol();
+const STATES = {
+  [STATE.WAITING]: "waiting",
+  [STATE.OPENING]: "opening",
+  [STATE.LIVE]: "live",
+  [STATE.NATIVE]: "native",
+  [STATE.DISPOSED]: "disposed",
+};
 
-const is_look = (name) =>
-  ["class", "style", "hidden"].includes(name) ||
-  name.startsWith("data-text-fx") || name.startsWith("data-block-fx");
+function timers(e, id, view, apply) {
+  const { api } = e;
+  let leave, settle, drawn;
 
-function changes_words(record) {
-  if (record.type === "attributes") {
-    return is_look(record.attributeName) &&
-      record.oldValue !== record.target.getAttribute(record.attributeName) &&
-      !is_internal_node(record.target);
-  }
+  return (actions) => {
+    if (actions & (ACTION.CLOSE | ACTION.CANCEL_LEAVE)) view.clearTimeout(leave);
+    if (actions & (ACTION.CLOSE | ACTION.REFIT | ACTION.SETTLE | ACTION.DEFER))
+      view.clearTimeout(settle);
 
-  if (record.type === "childList") {
-    return !is_internal_node(record.target) &&
-      ![...record.addedNodes, ...record.removedNodes].every(is_internal_node);
-  }
+    if (actions & ACTION.LEAVE)
+      leave = view.setTimeout(() => apply(api.window_leave(id)), api.window_leave_ms());
+    if (actions & ACTION.SETTLE)
+      settle = view.setTimeout(() => apply(api.window_refresh(id)), api.window_settle_ms());
 
-  return true;
-}
-
-function observe(host, ignore, send, resize) {
-  const doc = host.ownerDocument;
-  const scene = scene_for(doc);
-  const changed = () => send(208);
-  const words = new MutationObserver((records) => {
-    if (records.some((r) => changes_words(r) && !scene.ignores_mutation(r) && !ignore(r))) changed();
-  });
-  const size = new ResizeObserver(resize);
-  const screen = new IntersectionObserver((entries) => {
-    send(entries.at(-1).isIntersecting ? 201 : 202);
-  }, { rootMargin: "240px" });
-
-  words.observe(host, {
-    attributes: true, attributeOldValue: true, characterData: true, childList: true, subtree: true,
-  });
-  size.observe(host);
-  screen.observe(host);
-  doc.defaultView.addEventListener("resize", resize);
-  doc.fonts.addEventListener("loadingdone", changed);
-  const leave = watch_display(doc, () => send(218));
-
-  return () => {
-    words.disconnect();
-    size.disconnect();
-    screen.disconnect();
-    doc.defaultView.removeEventListener("resize", resize);
-    doc.fonts.removeEventListener("loadingdone", changed);
-    leave();
+    if (actions & (ACTION.CLOSE | ACTION.REFIT | ACTION.RECOVER)) {
+      drawn?.();
+      drawn = null;
+    }
+    if (actions & ACTION.DEFER) drawn ??= e.on("drawn", () => apply(api.window_drawn(id)));
   };
 }
 
@@ -66,133 +42,179 @@ function observe(host, ignore, send, resize) {
 export function open_window(host, definition, options = {}) {
   if (windows.has(host)) throw new Error("This element already has a window.");
 
+  const doc = host.ownerDocument;
+  const view = doc.defaultView ?? globalThis;
+  const e = engine(doc);
+
   restore_snapshot(host);
+
+  const [x, y] = definition.inset ?? [0, 0];
+  const available = !e.stopped && view.AbortController &&
+    view.MutationObserver && view.ResizeObserver && view.IntersectionObserver;
+  const handle = available ? mount(host, definition, options, e, view) : null;
+
+  let disposed = false;
+
+  windows.add(host);
+  host.dataset.follyWindow = definition.name;
+  host.dataset.follyWindowState = handle?.state() ?? "native";
+
+  host.style.setProperty("--folly_window_inset_x", `${x}px`);
+  host.style.setProperty("--folly_window_inset_y", `${y}px`);
+  handle?.connect();
+
+  return {
+    get state() { return disposed ? "disposed" : handle?.state() ?? "native"; },
+    refresh() { if (!disposed) handle?.refresh(); },
+    dispose() {
+      if (disposed) return;
+
+      disposed = true;
+      handle?.dispose();
+      windows.delete(host);
+
+      delete host.dataset.follyWindow;
+      delete host.dataset.follyWindowState;
+
+      host.style.removeProperty("--folly_window_inset_x");
+      host.style.removeProperty("--folly_window_inset_y");
+    },
+  };
+}
+
+function mount(host, definition, options, e, view) {
   const { panel = host, open_gpu, ignore_mutation = () => false } = options;
   const doc = host.ownerDocument;
-  const view = doc.defaultView;
-  const forced = view.matchMedia("(forced-colors: active)");
+  const forced = view.matchMedia?.("(forced-colors: active)");
+
+  const connected = () => host.isConnected && host.ownerDocument === doc;
+
   const pictures = { ...definition.pictures, ...options.pictures };
-  const [x, y] = definition.inset ?? [0, 0];
   const uniforms = {
     seed: effect_seed(host.dataset.follyWindowSeed ?? definition.name),
     frame_radius: definition.radius ?? 0,
     ...definition.values?.(panel),
   };
-  const e = engine(doc);
-  const id = e.step(200);
-  if (!id) throw new RangeError("Window limit: 256.");
 
-  const state = () => STATES[e.step(214, id)];
-  const env = () => +host.isConnected | (forced.matches << 1) | (e.step(100) << 2);
-  const attachment = new MutationObserver(() => {
-    if (!host.isConnected) send(203);
-  });
-  let painting, controller, leave, settle, drawn;
+  const { api } = e;
+  const id = api.window_create();
 
-  windows.add(host);
-  host.dataset.follyWindow = definition.name;
-  host.dataset.follyWindowState = state();
-  host.style.setProperty("--folly_window_inset_x", `${x}px`);
-  host.style.setProperty("--folly_window_inset_y", `${y}px`);
+  if (!id) throw new RangeError("No window handle available.");
 
-  function close() {
-    attachment.disconnect();
+  const state = () => STATES[api.window_state(id)];
+  const schedule = timers(e, id, view, apply);
+  const display = () => apply(api.window_display(id, connected(), Boolean(forced?.matches)));
+
+  let painting, opening, unobserve, unsubscribe;
+
+  function commit(opened, token) {
+    const actions = api.window_commit(id, token, !opened.fits());
+
+    if (actions & ACTION.DISCARD) {
+      opened.dispose();
+      return;
+    }
+
+    painting = opened;
     host.dataset.follyWindowState = state();
-    const old = painting;
-    painting = null;
-    controller?.abort();
-    old?.dispose();
+    apply(actions);
   }
 
   function fail(error, token) {
-    if (send(206, token) && error !== LEFT)
-      console.warn("[Folly] Native window:", definition.name, error);
+    const actions = api.window_fail(id, token);
+
+    apply(actions);
+    if (actions & ACTION.NATIVE) console.warn("[Folly] Native window:", definition.name, error);
   }
 
-  async function open(token) {
-    host.dataset.follyWindowState = state();
-    controller = new AbortController();
-    attachment.observe(doc, { subtree: true, childList: true });
+  function open() {
+    const controller = new view.AbortController();
+    const job = { controller, token: api.window_token(id) };
+
+    opening = job;
+
     const stay = () => {
-      if (!e.step(204, id, env(), token)) throw LEFT;
+      if (controller.signal.aborted) return false;
+      if (!connected() || forced?.matches) display();
+
+      return Boolean(api.window_opening(id, job.token));
     };
-    let opened;
+
+    if (!stay()) return;
+
+    const reject = (error) => fail(error, job.token);
+
+    void open_painting({
+      host, panel, definition, pictures, open_gpu, signal: controller.signal,
+      uniforms: { time: 0, ...uniforms }, stay, fail: reject,
+
+      token: () => job.token,
+      visible: () => Boolean(api.window_visible(id, job.token)),
+      present: commit,
+    }).catch(reject);
+  }
+
+  function close() {
+    const old = opening;
+
+    opening = painting = null;
+    old?.controller.abort();
+  }
+
+  function apply(actions) {
+    if (!actions || actions & ACTION.INVALID) return;
+
+    schedule(actions);
+    if (actions & (ACTION.OPEN | ACTION.CLOSE | ACTION.NATIVE | ACTION.RECOVER))
+      host.dataset.follyWindowState = state();
+
+    if (actions & ACTION.NATIVE) disconnect();
+    if (actions & ACTION.CLOSE) close();
+    if (actions & ACTION.RECOVER) opening.token = api.window_token(id);
+
+    if (actions & ACTION.OPEN) open();
+    if (actions & ACTION.WAKE) painting.wake();
+    if (actions & ACTION.RESTYLE) painting.restyle();
+
+    if (actions & ACTION.REFIT) refit();
+  }
+
+  function refit() {
+    const token = opening.token;
 
     try {
-      opened = await open_painting({
-        host, panel, definition, pictures, open_gpu, stay, signal: controller.signal,
-        uniforms: { time: 0, ...uniforms },
-        fail: (error) => fail(error, token),
-        visible: () => Boolean(e.step(207, id, env(), token)),
-      });
-      stay();
-      const misfit = !opened.fits();
-      attachment.disconnect();
-      painting = opened;
-      send(205, token, misfit);
+      painting.refit();
     } catch (error) {
-      opened?.dispose();
       fail(error, token);
     }
   }
 
-  function timers(actions) {
-    if (actions & (2 | 32)) view.clearTimeout(leave);
-    if (actions & (2 | 8 | 64 | 256)) view.clearTimeout(settle);
-    if (actions & 16) leave = view.setTimeout(() => send(211), e.step(220));
-    if (actions & 64) settle = view.setTimeout(() => send(209), e.step(221));
+  function connect() {
+    unsubscribe = e.on("transition", () => apply(api.window_take_actions(id)));
 
-    if (actions & (2 | 8)) {
-      drawn?.();
-      drawn = null;
-    }
-    if (actions & 256) drawn ??= e.on("drawn", () => send(210));
+    unobserve = observe_window(host, ignore_mutation, {
+      connected, display,
+      changed: () => apply(api.window_changed(id)),
+      near: (near) => apply(api.window_update(id, near, connected(), Boolean(forced?.matches))),
+
+      resize() {
+        if (painting && !painting.fits()) apply(api.window_changed(id));
+      },
+    });
   }
 
-  function send(op, token, misfit) {
-    const actions = e.step(op, id, env(), token, misfit);
-    if (op === 205) host.dataset.follyWindowState = state();
-    if (!actions) return 0;
-
-    timers(actions);
-    if (actions & 1) void open(e.step(215, id));
-    if (actions & 2) close();
-    if (actions & 4) painting.wake();
-    if (actions & 512) painting.restyle();
-    if (actions & 8) {
-      try {
-        painting.refit();
-      } catch (error) {
-        fail(error, e.step(215, id));
-      }
-    }
-
-    return actions;
-  }
-
-  const unsubscribe = [
-    observe(host, ignore_mutation, send, () => {
-      if (painting && !painting.fits()) send(208);
-    }),
-    e.on("swap", () => send(212)), e.on("swapped", () => send(219)),
-    e.on("hide", () => send(216)), e.on("show", () => send(217)),
-    e.on("stop", dispose),
-  ];
-
-  function dispose() {
-    if (!send(213)) return;
-
-    for (const off of unsubscribe) off();
-    windows.delete(host);
-    delete host.dataset.follyWindow;
-    delete host.dataset.follyWindowState;
-    host.style.removeProperty("--folly_window_inset_x");
-    host.style.removeProperty("--folly_window_inset_y");
+  function disconnect() {
+    unobserve?.();
+    unsubscribe?.();
+    unobserve = unsubscribe = null;
   }
 
   return {
-    get state() { return state(); },
-    refresh() { send(209); },
-    dispose,
+    state, connect,
+    refresh: () => apply(api.window_refresh(id)),
+    dispose() {
+      disconnect();
+      apply(api.window_dispose(id));
+    },
   };
 }

@@ -16,7 +16,9 @@ function number_property(style, name, fallback) {
 
 // The canvas reaches past the host. frame_inset is that reach in CSS pixels.
 export function measure_window(host, canvas) {
-  const ratio = clamp(host.ownerDocument.defaultView.devicePixelRatio || 1, 1, MAX_PIXEL_RATIO);
+  const view = host.ownerDocument.defaultView ?? globalThis;
+  const ratio = clamp(view.devicePixelRatio || 1, 1, MAX_PIXEL_RATIO);
+
   const outer = canvas.getBoundingClientRect();
   const inner = host.getBoundingClientRect();
 
@@ -36,8 +38,8 @@ export function measure_window(host, canvas) {
 // A page sets the look with CSS. Without any, the reader's own preferences
 // decide. The accent can follow the ink, so read it while the ink is native.
 export function read_appearance(host, panel, name) {
-  const view = panel.ownerDocument.defaultView;
-  const matches = (query) => view.matchMedia(query).matches;
+  const view = panel.ownerDocument.defaultView ?? globalThis;
+  const matches = (query) => view.matchMedia?.(query)?.matches;
 
   return with_native_ink(host, () => {
     const style = view.getComputedStyle(panel);
