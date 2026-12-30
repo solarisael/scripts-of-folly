@@ -25,6 +25,7 @@ function pending_tasks() {
       jobs.add(id);
       return id;
     };
+
     watch(window, cancel, (_, [id]) => jobs.delete(id));
   }
 
@@ -48,6 +49,7 @@ function observe_window(sample, data, offset = 0, length) {
   // The narrow-page rule limits the plaque inset to .75rem by 1.5rem.
   const wide = words[4] === 28 && words[5] === 30;
   const narrow = words[4] === 12 && words[5] === 24;
+
   if (!wide && !narrow) return;
 
   sample(words[10]);
@@ -106,19 +108,91 @@ function webgl2(probe, sample) {
   });
 }
 
+// Sharing stays mandatory for --atlas. Only an explicitly triggered and
+// observed loss in --zones authorizes a different physical device.
+function physical_device(backend) {
+  const lost = new WeakSet(), destroyed = new WeakSet();
+  let device;
+
+  function accept(gpu) {
+    const next = gpu.gl ?? gpu.gpu;
+
+    if (lost.has(next) || (device && next !== device && !lost.has(device))) {
+      gpu.dispose();
+      throw new Error("Atlas and plaque did not share one live physical device.");
+    }
+
+    if (device === next) return;
+
+    device = next;
+
+    if (!gpu.gl) next.lost.then(({ reason }) => {
+      if (reason === "destroyed") destroyed.add(next);
+    });
+  }
+
+  async function lose() {
+    const previous = device;
+
+    if (backend === "webgpu") {
+      previous.destroy();
+      const { reason } = await previous.lost;
+
+      if (reason !== "destroyed") throw new Error(`Unexpected WebGPU loss: ${reason}`);
+    } else {
+      const extension = previous.getExtension("WEBGL_lose_context");
+      if (!extension) throw new Error("Missing WEBGL_lose_context");
+
+      const event = new Promise(resolve => previous.canvas.addEventListener("webglcontextlost", resolve, { once: true }));
+      extension.loseContext();
+      await event;
+
+      if (!previous.isContextLost()) throw new Error("WebGL2 context did not report loss");
+    }
+
+    lost.add(previous);
+  }
+
+  return {
+    accept, lose,
+    get released() { return backend === "webgpu" ? destroyed.has(device) : device?.isContextLost(); },
+  };
+}
+
+function hardware(backend, { gpu, kind }) {
+  const { gl } = gpu;
+  const info = gl?.getExtension("WEBGL_debug_renderer_info");
+  const driver = gpu.device.adapterInfo;
+
+  const adapter = gl ? gl.getParameter(info?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER)
+    : driver && `${driver.vendor} ${driver.architecture} ${driver.description}`;
+
+  if (kind !== backend || gpu.isFallbackAdapter || /swiftshader|llvmpipe|lavapipe|software/i.test(adapter)) {
+    gpu.dispose();
+    throw new Error(`Requested hardware ${backend}, got ${kind}: ${adapter}`);
+  }
+
+  return adapter;
+}
+
 export function observe(backend, open_gpu, sample) {
   const pending = pending_tasks();
   const live = new Map(), leases = new Set();
+
   const calls = { submits: 0, uploads: 0, bytes: 0, transfers: 0, frames: 0 };
   const cpu_ms = [], draws = [];
 
-  let device, adapter, awake, released = false;
+  const device = physical_device(backend);
+  let adapter, awake, stale_leases, stale_resources;
 
   const native = backend === "webgpu" ? webgpu : webgl2;
 
   native({
     own: (value, name) => live.set(value, name),
-    drop: (value) => live.delete(value),
+    drop(value) {
+      live.delete(value);
+      stale_resources?.delete(value);
+    },
     draw(instances) { if (instances > 1) draws.push(instances); },
 
     submit() { calls.submits++; },
@@ -126,35 +200,29 @@ export function observe(backend, open_gpu, sample) {
     transfer(width, height) { calls.transfers++; calls.bytes += width * height * 16; },
   }, (value) => { awake = value; });
 
+  // Never reset the live counters on loss. The old generation must really
+  // dispose every allocation, even if the next one has already opened.
+  function lose() {
+    stale_leases = new Set(leases);
+    stale_resources = new Set(live.keys());
+
+    return device.lose();
+  }
+
   async function open(_, request) {
     const opened = await open_gpu(backend, request);
-    const { api, gpu, kind } = opened;
-    const { gl } = gpu;
+    const { api, gpu } = opened;
 
-    const info = gl?.getExtension("WEBGL_debug_renderer_info");
-    const driver = gpu.device.adapterInfo;
-
-    adapter = gl ? gl.getParameter(info?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER)
-      : driver && `${driver.vendor} ${driver.architecture} ${driver.description}`;
-
-    if (kind !== backend || gpu.isFallbackAdapter || /swiftshader|llvmpipe|lavapipe|software/i.test(adapter)) {
-      gpu.dispose();
-      throw new Error(`Requested hardware ${backend}, got ${kind}: ${adapter}`);
-    }
-
-    const next = gl ?? gpu.gpu;
-
-    if (device && next !== device) {
-      gpu.dispose();
-      throw new Error("Atlas and plaque did not share one physical device.");
-    }
-
-    device = next;
-    if (!gl) device.lost.then(({ reason }) => { released = reason === "destroyed"; });
+    adapter = hardware(backend, opened);
+    device.accept(gpu);
 
     gpu.onError((error) => console.error(String(error)));
     leases.add(gpu);
-    watch(gpu, "dispose", () => leases.delete(gpu));
+
+    watch(gpu, "dispose", () => {
+      leases.delete(gpu);
+      stale_leases?.delete(gpu);
+    });
 
     const frame = api.frame;
 
@@ -180,11 +248,11 @@ export function observe(backend, open_gpu, sample) {
   }
 
   return {
-    open, calls, draws, cpu_ms,
+    open, lose, calls, draws, cpu_ms,
     snapshot: () => ({
       adapter, ...pending(), leases: leases.size, resources: [...live.values()],
-      released: backend === "webgpu" ? released : device?.isContextLost(),
-      ...calls,
+      stale_leases: stale_leases?.size ?? 0, stale_resources: stale_resources?.size ?? 0,
+      released: device.released, ...calls,
     }),
   };
 }

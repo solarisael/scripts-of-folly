@@ -1,3 +1,4 @@
+import { claim_output } from "../gpu/snapshot.js";
 import { create_layer } from "./layer.js";
 import { ignores_composition } from "./mutations.js";
 import { create_layer_stack } from "./stack.js";
@@ -30,9 +31,16 @@ export function scene_for(document_value) {
     ignores_mutation: (record) => ignores_composition(record, scene),
     stack: (layers) => create_layer_stack(layers, document_value),
     compose(canvas, options) {
-      return import("./compositor.js").then((module) =>
-        module.create_compositor(canvas, options),
-      );
+      const held = claim_output(canvas);
+      const opening = import("./compositor.js").then((module) =>
+        module.create_compositor(canvas, options));
+
+      if (!held) return opening;
+
+      return opening.catch((error) => {
+        held.release();
+        throw error;
+      });
     },
     layer(element, { surface = false } = {}) {
       if (element.ownerDocument !== document_value)

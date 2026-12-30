@@ -80,10 +80,12 @@ preparations and removes the listeners. It does not stop the shared GPU.
   on entry and return. Return a handle with `dispose()` to release listeners, effects
   and timers on departure. Use `signal` to cancel pending work. A parked root keeps
   its DOM and last picture, not its running effects. `restored` identifies a parked return.
-- `router.navigate(url)` resolves to `true` at commit, or `false` for an ineligible,
-  failed or superseded request. A cold request starts the page transition. Warm and
-  parked roots mount immediately. Use `mode: () => "fade"` or `"off"` instead of ink.
-  Reduced motion always disables the animation.
+- `router.navigate(url)` resolves to `true` after the root mounts and the router
+  scrolls to the destination. It resolves to `false` for an ineligible, failed or
+  superseded request. Forward clicks use the transition even on cached pages.
+  Back and Forward restore cached roots synchronously. A fragment takes precedence
+  over the last scroll position for that URL. A missing fragment goes to the top.
+  Use `mode: () => "fade"` or `"off"` instead of ink. Reduced motion disables animation.
 - `on_change({ root, id, url, restored })` runs after a new root mounts.
   Without `on_error(error, url)`, a failed navigation falls back to a full page load.
   A failed speculative request does not navigate.
@@ -92,20 +94,25 @@ preparations and removes the listeners. It does not stop the shared GPU.
   `const doors = atlas_doors(router, atlas, (id, lod) => links.get(id))` from
   `scripts-of-folly/zones`. Pass viewport pixels to `doors.hover(x, y)` or
   `doors.proximity(x, y)`. Use `doors.focus(id)` for keyboard focus.
-  Save-Data and 2G connections cancel speculative requests.
+  Save-Data and 2G connections cancel speculative requests. Clicking a link during
+  its prefetch uses the same request. It is no longer speculative.
 - `prepare({ root, id, url, signal })` can return a promise for a resource with
   `bytes` and `dispose()`. The router owns it through eviction. To precompile and upload
   without drawing, pass `prepare: create_zone_preparer({ open: open_gpu, resources })`.
   Import the preparer from `scripts-of-folly/zones` and `open_gpu` from `scripts-of-folly/gpu`.
   Return `{ draws, effects, textures }` from `resources(zone)`: shader descriptors for
   draws and effects, and decoded image or canvas sources for textures. Bind inputs at mount.
+  If the GPU cannot open, `mount` receives `undefined` for `prepared`. Keep native
+  ink visible. Device loss retires old preparations and cached roots.
 - Defaults are `max_parked: 3`, `max_warm: 4`, `max_inflight: 2` for speculation,
   and `max_bytes: 0` for no byte limit. The limit applies to retained pages, not the active
   page. It counts HTML bytes, prepared textures, retained canvas pixels and extra retained
   bytes reported by the mount handle. It is not a measurement of browser heap or driver caches.
 - `router.ring(url)` returns a `ZONE_RING` value. `router.visited(url)` records committed
   entries only. Use `router.set_fact(number, boolean)` and `router.fact(number)` for
-  visit-local facts. Neither speculative loads nor renderer state grant facts.
+  visit-local facts. The engine remembers up to 1,024 visits by URL and 1,024 true
+  facts independently of GPU eviction. The newest writes take precedence.
+  Neither speculative loads nor renderer state grant facts.
 
 ## Document admission and scheduling
 

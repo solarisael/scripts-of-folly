@@ -24,7 +24,7 @@ const required_exports = [
   "zone_start", "zone_stop", "zone_mark_first_paint", "zone_set_idle",
   "zone_set_network_policy", "zone_hint", "zone_navigate", "zone_fetched",
   "zone_failed", "zone_commit", "zone_ring", "zone_visited", "zone_set_fact",
-  "zone_fact", "zone_next", "zone_action_id", "zone_action_token", "zone_pending",
+  "zone_fact", "zone_next", "zone_action_id", "zone_action_token", "zone_pending", "zone_known",
 ];
 
 function budget_levels(type, value) {

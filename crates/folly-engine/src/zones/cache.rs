@@ -1,5 +1,18 @@
 use super::*;
 
+// Keep the most recent distinct visits and facts independently of GPU residency.
+pub(super) fn remember(keys: &mut Vec<u32>, id: u32, value: bool, limit: usize) {
+    if let Some(i) = keys.iter().position(|&key| key == id) {
+        keys.remove(i);
+    }
+    if value {
+        if keys.len() == limit {
+            keys.remove(0);
+        }
+        keys.push(id);
+    }
+}
+
 impl State {
     pub(super) fn ring(&self, id: u32) -> u32 {
         if id == 0 {
@@ -13,7 +26,7 @@ impl State {
             return entry.ring;
         }
 
-        if self.navigation.is_some_and(|job| job.id == id)
+        if self.navigation.as_ref().is_some_and(|nav| nav.job.id == id)
             || self.flights.iter().any(|job| job.id == id)
         {
             return ZONE_RING_PREFETCHING;
@@ -23,65 +36,83 @@ impl State {
     }
 
     pub(super) fn retain(&mut self, id: u32, ring: u32, bytes: f64, limit: u32) {
-        // An unusable estimate must not poison the budget or strand a job.
-        if limit == 0 || bytes < 0.0 || !bytes.is_finite() {
-            self.releases.push_back(Action::evict(id));
-            return;
+        if limit != 0 && (0.0..u64::MAX as f64).contains(&bytes) {
+            // Round charges up, never down into an undersized budget.
+            let whole = bytes as u64;
+            let charge = whole + u64::from((whole as f64) < bytes);
+            if self.make_room(ring, charge, limit) {
+                self.cache.push(Entry { id, ring, bytes: charge });
+                return;
+            }
         }
 
-        let pinned = self.navigation.map_or(0, |job| job.id);
-        self.cache.push(Entry { id, ring, bytes });
-
-        if self.cache.iter().filter(|e| e.ring == ring).count() > limit as usize
-            && let Some(i) = self.cache.iter().position(|e| e.ring == ring && e.id != pinned)
-        {
-            self.releases.push_back(Action::evict(self.cache.remove(i).id));
-        }
-
-        if self.max_bytes != 0.0 {
-            self.trim_bytes(pinned);
-        }
+        self.releases.push(Action::evict(id));
     }
 
-    fn trim_bytes(&mut self, pinned: u32) {
-        // Reserve the pending restore first, then keep the newest suffix
-        // that fits. No running total to drift across park/restore cycles.
-        let mut used = self.cache.iter().find(|e| e.id == pinned).map_or(0.0, |e| e.bytes);
+    fn make_room(&mut self, ring: u32, bytes: u64, limit: u32) -> bool {
+        let pinned = self.navigation.as_ref().map_or(0, |nav| nav.job.id);
+        let mut remaining = self.max_bytes;
 
+        if remaining != UNLIMITED {
+            if pinned != 0 {
+                remaining -= self.cache.iter().find(|e| e.id == pinned).map_or(0, |e| e.bytes);
+            }
+
+            let Some(rest) = remaining.checked_sub(bytes) else { return false };
+            remaining = rest;
+        }
+
+        // Check both limits before removing even one valid resident.
+        if self.cache.iter().filter(|e| e.ring == ring).count() == limit as usize {
+            let Some(i) = self.cache.iter().position(|e| e.ring == ring && e.id != pinned) else {
+                return false;
+            };
+
+            self.releases.push(Action::evict(self.cache.remove(i).id));
+        }
+
+        if self.max_bytes != UNLIMITED {
+            self.trim_bytes(pinned, remaining);
+        }
+
+        true
+    }
+
+    fn trim_bytes(&mut self, pinned: u32, mut remaining: u64) {
+        // Reserve the newest suffix that fits, excluding the already charged pin.
         let Some(cutoff) = self.cache.iter().rposition(|entry| {
-            if entry.id != pinned {
-                used += entry.bytes;
+            if entry.id == pinned {
+                return false;
             }
+            let Some(rest) = remaining.checked_sub(entry.bytes) else { return true };
+            remaining = rest;
+            false
+        }) else { return };
 
-            used > self.max_bytes
-        }) else {
-            return;
-        };
+        let mut kept = 0;
+        for i in 0..self.cache.len() {
+            let entry = self.cache[i];
 
-        let mut i = 0;
-
-        self.cache.retain(|entry| {
-            let evict = i <= cutoff && entry.id != pinned;
-            i += 1;
-
-            if evict {
-                self.releases.push_back(Action::evict(entry.id));
+            if i <= cutoff && entry.id != pinned {
+                self.releases.push(Action::evict(entry.id));
+            } else {
+                self.cache[kept] = entry;
+                kept += 1;
             }
-
-            !evict
-        });
+        }
+        self.cache.truncate(kept);
     }
 
-    pub(super) fn hint(&mut self, id: u32, priority: u32) {
+    pub(super) fn hint(&mut self, id: u32, priority: u32) -> bool {
         if self.active == 0 || self.restricted || self.max_warm == 0 || self.max_inflight == 0
             || id == 0 || self.ring(id) != ZONE_RING_COLD
         {
-            return;
+            return false;
         }
 
         if let Some(hint) = self.hints.iter_mut().find(|hint| hint.id == id) {
             hint.priority = hint.priority.max(priority);
-            return;
+            return true;
         }
 
         // Preserve FIFO among equals, including when displacing the
@@ -90,13 +121,14 @@ impl State {
             && let Some((i, lowest)) = self.hints.iter().enumerate().rev().min_by_key(|(_, h)| h.priority)
         {
             if priority <= lowest.priority {
-                return;
+                return false;
             }
 
             self.hints.remove(i);
         }
 
         self.hints.push(Hint { id, priority });
+        true
     }
 
     pub(super) fn prefetch(&mut self, epoch: u32, hidden: bool) -> Option<Action> {

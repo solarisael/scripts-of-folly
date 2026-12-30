@@ -1,75 +1,24 @@
 import { observe } from "./atlas_probe.js";
-
-// Count pending work without retaining observed nodes. The atlas probe already
-// watches timers, rAF, driver submissions, uploads and native resource disposal.
-function pending_work() {
-  const idle = new Set();
-  const request = window.requestIdleCallback, cancel = window.cancelIdleCallback;
-
-  window.requestIdleCallback = (callback, options) => {
-    const id = request.call(window, (deadline) => {
-      idle.delete(id);
-      callback(deadline);
-    }, options);
-
-    idle.add(id);
-    return id;
-  };
-  window.cancelIdleCallback = (id) => {
-    idle.delete(id);
-    cancel.call(window, id);
-  };
-
-  let observers = 0;
-  const targets = new WeakMap();
-
-  for (const type of [MutationObserver, ResizeObserver, IntersectionObserver]) {
-    const proto = type.prototype;
-    const { observe, unobserve, disconnect } = proto;
-
-    proto.observe = function (node, options) {
-      observe.call(this, node, options);
-      let entry = targets.get(this);
-
-      if (!entry) {
-        targets.set(this, entry = { nodes: new WeakSet(), count: 0 });
-        observers++;
-      }
-
-      if (!entry.nodes.has(node)) {
-        entry.nodes.add(node);
-        entry.count++;
-      }
-    };
-    if (unobserve) proto.unobserve = function (node) {
-      unobserve.call(this, node);
-      const entry = targets.get(this);
-
-      if (entry?.nodes.delete(node) && !--entry.count) {
-        targets.delete(this);
-        observers--;
-      }
-    };
-
-    proto.disconnect = function () {
-      disconnect.call(this);
-      if (targets.delete(this)) observers--;
-    };
-  }
-
-  return () => ({ observers, idle_tasks: idle.size });
-}
+import { pending_work } from "./zones_dom.js";
 
 // Count physical creations, not just successful publications to a client.
 function device_count(backend) {
-  const devices = new Set();
+  const devices = new WeakSet();
+  let count = 0;
+
+  function seen(device) {
+    if (devices.has(device)) return;
+
+    devices.add(device);
+    count++;
+  }
 
   if (backend === "webgpu") {
     const { requestDevice } = GPUAdapter.prototype;
     GPUAdapter.prototype.requestDevice = async function (...args) {
       const device = await requestDevice.apply(this, args);
 
-      devices.add(device);
+      seen(device);
       return device;
     };
   } else {
@@ -78,20 +27,16 @@ function device_count(backend) {
       type.prototype.getContext = function (...args) {
         const context = getContext.apply(this, args);
 
-        if (args[0] === "webgl2" && context) devices.add(context);
+        if (args[0] === "webgl2" && context) seen(context);
         return context;
       };
     }
   }
 
-  return () => devices.size;
+  return () => count;
 }
 
-export function observe_zones(backend, open_gpu, sample) {
-  const pending = pending_work();
-  const devices = device_count(backend);
-  const probe = observe(backend, open_gpu, sample);
-
+function preparations(probe) {
   const stages = new WeakMap();
   const prepared = [], used = [], retired = [];
   let warm_frames = 0, warm_uploads = 0;
@@ -120,6 +65,7 @@ export function observe_zones(backend, open_gpu, sample) {
           warm_uploads++;
           stage.uploads++;
         }
+
         return result;
       };
     }
@@ -133,7 +79,7 @@ export function observe_zones(backend, open_gpu, sample) {
   }
 
   function track(zone, lease) {
-    const stage = stages.get(lease.opened.gpu);
+    const stage = lease && stages.get(lease.opened.gpu);
 
     if (!stage?.uploads || !lease.bytes || !lease.textures.length || !lease.draws.length)
       throw new Error(`Incomplete preparation for ${zone}`);
@@ -148,24 +94,35 @@ export function observe_zones(backend, open_gpu, sample) {
     if (stage?.zone !== zone) throw new Error(`Wrong GPU preparation for ${zone}`);
 
     stage.active = true;
+
     try {
       draw();
       used.push(zone);
+
     } finally {
       stage.active = false;
     }
   }
 
+  return { open, track, activate, snapshot: () => ({ prepared, used, retired, warm_frames, warm_uploads }) };
+}
+
+export function observe_zones(backend, open_gpu, sample) {
+  const pending = pending_work();
+  const devices = device_count(backend);
+
+  const probe = observe(backend, open_gpu, sample);
+  const stages = preparations(probe);
+
   function snapshot() {
     const state = probe.snapshot();
 
     return {
-      ...state, ...pending(), backend, devices: devices(), resources: state.resources.length,
-      prepared, used, retired, warm_frames, warm_uploads,
+      ...state, ...pending(), ...stages.snapshot(), backend, devices: devices(), resources: state.resources.length,
     };
   }
 
-  return { page: probe.open, open, track, activate, snapshot };
+  return { ...stages, page: probe.open, lose: probe.lose, snapshot };
 }
 
 // Sample the visible surfaces (including bitmaprenderer) without consuming
@@ -176,7 +133,21 @@ sample.canvas.width = 128;
 sample.canvas.height = 64;
 sample.globalCompositeOperation = "copy";
 
-function coverage(canvas, kind) {
+// All fixture names have separate codes. Keep green high so the chroma
+// effect's pink and blue fringes cannot be mistaken for solid glyph ink.
+const names = Array.from({ length: 26 }, (_, index) => String(index + 1)).concat("a", "b", "c", "d", "adjacent");
+
+export function signature(zone) {
+  const code = names.indexOf(zone);
+  if (code < 0) throw new Error(`Unknown visual zone ${zone}`);
+
+  const rgb = [48 + (code % 6) * 39, 242, 55 + Math.floor(code / 6) * 40];
+  const hex = `#${rgb.map(channel => channel.toString(16).padStart(2, "0")).join("")}`;
+
+  return { rgb, hex, color: Number.parseInt(`${hex.slice(1)}ff`, 16), width: 416 + 4 * code };
+}
+
+function visible(canvas, kind) {
   if (!canvas?.checkVisibility({ visibilityProperty: true, opacityProperty: true }))
     throw new Error(`Missing or hidden ${kind} canvas`);
 
@@ -185,9 +156,27 @@ function coverage(canvas, kind) {
   if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth)
     throw new Error(`Offscreen ${kind} canvas`);
 
+  return rect;
+}
+
+function matches(data, i, rgb) {
+  return data[i + 3] >= 245 && Math.abs(data[i] - rgb[0]) <= 5 &&
+    Math.abs(data[i + 1] - rgb[1]) <= 5 && Math.abs(data[i + 2] - rgb[2]) <= 5;
+}
+
+function check_coverage(kind, lit, dark, signed, hex) {
+  if (lit < 24 || kind === "window" && (dark < 3 || lit < 500))
+    throw new Error(`Blank ${kind} canvas: ${lit} lit, ${dark} dark`);
+
+  if (kind !== "window" && signed < (kind === "seal" ? 24 : 6))
+    throw new Error(`Stale ${kind} canvas: ${signed} pixels of ${hex}`);
+}
+
+function readback(canvas, kind, { rgb, hex }) {
   sample.drawImage(canvas, 0, 0, 128, 64);
   const { data } = sample.getImageData(0, 0, 128, 64);
-  let lit = 0, dark = 0;
+
+  let lit = 0, dark = 0, signed = 0;
 
   for (let i = 0; i < data.length; i += 4) {
     if (data[i + 3] < 128) continue;
@@ -196,22 +185,41 @@ function coverage(canvas, kind) {
     if (kind === "window") {
       if (Math.max(r, g, b) < 125) dark++;
       if (Math.min(r, g, b) > 125) lit++;
-    } else if (kind === "atlas" ? Math.abs(r - b) > 75 : Math.max(r, g, b) > 120) lit++;
+      continue;
+    }
+
+    if (kind === "atlas" ? Math.abs(r - b) > 75 : Math.max(r, g, b) > 120) lit++;
+    if (matches(data, i, rgb)) signed++;
   }
 
-  if (lit < 24 || kind === "window" && (dark < 3 || lit < 500))
-    throw new Error(`Blank ${kind} canvas: ${lit} lit, ${dark} dark`);
-
+  check_coverage(kind, lit, dark, signed, hex);
   return lit;
+}
+
+export function seal_pixels(output, zone) {
+  const lit = readback(output, "seal", signature(zone));
+  if (lit > 128 * 32) throw new Error(`Solid seal instead of lettering for ${zone}`);
 }
 
 export function pixels(root, frozen) {
   const selectors = { text: "#ink .folly-gpu-presenter", window: "#plaque .folly-window-canvas", atlas: "#atlas" };
-  const counts = {};
+  const expected = signature(root.dataset.zone);
+  const counts = { signature: expected.hex };
 
   for (const [kind, selector] of Object.entries(selectors)) {
     const match = frozen ? `canvas[data-zone-frozen="${kind}"]` : `${selector}:not([data-zone-frozen])`;
-    counts[kind] = coverage(root.querySelector(match), kind);
+    const canvas = root.querySelector(match);
+    const rect = visible(canvas, kind);
+
+    // The stone has no tint uniform. Give each carving a different extent
+    // and require the actual backing, not just a CSS-stretched old picture.
+    if (kind === "window") {
+      const width = Math.min(root.clientWidth, expected.width) + (innerWidth <= 768 ? 24 : 56);
+      if (canvas.width !== width || rect.width !== width)
+        throw new Error(`Stale plaque: ${canvas.width}/${rect.width} instead of ${width}`);
+    }
+
+    counts[kind] = readback(canvas, kind, expected);
   }
 
   return counts;

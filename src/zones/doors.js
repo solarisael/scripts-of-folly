@@ -21,7 +21,7 @@ export function destination(doc, href) {
 export function link_url(doc, anchor) {
   if (!anchor || anchor.isContentEditable || anchor.closest("[data-zone-off]") ||
       anchor.matches("[download],[ping],[attributionsrc],[referrerpolicy]") ||
-      /(?:^|\s)(?:external|noreferrer)(?:\s|$)/i.test(anchor.getAttribute("rel"))) return null;
+      /(?:^|\s)(?:external|noreferrer)(?:\s|$)/i.test(anchor.getAttribute("rel") ?? "")) return null;
 
   const target = anchor.getAttribute("target") || doc.querySelector("base[target]")?.getAttribute("target");
   if (target && target.toLowerCase() !== "_self") return null;
@@ -46,19 +46,27 @@ export function click_url(doc, event) {
 // owns picking and LOD; href_for can map the same hit to a different door at
 // each scale. No second frame loop or listeners survive an atlas disposal.
 export function atlas_doors(router, atlas, href_for) {
-  function hint(id, priority) {
+  let near_id, near_lod;
+
+  function hint(id, priority, lod = atlas.lod) {
     if (!id) return;
-    const href = href_for(id, atlas.lod);
+    const href = href_for(id, lod);
     if (href) router.hint(href, priority);
   }
 
-  function pick(x, y, padding, priority) {
-    if (!atlas.disposed) hint(atlas.hit(x, y, padding), priority);
-  }
-
   return {
-    hover(x, y, padding = 0) { pick(x, y, padding, 3); },
+    hover(x, y, padding = 0) { if (!atlas.disposed) hint(atlas.hit(x, y, padding), 3); },
     focus(id) { if (!atlas.disposed) hint(id, 3); },
-    proximity(x, y, padding = 0) { pick(x, y, padding, 2); },
+    proximity(x, y, padding = 0) {
+      if (atlas.disposed) return;
+
+      const id = atlas.hit(x, y, padding);
+      const lod = atlas.lod;
+      if (id === near_id && lod === near_lod) return;
+
+      near_id = id;
+      near_lod = lod;
+      hint(id, 2, lod);
+    },
   };
 }

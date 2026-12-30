@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
+import { ZONE_STATE } from "../../src/engine/abi.generated.js";
 import { engine } from "../../src/engine/index.js";
 import { install_gpu_effects } from "../../src/gpu/runtime.js";
+import { create_zone_preparer, create_zone_router, ZONE_RING } from "../../src/zones/index.js";
 import { freeze_zone } from "../../src/zones/park.js";
 import { scene_for } from "../../src/scene/index.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
@@ -1665,6 +1667,206 @@ test("device loss restores native ink and retries after backoff", async () => {
   expect(page.leg.record.textures).toHaveLength(1);
   runtime.dispose();
 });
+
+function zone_browser(page) {
+  const doc = page.document;
+  const view = doc.defaultView;
+  const requests = new Map();
+  function main(ink) {
+    const root = doc.createElement("main");
+    root.textContent = ink;
+    add_text(page, ink, root);
+    root.replaceWith = (next) => {
+      root.remove();
+      doc.body.append(next);
+    };
+    return root;
+  }
+  page.panel.remove();
+  doc.body.append(main("start"));
+  doc.querySelector = (selector) => doc.body.querySelector(selector);
+  view.document = doc;
+  view.navigator = { gpu: { getPreferredCanvasFormat: () => "bgra8unorm" } };
+  view.performance.getEntriesByType = () => [];
+  view.requestIdleCallback = (run) => view.setTimeout(run, 0);
+  view.cancelIdleCallback = view.clearTimeout;
+  view.scrollTo = (x, y) => { view.scrollX = x; view.scrollY = y; };
+  view.scrollTo(0, 0);
+  view.history = {
+    pushState(state, title, url) {
+      this.state = state;
+      view.location = new URL(url, doc.URL);
+      doc.URL = doc.baseURI = view.location.href;
+    },
+    replaceState(state, title, url = doc.URL) { this.pushState(state, title, url); },
+  };
+  view.history.pushState(null, "", "https://zones.test/start");
+  view.fetch = (url) => {
+    const path = new URL(url).pathname;
+    requests.set(path, (requests.get(path) ?? 0) + 1);
+    return new Response(`${path}:${requests.get(path)}`, { headers: { "Content-Type": "text/html" } });
+  };
+  view.DOMParser = class {
+    parseFromString(ink) {
+      const body = doc.createElement("body");
+      body.append(main(ink));
+      return body;
+    }
+  };
+}
+
+function zone_device(leg, kind) {
+  const { gpu } = leg.opened;
+  leg.opened.kind = kind;
+  leg.uploads = [];
+  leg.leases = [];
+  leg.closes = 0;
+  gpu.dispose = () => leg.closes++;
+  gpu.gpu.queue.copyExternalImageToTexture = ({ source }) => {
+    leg.uploads.push(...source.getContext("2d").runs);
+  };
+  gpu.settled = () => leg.stall?.();
+  if (kind === "webgpu") {
+    const loss = Promise.withResolvers();
+    gpu.gpu.lost = loss.promise;
+    leg.lose = () => loss.resolve(new Error("device lost"));
+  } else {
+    gpu.canvas = new EventTarget();
+    leg.lose = () => gpu.canvas.dispatchEvent(new Event("webglcontextlost"));
+  }
+  return leg;
+}
+
+function zone_runtime(kind) {
+  const page = make_page({ reduced_motion: true });
+  zone_browser(page);
+  zone_device(page.leg, kind);
+  const { document } = page;
+  const retained = new Set();
+  async function open(backend, request) {
+    const leg = page.leg;
+    const opened = await shared_gpu(document, () => {
+      page.opened++;
+      return leg.opened;
+    }, request);
+    leg.leases.push(opened.gpu);
+    return opened;
+  }
+  const prepare = create_zone_preparer({ document, open, resources: () => ({ draws: [{}] }) });
+  const router = create_zone_router({
+    document, max_parked: 1,
+    async prepare(zone) {
+      const prepared = await prepare(zone);
+      // Track router ownership separately: session loss also closes leases.
+      retained.add(prepared);
+      const { dispose } = prepared;
+      prepared.dispose = () => {
+        retained.delete(prepared);
+        dispose();
+      };
+      return prepared;
+    },
+    mount({ id, root, prepared, restored }) {
+      const runtime = install_gpu_effects({ zone: id, root, open_gpu: open });
+      page.active = { id, target: root.querySelector("p"), runtime, prepared, restored };
+      return runtime;
+    },
+  });
+  return { page, router, retained, api: engine(document).api };
+}
+
+async function paint_zone(page) {
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+  expect(ready(page.active.target)).toBe("ready");
+  expect(presenter(page.active.target).style.visibility).toBe("visible");
+}
+
+async function lose_during_refresh(page, kind, api) {
+  const old = page.leg;
+  const { target, runtime } = page.active;
+  const started = Promise.withResolvers();
+  const upload = Promise.withResolvers();
+  old.stall = () => {
+    started.resolve();
+    return upload.promise;
+  };
+  target.children[0].textContent = "interrupted";
+  const pending = runtime.refresh();
+  await started.promise;
+  expect(old.uploads.at(-1)).toBe("interrupted");
+  old.lose();
+  await Promise.all(old.leases.map((lease) => lease.lost));
+  expect(old.closes).toBe(1);
+  for (const lease of old.leases) expect(lease.disposed).toBe(true);
+  expect(ready(target)).toBeNull();
+  expect(presenter(target)).toBeNull();
+
+  target.children[0].textContent = "recovered";
+  page.leg = zone_device(fake_leg(), kind);
+  page.advance(api.route_recovery_ms());
+  page.advance(api.page_retry_ms());
+  await paint_zone(page);
+  expect(page.leg.uploads).toEqual(["recovered"]);
+  const current = presenter(target);
+  const settled = page.settled;
+  upload.resolve();
+  await pending;
+  expect(page.settled).toBe(settled);
+  expect(presenter(target)).toBe(current);
+  expect(ready(target)).toBe("ready");
+}
+
+for (const kind of ["webgpu", "webgl2"]) {
+  test(`${kind} loss evicts parked and warm zones before remounting fresh ink`, async () => {
+    const { page, router, retained, api } = zone_runtime(kind);
+    await paint_zone(page);
+    expect(await router.navigate("/parked")).toBe(true);
+    await paint_zone(page);
+    const parked = page.active;
+    const canvas = presenter(parked.target);
+    expect(await router.navigate("/active")).toBe(true);
+    await paint_zone(page);
+    router.hint("/near");
+    router.hint("/far");
+    page.run_frame();
+    page.advance(0);
+    await page.idle();
+
+    const paths = ["/parked", "/near", "/far"];
+    expect(paths.map(router.ring)).toEqual([ZONE_RING.PARKED, ZONE_RING.WARM, ZONE_RING.WARM]);
+    expect(api.page_zone(parked.id)).toBe(ZONE_STATE.PARKED);
+    expect(canvas.width * canvas.height).toBeGreaterThan(0);
+    expect(retained.size).toBe(4);
+    expect(page.opened).toBe(1);
+    await lose_during_refresh(page, kind, api);
+    expect(paths.map(router.ring)).toEqual(paths.map(() => ZONE_RING.COLD));
+    expect(api.page_zone(parked.id)).toBe(ZONE_STATE.EMPTY);
+    expect([canvas.width, canvas.height]).toEqual([0, 0]);
+    expect(retained.size).toBe(0);
+
+    for (const path of paths) {
+      expect(await router.navigate(path)).toBe(true);
+      expect(page.active.restored).toBe(false);
+      expect(page.active.prepared.opened.gpu.gpu).toBe(page.leg.opened.gpu.gpu);
+      await paint_zone(page);
+      expect(page.leg.uploads.at(-1)).toBe(`${path}:2`);
+      expect(api.page_zone(page.active.id)).toBe(ZONE_STATE.ACTIVE);
+    }
+    expect(page.opened).toBe(2);
+    router.dispose();
+    expect(retained.size).toBe(0);
+    expect(api.page_clients()).toBe(0);
+    gpu_lifecycle(page.document).stop();
+    expect(page.leg.closes).toBe(1);
+    for (const lease of page.leg.leases) expect(lease.disposed).toBe(true);
+    expect(page.document.querySelectorAll("canvas")).toHaveLength(0);
+    expect(page.mutation_callbacks).toHaveLength(0);
+    expect(page.frames.size).toBe(0);
+    expect(page.timers.size).toBe(0);
+  });
+}
 
 test("a new device can publish before a lost device's upload completes", async () => {
   const page = make_page({ reduced_motion: true });

@@ -148,7 +148,9 @@ for (const [name, tree] of Object.entries(trees)) {
 
   if (window_directory || routes) await write_shaders(source);
   if (atlas || zones) copyFileSync(join(fixtures, "atlas_probe.js"), join(source, "atlas_probe.js"));
-  if (zones) copyFileSync(join(fixtures, "zones_probe.js"), join(source, "zones_probe.js"));
+  if (zones) {
+    ["zones_probe.js", "zones_dom.js"].forEach(file => copyFileSync(join(fixtures, file), join(source, file)));
+  }
 
   const result = await Bun.build({
     entrypoints: [join(source, "index.html")],

@@ -37,6 +37,7 @@ test("reject escapes from either side of the navigation before a hint or click",
   for (const href of [
     "https://[invalid", "//book.test:8443/", "http://book.test/", "//book.test.evil/",
     "https://user@book.test/", "blob:https://book.test/id", "javascript:void(0)", "mailto:a@book.test",
+    "data:text/html,<main>two</main>",
     "/two?gpu=off", "/two?edition=2&gpu=on&g%70u=off#notes",
   ]) {
     expect(destination(doc, href)).toBeNull();
@@ -48,7 +49,8 @@ test("reject escapes from either side of the navigation before a hint or click",
 
 test("hints and clicks both honor native link attributes and inherited targets", () => {
   for (const attributes of [
-    { target: "_blank" }, { target: "reader" }, { download: "" }, { "data-zone-off": "" },
+    { target: "_blank" }, { target: "_parent" }, { target: "_top" }, { target: "reader" },
+    { download: "" }, { "data-zone-off": "" },
     { rel: "author EXTERNAL" }, { rel: "noreferrer" }, { ping: "/stats" },
     { referrerpolicy: "origin" }, { attributionsrc: "" },
   ]) {
@@ -72,6 +74,7 @@ test("only uncanceled primary activations outside native controls enter the rout
   for (const override of [
     { ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
     { button: 1 }, { button: 2 }, { defaultPrevented: true }, { cancelable: false },
+    { target: null }, { target: { nodeType: 3, parentElement: anchor } },
     { target: element("a") }, { target: element("input", {}, anchor) },
     { target: element("span", {}, element("button", {}, anchor)) },
     { target: { ...click.target, isContentEditable: true } },
@@ -94,14 +97,21 @@ test("atlas doors use CSS picking, approach padding and the live LOD; disposal s
   atlas.fly_to({ zoom: 0.4, instant: true });
   doors.hover(420, 300);
   doors.proximity(420, 300, 24);
+  doors.proximity(400, 300);
   doors.hover(400, 300);
   atlas.fly_to({ zoom: 4, instant: true });
   doors.focus(7);
   doors.focus(8);
   doors.proximity(400, 300);
+  doors.proximity(400, 300);
+  doors.proximity(10, 10);
+  doors.proximity(400, 300);
   atlas.dispose();
+  doors.proximity(400, 300);
   doors.focus(7);
   doors.hover(400, 300);
 
-  expect(hints).toEqual([["/island/7", 2], ["/island/7", 3], ["/room/7", 3], ["/room/7", 2]]);
+  expect(hints).toEqual([
+    ["/island/7", 2], ["/island/7", 3], ["/room/7", 3], ["/room/7", 2], ["/room/7", 2],
+  ]);
 });

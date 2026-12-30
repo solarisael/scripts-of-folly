@@ -42,9 +42,27 @@ export function create_zone_preparer({ open, backend = "auto", document = global
     signal.throwIfAborted();
     if (!plan) return;
 
-    const opened = await open(backend, { document, persistent: true, signal });
+    let opened;
+
+    try {
+      opened = await open(backend, { document, persistent: true, signal });
+    } catch {
+      // Device admission is optional. Keep the parsed document for native ink.
+
+      signal.throwIfAborted();
+      return;
+    }
+
     const { gpu } = opened;
-    const dispose = () => gpu.dispose();
+    let disposed = false;
+
+    function dispose() {
+      if (disposed) return;
+
+      disposed = true;
+      gpu.dispose();
+    }
+
     signal.addEventListener("abort", dispose, { once: true });
 
     try {

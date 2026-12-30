@@ -10,18 +10,22 @@ export function release(resource) {
 }
 
 export function unmount(page) {
-  page.controller?.abort();
-  release(page.handle);
-
+  const { controller, handle } = page;
   page.controller = page.handle = undefined;
+
+  controller?.abort();
+  release(handle);
 }
 
 export function discard(page) {
   if (!page) return;
 
+  const { frozen, prepared } = page;
+  page.frozen = page.prepared = undefined;
+
   unmount(page);
-  release(page.frozen);
-  release(page.prepared);
+  release(frozen);
+  release(prepared);
 }
 
 function cost(bytes = 0) {
@@ -59,7 +63,10 @@ export function mount(page, options, router, restored) {
     const handle = options.mount?.({ id, url, root, prepared, restored, router, signal: controller.signal });
 
     if (controller.signal.aborted) release(handle);
-    else page.handle = handle;
+    else {
+      page.handle = handle;
+      page.frozen?.sweep();
+    }
   } catch (error) {
     unmount(page);
     release(page.frozen);
@@ -71,17 +78,21 @@ export function mount(page, options, router, restored) {
 export function park(page, view) {
   const { root, handle, bytes } = page;
   const retained = cost(handle?.bytes);
+
+  const scroll = [view.scrollX, view.scrollY];
   const frozen = freeze_zone(root);
 
   return {
+    scroll,
     bytes: bytes + retained + frozen.bytes,
     dispose: () => frozen.dispose(),
     detach() {
+      const previous = page.frozen;
       page.title = view.document.title;
-      unmount(page);
-
-      release(page.frozen);
       page.frozen = frozen;
+
+      unmount(page);
+      release(previous);
     },
   };
 }

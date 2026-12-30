@@ -37,12 +37,17 @@ function picture(canvas) {
   };
 }
 
-function clear({ canvas, kind }) {
-  // A size reset alone does not discard a transferred ImageBitmap.
-  const bitmap = kind !== "text" && canvas.getContext("bitmaprenderer");
+function clear({ canvas, kind }, evicted = false) {
+  try {
+    // A size reset alone does not discard a transferred ImageBitmap.
+    const bitmap = kind !== "text" && canvas.getContext("bitmaprenderer");
 
-  if (bitmap) bitmap.transferFromImageBitmap(null);
-  else canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+    if (bitmap) bitmap.transferFromImageBitmap(null);
+    else canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+  } finally {
+    // A mounted atlas still owns its intrinsic layout, even on GPU failure.
+    if (evicted || kind !== "atlas") canvas.width = canvas.height = 0;
+  }
 }
 
 function release_host(frame, replacement) {
@@ -56,6 +61,7 @@ function release_host(frame, replacement) {
     else host.removeAttribute("data-folly-positioned");
   } else if (kind === "window" && !windows.has(host)) {
     delete host.dataset.follyWindow;
+    delete host.dataset.follyWindowState;
     host.style.removeProperty("--folly_window_inset_x");
     host.style.removeProperty("--folly_window_inset_y");
   }
@@ -95,6 +101,7 @@ function attach(frame, frames) {
     else owners.delete(host);
 
     canvas.removeAttribute("data-zone-frozen");
+
     if (kind !== "atlas") {
       surfaces.delete(canvas);
       canvas.remove();
@@ -103,6 +110,31 @@ function attach(frame, frames) {
     release_host(frame, replacement);
 
     if (!parking.has(canvas) && !(kind === "atlas" && replacement)) clear(frame);
+  }
+}
+
+function unpark(frame, held) {
+  const { canvas } = frame;
+  parking.delete(canvas);
+
+  // A failed commit rolls back before the live mount has let go.
+  if (!surfaces.has(canvas) && !painted.has(canvas) && !held) clear(frame, true);
+}
+
+function retire(frames, restored, sweep = false) {
+  for (const frame of frames) {
+    const { kind, host, owners } = frame;
+    const held = owners.get(host);
+
+    // Text discovery has its own subtree-aware release pass.
+    if (sweep && (kind === "text" || (kind === "window" ? windows.has(host) : held?.claimed))) continue;
+
+    try {
+      if (restored && held?.frame === frame) held.release();
+      else unpark(frame, held);
+    } catch (error) {
+      console.error("[Folly] Zone frame cleanup failed", error);
+    }
   }
 }
 
@@ -126,16 +158,12 @@ export function freeze_zone(root) {
       restored = true;
       for (const frame of frames) attach(frame, frames);
     },
+    sweep() {
+      // Mount may queue the producers. Check their claims, not draw timing.
+      if (frames.size) queueMicrotask(() => retire(frames, restored, true));
+    },
     dispose() {
-      for (const frame of frames) {
-        const { canvas, host, owners } = frame;
-        if (restored) owners.get(host).release();
-        else {
-          parking.delete(canvas);
-          // A failed commit rolls back before the live mount has let go.
-          if (!surfaces.has(canvas) && !painted.has(canvas) && !owners.has(host)) clear(frame);
-        }
-      }
+      retire(frames, restored);
       frames.clear();
     },
   };

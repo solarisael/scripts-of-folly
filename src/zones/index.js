@@ -5,21 +5,12 @@ import { create_page_transition } from "../transitions/index.js";
 import { watch_browser } from "./browser.js";
 import { dispatcher } from "./dispatch.js";
 import { destination } from "./doors.js";
+import { key, names, uint } from "./names.js";
 import { discard, mount, park, release } from "./residency.js";
 
 export { ZONE_RING };
 export { atlas_doors } from "./doors.js";
 export { create_zone_preparer } from "./warm.js";
-
-function key(url) {
-  const hash = url.indexOf("#");
-  return hash < 0 ? url : url.slice(0, hash);
-}
-
-function uint(value) {
-  if (value !== (value >>> 0)) throw new RangeError("Expected an unsigned 32-bit number");
-  return value;
-}
 
 // Install after the host has painted its static document. No boot, fetch or
 // history mutation on import. An unavailable engine leaves all links native.
@@ -49,9 +40,9 @@ function connect(options, e, doc, active) {
   const { api } = e;
   const view = doc.defaultView;
 
-  const urls = [null, active.url];
-  const ids = new Map([[active.url, 1]]);
+  const { urls, identify, lookup, clear } = names(api, active.url);
   const pages = new Map([[1, active]]);
+  const restoration = view.history.scrollRestoration;
 
   const lifetime = new AbortController();
   const gpu = gpu_lifecycle(doc);
@@ -61,57 +52,55 @@ function connect(options, e, doc, active) {
     change, error, idle: () => browser.request_idle(),
   });
 
-  function id_for(url) {
-    const name = key(url);
-    if (!ids.has(name)) ids.set(name, urls.push(name) - 1);
-    return ids.get(name);
-  }
-
-  function lookup(href) {
-    return ids.get(key(new URL(href, doc.baseURI).href)) ?? 0;
-  }
-
   function hint(href, priority = 1) {
     const url = destination(doc, href);
     if (!url || lifetime.signal.aborted) return;
 
-    api.zone_hint(id_for(url), uint(priority));
-    browser.request_idle();
+    if (identify(url, priority)) browser.request_idle();
   }
 
   function navigate(href, origin) {
     const url = destination(doc, href);
     if (!url || lifetime.signal.aborted) return Promise.resolve(false);
 
-    return commands.navigate(id_for(url), url, origin, false);
+    return commands.navigate(identify(url), url, origin, false);
   }
 
   function pop() {
     // location has already changed, including on same-document hash jumps.
     const url = doc.URL;
 
-    return commands.navigate(id_for(url), url, undefined, true);
+    return commands.navigate(identify(url), url, undefined, true);
   }
 
-  function error(reason, url) {
+  function error(reason, url, pop) {
     if (options.on_error) options.on_error(reason, url);
+    else if (pop || url === doc.URL) view.location.reload();
     else view.location.assign(url);
   }
 
   function swap(page, previous, frozen, restored) {
+    urls.get(previous.id).scroll = frozen.scroll;
     active = page;
     pages.set(page.id, page);
+
     frozen.detach();
+    if (lifetime.signal.aborted) return;
 
     gpu.swap(() => {
+      if (lifetime.signal.aborted) return;
       previous.root.replaceWith(page.root);
-      doc.title = page.title;
-      mount(page, options, router, restored);
+
+      try {
+        doc.title = page.title;
+        mount(page, options, router, restored);
+      } finally {
+        if (!lifetime.signal.aborted) browser.after_paint(page.root);
+      }
     });
-    browser.after_paint(page.root);
   }
 
-  function change(job, accept) {
+  function change(job) {
     const { id, token, url } = job;
     const page = job.page ?? pages.get(id);
     const restored = api.zone_ring(id) === ZONE_RING.PARKED;
@@ -119,19 +108,36 @@ function connect(options, e, doc, active) {
     const previous = active;
     const frozen = previous !== page ? park(previous, view) : null;
 
-    try {
-      if (!job.pop && url !== doc.URL) view.history.pushState(null, "", url);
-      if (!api.zone_commit(id, token, frozen?.bytes ?? 0)) throw new Error("Zone commit refused");
-    } catch (cause) {
+    if (!api.zone_commit(id, token, frozen?.bytes ?? 0)) {
       release(frozen);
-      throw cause;
+      throw new Error("Zone commit refused");
     }
 
-    accept();
-    if (frozen) swap(page, previous, frozen, restored);
-    if (!job.pop) scroll_to_target(view, url);
+    try {
+      if (!job.pop && url !== doc.URL) view.history.pushState(null, "", url);
+    } catch (cause) {
+      // The engine advanced but the browser refused publication. Retire
+      // this owner rather than keep accepting commands against the old DOM.
+      release(frozen);
+      dispose();
+      error(cause, url, job.pop);
+      return false;
+    }
 
+    if (lifetime.signal.aborted) {
+      release(frozen);
+      return false;
+    }
+
+    job.page = undefined;
+    if (frozen) swap(page, previous, frozen, restored);
+    if (lifetime.signal.aborted) return false;
+
+    const scroll = job.pop && urls.get(id).scroll;
+    scroll_to_target(view, url, scroll);
     if (frozen) options.on_change?.({ id, url, root: page.root, restored });
+
+    return true;
   }
 
   function dispose() {
@@ -141,21 +147,20 @@ function connect(options, e, doc, active) {
     unsubscribe();
     transition.dispose();
 
-    api.zone_stop();
-    commands.drain();
+    if (restoration) view.history.scrollRestoration = restoration;
+    commands.stop();
     for (const page of pages.values()) discard(page);
 
     pages.clear();
-    ids.clear();
-    urls.length = 0;
+    clear();
   }
 
   const router = {
     navigate, hint, dispose,
     get active() { return active.url; },
 
-    ring: href => api.zone_ring(lookup(href)),
-    visited: href => Boolean(api.zone_visited(lookup(href))),
+    ring: href => api.zone_ring(lookup(href, doc.baseURI)),
+    visited: href => Boolean(api.zone_visited(lookup(href, doc.baseURI))),
 
     fact: id => !lifetime.signal.aborted && Boolean(api.zone_fact(uint(id))),
     set_fact: (id, value) => !lifetime.signal.aborted && api.zone_set_fact(uint(id), Boolean(value)),
@@ -165,8 +170,11 @@ function connect(options, e, doc, active) {
     if (name === "stop") return dispose();
 
     if (name === "lost" || (name === "hide" && !persisted)) {
-      release(active.prepared);
+      const { prepared } = active;
       active.prepared = undefined;
+      active.bytes -= prepared?.bytes ?? 0;
+
+      release(prepared);
     }
 
     commands.drain();
@@ -176,6 +184,7 @@ function connect(options, e, doc, active) {
   const browser = watch_browser(doc, api, lifetime.signal, { drain: commands.drain, hint, navigate, pop });
 
   try {
+    if (restoration) view.history.scrollRestoration = "manual";
     browser.after_paint(active.root);
     mount(active, options, router, false);
 
@@ -186,9 +195,9 @@ function connect(options, e, doc, active) {
   }
 }
 
-function scroll_to_target(view, url) {
+function scroll_to_target(view, url, saved) {
   const hash = new URL(url).hash;
-  if (!hash) return view.scrollTo(0, 0);
+  if (!hash) return saved ? view.scrollTo(...saved) : view.scrollTo(0, 0);
 
   const id = hash.slice(1);
   let target;
@@ -196,5 +205,7 @@ function scroll_to_target(view, url) {
   try { target = decodeURIComponent(id); }
   catch { target = id; }
 
-  view.document.getElementById(target)?.scrollIntoView();
+  const element = view.document.getElementById(target);
+  if (element) element.scrollIntoView();
+  else view.scrollTo(0, 0);
 }

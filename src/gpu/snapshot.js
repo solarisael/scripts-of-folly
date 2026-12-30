@@ -13,6 +13,32 @@ export const held_outputs = new WeakMap();
 export const held_text = new WeakMap();
 export const held_windows = new WeakMap();
 
+// Claim the old output before an import, device open or pipeline build can
+// yield. A failed second opener must not release the first one's picture.
+export function claim_output(canvas) {
+  const held = held_outputs.get(canvas);
+  if (!held || held.claimed) return;
+
+  held.claimed = true;
+  return held;
+}
+
+// A render report and the browser-facing copy need not arrive in that order.
+export const awaiting_paint = new WeakMap();
+
+export function presented(canvas) {
+  if (painted.has(canvas)) return;
+
+  painted.add(canvas);
+  held_outputs.get(canvas)?.release(true);
+
+  const reveal = awaiting_paint.get(canvas);
+  if (!reveal) return;
+
+  awaiting_paint.delete(canvas);
+  reveal();
+}
+
 // Release undiscovered or failed targets without another DOM scan. A text
 // runtime can own a subtree rather than the whole document.
 const frozen_text = new WeakMap();

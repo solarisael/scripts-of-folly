@@ -38,6 +38,10 @@ function timers(e, id, view, apply) {
   };
 }
 
+function supports_windows(view) {
+  return view.AbortController && view.MutationObserver && view.ResizeObserver && view.IntersectionObserver;
+}
+
 // The DOM always shows native ink until a current painting has drawn.
 export function open_window(host, definition, options = {}) {
   if (windows.has(host)) throw new Error("This element already has a window.");
@@ -49,32 +53,17 @@ export function open_window(host, definition, options = {}) {
   restore_snapshot(host);
 
   const [x, y] = definition.inset ?? [0, 0];
-  const available = !e.stopped && view.AbortController &&
-    view.MutationObserver && view.ResizeObserver && view.IntersectionObserver;
-  const handle = available ? mount(host, definition, options, e, view) : null;
+  let handle, disposed = false;
 
-  let disposed = false;
+  function dispose() {
+    if (disposed) return;
 
-  windows.add(host);
-  host.dataset.follyWindow = definition.name;
-  host.dataset.follyWindowState = handle?.state() ?? "native";
+    disposed = true;
 
-  host.style.setProperty("--folly_window_inset_x", `${x}px`);
-  host.style.setProperty("--folly_window_inset_y", `${y}px`);
-
-  if (handle) handle.connect();
-  else held_windows.get(host)?.release();
-
-  return {
-    get state() { return disposed ? "disposed" : handle?.state() ?? "native"; },
-    refresh() { if (!disposed) handle?.refresh(); },
-    dispose() {
-      if (disposed) return;
-
-      disposed = true;
+    try {
       handle?.dispose();
+    } finally {
       windows.delete(host);
-
       held_windows.get(host)?.release();
 
       delete host.dataset.follyWindow;
@@ -82,7 +71,30 @@ export function open_window(host, definition, options = {}) {
 
       host.style.removeProperty("--folly_window_inset_x");
       host.style.removeProperty("--folly_window_inset_y");
-    },
+    }
+  }
+
+  try {
+    if (!e.stopped && supports_windows(view)) handle = mount(host, definition, options, e, view);
+
+    windows.add(host);
+    host.dataset.follyWindow = definition.name;
+    host.dataset.follyWindowState = handle?.state() ?? "native";
+
+    host.style.setProperty("--folly_window_inset_x", `${x}px`);
+    host.style.setProperty("--folly_window_inset_y", `${y}px`);
+
+    if (handle) handle.connect();
+    else held_windows.get(host)?.release();
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+
+  return {
+    get state() { return disposed ? "disposed" : handle?.state() ?? "native"; },
+    refresh() { if (!disposed) handle?.refresh(); },
+    dispose,
   };
 }
 
@@ -96,11 +108,13 @@ function mount(host, definition, options, e, view) {
   const restored = held_windows.has(host);
   const progressive = uses_awakening(definition) && !restored;
   const pictures = { ...definition.pictures, ...options.pictures };
+
   const uniforms = {
     seed: effect_seed(host.dataset.follyWindowSeed ?? definition.name),
     frame_radius: definition.radius ?? 0,
     ...definition.values?.(panel),
   };
+
   if (restored) uniforms.awake = 1;
 
   const { api } = e;
@@ -125,7 +139,8 @@ function mount(host, definition, options, e, view) {
     painting = opened;
     host.dataset.follyWindowState = state();
 
-    if (host.dataset.follyWindowState === "live") held_windows.get(host)?.release();
+    // The replacement has both a render report and a browser-facing copy.
+    held_windows.get(host)?.release();
     apply(actions);
   }
 
@@ -170,15 +185,19 @@ function mount(host, definition, options, e, view) {
     old?.controller.abort();
   }
 
-  function apply(actions) {
-    if (!actions || actions & ACTION.INVALID) return;
-
-    schedule(actions);
+  function update_host(actions) {
     if (actions & (ACTION.OPEN | ACTION.CLOSE | ACTION.NATIVE | ACTION.RECOVER))
       host.dataset.follyWindowState = state();
 
     if (actions & (ACTION.CLOSE | ACTION.NATIVE | ACTION.RECOVER))
       held_windows.get(host)?.release();
+  }
+
+  function apply(actions) {
+    if (!actions || actions & ACTION.INVALID) return;
+
+    schedule(actions);
+    update_host(actions);
 
     if (actions & ACTION.NATIVE) disconnect();
     if (actions & ACTION.CLOSE) close();

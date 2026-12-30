@@ -661,7 +661,7 @@ export function install_gpu_effects({
 
       return true;
     } finally {
-      if (items.get(target) !== item) handle.dispose();
+      if (items.get(target) !== item) handle.dispose(alive(token)); // Never pool a superseded route's draw.
     }
   }
 

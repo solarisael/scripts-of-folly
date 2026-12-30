@@ -5,15 +5,15 @@ import { load, discard } from "./residency.js";
 // publish it to the resident map, revoke it or choose a victim.
 export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   const jobs = new Map();
-  let draining = false;
+  let draining = false, stopped = false;
 
   function retire(job, committed) {
-    jobs.delete(job.token);
+    if (!jobs.delete(job.token)) return;
 
     if (!committed) {
+      if (job.animating) transition.cancel();
       job.controller?.abort();
       discard(job.page);
-      if (job.resolve) transition.cancel();
     }
 
     job.resolve?.(committed);
@@ -24,17 +24,22 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
     retire(job, false);
     drain();
-    if (job.resolve) hooks.error(error, job.url);
+    if (job.resolve && !stopped) hooks.error(error, job.url, job.pop);
   }
 
   async function fetch_zone(job) {
     const { id, token, controller } = job;
-    try {
-      if (job.resolve) transition.lead(job.origin);
 
-      const page = await load(view, options, id, urls[id], controller.signal);
+    try {
+      if (job.resolve) lead(job);
+      controller.signal.throwIfAborted();
+
+      const page = await load(view, options, id, urls.get(id).url, controller.signal);
+
       if (!api.zone_fetched(id, token, page.bytes)) {
         discard(page);
+
+        failed(job, new Error("Zone preparation refused"));
         return;
       }
 
@@ -51,27 +56,44 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     }
   }
 
-  function ready(job) {
-    function apply() {
-      if (!api.zone_pending(job.token)) return;
+  function lead(job) {
+    job.animating = true;
+    transition.lead(job.origin);
+  }
 
-      try {
-        hooks.change(job, () => retire(job, true));
-      } catch (error) {
-        if (api.zone_pending(job.token)) failed(job, error);
-        else hooks.error(error, job.url);
-      } finally {
-        drain();
+  function apply(job) {
+    if (stopped || !api.zone_pending(job.token)) return;
+
+    // A View Transition can call us outside drain. Hold nested dispatch
+    // until mount, history and the result all refer to the same commit.
+    const outer = draining;
+    draining = true;
+
+    try {
+      retire(job, hooks.change(job));
+    } catch (error) {
+      if (api.zone_pending(job.token)) failed(job, error);
+      else {
+        retire(job, false);
+
+        if (!stopped) hooks.error(error, job.url, job.pop);
       }
+    } finally {
+      draining = outer;
+      drain();
+    }
+  }
+
+  function ready(job) {
+    if (job.pop && !job.page) {
+      // A cached root must be live before the popstate listener returns.
+      transition.cancel();
+      apply(job);
+      return;
     }
 
-    // A cached root must be live before the popstate listener returns.
-    if (!job.page) {
-      transition.cancel();
-      apply();
-    } else {
-      transition.run(apply, { origin: job.origin }).catch(error => failed(job, error));
-    }
+    job.animating = true;
+    transition.run(() => apply(job), { origin: job.origin }).catch(error => failed(job, error));
   }
 
   function dispatch(action, id, token) {
@@ -104,12 +126,17 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   }
 
   function drain() {
-    if (draining) return;
+    if (draining || stopped) return;
     draining = true;
 
     try {
-      for (let action; (action = api.zone_next());)
+      for (let action; !stopped && (action = api.zone_next());)
         dispatch(action, api.zone_action_id() >>> 0, api.zone_action_token() >>> 0);
+
+      // Rust has no physical CANCEL to send for an unissued navigation.
+      for (const job of jobs.values()) {
+        if (job.resolve && !api.zone_pending(job.token)) retire(job, false);
+      }
     } finally {
       draining = false;
     }
@@ -117,14 +144,34 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
   function navigate(id, url, origin, pop) {
     const token = api.zone_navigate(id) >>> 0;
+
     if (!token) return Promise.resolve(false);
 
     const { promise, resolve } = Promise.withResolvers();
-    jobs.set(token, { token, id, url, origin, pop, resolve });
+    const flight = jobs.get(token);
+
+    // Promotion preserves the request object captured by fetch_zone.
+    const job = Object.assign(flight ?? { token, id }, { url, origin, pop, resolve });
+    jobs.set(token, job);
+
     drain();
+
+    if (flight && api.zone_pending(token)) lead(job);
 
     return promise;
   }
 
-  return { drain, navigate };
+  function stop() {
+    stopped = true;
+    api.zone_stop();
+
+    // Stop can run inside a fetch, mount or cleanup callback. Pull the
+    // engine's final releases even while the outer loop is suspended.
+    for (let action; (action = api.zone_next());)
+      dispatch(action, api.zone_action_id() >>> 0, api.zone_action_token() >>> 0);
+
+    for (const job of jobs.values()) retire(job, false);
+  }
+
+  return { drain, navigate, stop };
 }

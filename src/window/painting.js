@@ -1,6 +1,6 @@
 import { awakening } from "../engine/awakening.js";
 import { create_render_queue, scene_for } from "../scene/index.js";
-import { surfaces } from "../gpu/snapshot.js";
+import { awaiting_paint, painted, surfaces } from "../gpu/snapshot.js";
 import { measure_window, read_appearance } from "./appearance.js";
 import { add_layers } from "./layers.js";
 import { draw_pictures, load_pictures } from "./pictures.js";
@@ -156,6 +156,7 @@ export async function open_painting(options) {
   };
 
   function drop_queue() {
+    awaiting_paint.delete(canvas);
     render?.dispose();
     render = null;
   }
@@ -210,9 +211,13 @@ export async function open_painting(options) {
       height: uniforms.resolution[1],
     });
 
+    const reveal = () => {
+      if (generation === token() && stay()) present(painting, generation);
+    };
     const queue = create_render_queue(draw, {
       report() {
-        if (generation === token() && stay()) present(painting, generation);
+        if (painted.has(canvas)) reveal();
+        else awaiting_paint.set(canvas, reveal);
       },
 
       on_error(error) {

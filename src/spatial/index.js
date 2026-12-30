@@ -1,6 +1,6 @@
 import { engine } from "../engine/index.js";
 import { gpu_lifecycle } from "../gpu/admission.js";
-import { held_outputs } from "../gpu/snapshot.js";
+import { claim_output } from "../gpu/snapshot.js";
 import { scene_for } from "../scene/index.js";
 import { add_atlas_planes } from "./planes.js";
 import { create_spatial } from "./world.js";
@@ -28,6 +28,7 @@ function presentation(world, doc, options, signal) {
     // than submitting the resting pose again or integrating the idle gap.
     const elapsed = previous === undefined ? engine(doc).api.frame_period() : Math.max(0, now - previous);
     const changed = world.step(elapsed);
+
     const awake = world.awake;
     previous = awake ? now : undefined;
 
@@ -119,7 +120,7 @@ function requests(signal, options) {
 }
 
 export async function create_atlas(canvas, options = {}) {
-  const held = held_outputs.get(canvas);
+  const held = claim_output(canvas);
 
   try {
     return await open_atlas(canvas, options, held);
@@ -142,14 +143,16 @@ async function open_atlas(canvas, options, held) {
   const signal = gpu_lifecycle(doc).signalFor({
     signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
   });
+
   signal.throwIfAborted();
 
   const queue = requests(signal, size);
   const world = create_spatial({ doc, width: size.width, height: size.height, dpr: size.pixel_ratio }, queue.request);
   const frame = presentation(world, doc, options, signal);
-  const scene = scene_for(doc);
 
+  const scene = scene_for(doc);
   const layer = scene.layer(doc.createElement("div"));
+
   const dispose = () => controller.abort();
   let surface;
 
@@ -174,11 +177,15 @@ async function open_atlas(canvas, options, held) {
 
     surface = scene.layer(canvas, { surface: true });
     surface.own(dispose);
+
     add_atlas_planes(output, layer, frame.read, frame.upload);
     queue.attach(output);
 
     return atlas_controls(world, output, size, frame, queue, dispose);
   } catch (error) {
+    // A route abort disposes the compositor while its open is pending.
+    // Propagate that cancellation rather than the teardown's rejection.
+    signal.throwIfAborted();
     dispose();
     throw error;
   }
