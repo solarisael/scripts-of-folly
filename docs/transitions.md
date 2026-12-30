@@ -4,6 +4,7 @@
 
 Use a page transition when the router replaces a page. Use a Pretext transition when a passage replaces one sentence.
 Neither operation requires a shader to be ready before the content changes.
+For static pages, the [zone router](zones.md) runs the page transition for you. It skips the animation on a cached Back or Forward visit.
 
 ## Reveal a page
 

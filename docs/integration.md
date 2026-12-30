@@ -112,9 +112,9 @@ The editor should explain the difference using the same decision that selected t
 Pin compatible engine versions in the editor and publisher. Check a round trip from the draft through export, compilation and the published view.
 Compare text, links, actions and effect settings. Repeat with graphics off. A difference in graphics must not change the story.
 
-Use the current [material rules](effects.md) for simultaneous effects. The [ordered effects proposal](ordered-effects.md) describes a separate sequence of image operations.
-A list reorder alone cannot implement that sequence. If the publisher lacks a required feature, keep the draft and identify the unsupported operation.
-Do not discard a condition or change the order to make publication succeed.
+Use a [stack](effects.md) for simultaneous effects. Website Markdown and the GPU text renderer also support [ordered effects](ordered-effects.md).
+In `glow>blur`, Blur acts on the letters and the glow. Validate the sequence with `validate_sequence` from `scripts-of-folly/sequence`.
+The book compiler rejects `>`. Keep the draft and report the unsupported operation. Do not turn a sequence into a stack or drop a condition.
 
 ## What goes into a release
 

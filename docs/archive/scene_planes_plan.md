@@ -1,7 +1,9 @@
 # Scene planes: one loop, one budget, and GPU planes in the compositor
 
-Historical proposal from 2026-11-23. The baseline below describes the site before the changes.
-See [Scene layers](scenes.md) for the current API and [Rendering](rendering.md) for the shared budget.
+> **Superseded.** This plan describes the site before the changes proposed on 2026-11-23.
+> Use [Scene layers](../scenes.md) for the current API.
+> See [Rendering](../rendering.md) for the shared budget.
+
 Sol makes the decisions.
 Kintsu wrote the plan after the writing sky work in solarisael `e73b628`.
 
@@ -53,7 +55,7 @@ A GPU plane is different.
 The caller draws it with its own passes on the device of the compositor.
 The caller draws it each time it is due, and nothing is uploaded.
 
-See the [implemented field and plane example](scenes.md#gpu-fields-and-planes) for the current API.
+See the [implemented field and plane example](../scenes.md#gpu-fields-and-planes) for the current API.
 
 - A **field** draws into its own target at its own scale.
   Other planes read the field.

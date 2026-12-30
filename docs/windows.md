@@ -20,7 +20,8 @@ const opened = open_window(element, slab);
 
 The [plaque](../src/playbooks/plaque/README.md) is a complete window to copy.
 
-`open_window` returns at once. The window opens when the element comes near the screen.
+`open_window` returns at once. By default, the window can open within 240 CSS pixels of the viewport.
+A window that uses the [progressive entrance](#motion-and-rest) waits for viewport entry.
 Call `dispose()` before you remove the element.
 Call `refresh()` after a change that Folly cannot see, such as a new stylesheet rule.
 
@@ -42,7 +43,9 @@ A layer has a `kind`, `field` or `plane`, and a prepared `shader`. A field also 
 A plane can read fields: `reads: { sea_field: "sea" }` binds the field `sea` as `sea_field`.
 `blend`, `scale` and `format` are the options of a [field or a plane](scenes.md#gpu-fields-and-planes).
 Leave `format` out. A plane then follows the output, which differs between machines.
-A layer with a vertex shader can set `vertices` and `instances` to draw repeated geometry. Omit both to use a full-screen effect.
+Set `vertices` or `instances` to use a vertex shader for repeated geometry.
+The omitted count defaults to 3 vertices or 1 instance. Omit both to use a full-screen effect.
+For records that change between draws, use a [scene instanced plane](scenes.md#instanced-planes).
 
 `letters` draws the words of the element. Use it as a picture to press, tear or light them.
 Folly reads the words again when the words, their look, their size or a font changes.
@@ -62,12 +65,12 @@ A shader gets the bindings that it declares, by name:
 | `pixel_ratio` | `f32` | Pixels for each CSS pixel. `resolution / pixel_ratio` is the size in CSS pixels. |
 | `frame_inset` | `vec2f` | From the edge of the canvas to the element, in CSS pixels. |
 | `frame_radius` | `f32` | `radius` from the definition. |
-| `time` | `f32` | Seconds since the window opened. Zero with reduced motion. |
+| `time` | `f32` | Accumulated animation time in seconds. Zero with reduced motion. |
 | `intensity`, `motion` | `f32` | The authored strength and motion. `motion` is zero with reduced motion. |
 | `scheme` | `f32` | 0 on a light page, 1 on a dark page. |
 | `accent` | `vec4f` | A colour and its strength. |
 | `seed` | `f32` | The same for each window of this name. Set `data-folly-window-seed` to change it. |
-| `awake` | `f32` | Declare this field to blend from native ink at 0 to the complete effect at 1. With reduced motion the first value is 1. |
+| `awake` | `f32` | Entrance progress from 0 to 1. The shader controls the blend. |
 | `ink_box` | `vec4f` | With `letters`: the padding around the words on both axes, then the size of the picture, in CSS pixels. |
 
 ## Style
@@ -97,31 +100,38 @@ A window that draws the words itself hides the native ones. Hide them only while
 
 - `pictures`: replaces pictures of the definition by name.
 - `open_gpu`: the [device opener](lifecycle.md#open-a-shared-device) of the page.
+- `zone`: the [composition's zone](scenes.md#composed-rendering). Pass the router's `id` for a window in a streamed root.
 - `panel`: the element inside that carries the effect marks and the CSS properties. The default is the element.
 - `ignore_mutation(record)`: returns true for a change that is not a change of the words.
 
 ## Motion and rest
 
-`motion` runs once for each opening. It returns `{ step(seconds), dispose() }`.
-Folly calls `step` once for each frame, before the first layer draws. Change the fields of `win` there.
-Return true while something still moves.
-`pointer_light` from `scripts-of-folly/window` is a ready one: `win.light` follows the pointer.
+Declare `awake: f32` in the `win` uniform of any layer to join the [text entrance queue](rendering.md#start-visible-effects).
+Use `win.awake` in the shader. At 0, draw the untreated picture, including the words if the window replaces them.
+At 1, draw the full effect. All layers share the same progress.
+Reduced motion, zero `win.motion` and a restored window picture skip the entrance.
 
-Windows that declare `win.awake` wait for viewport entry. Folly starts visible effects near the center first.
-A `still` window rests when the blend is complete and `step` returns false. Call `wake()` to start it again, for example from a pointer event.
-A window without `still` always moves. With reduced motion, no window moves and `step` does not run.
+`motion(canvas, win, wake)` runs once per opening. Return `{ step(seconds), dispose() }`.
+Before the first layer draws, `step` receives the time since the previous frame, at most 0.1 seconds.
+The first step after rest gets zero. Update `win` and return true while something moves.
+Use `dispose()` to remove listeners. `pointer_light` from `scripts-of-folly/window` makes `win.light` follow the pointer.
+
+Set `still: true` to rest when the entrance ends and `step` returns false.
+Call `wake()` from an event handler to request another picture. It does not restart the entrance.
+Without `still`, a visible window requests continuous frames. Reduced motion stops automatic motion and skips `step`.
 
 ## States
 
-`data-folly-window-state` and the `state` property show one of these:
+The [document engine](engine.md) checks proximity, attachment, visibility and forced colors.
+`data-folly-window-state` and the `state` property show the current state. Disposal removes the attribute.
 
 ```mermaid
 stateDiagram-v2
     [*] --> waiting
-    waiting --> opening : near the screen
-    opening --> live : first picture drawn
-    opening --> waiting : left the screen
-    live --> waiting : away for 450 ms, or forced colours
+    waiting --> opening : eligible
+    opening --> live : first picture presented
+    opening --> waiting : no longer eligible
+    live --> waiting : away for 450 ms or gate closed
     opening --> native : failure
     live --> opening : device loss
     live --> native : failure or stop
@@ -132,7 +142,9 @@ stateDiagram-v2
     native --> disposed
 ```
 
-Only a live window holds a canvas that shows. A waiting window holds no GPU resources.
+Leaving the opening range stops automatic draws. A live window can reuse its painting if it returns within 450 ms.
+A hidden document, a route swap, detachment or forced colors closes the painting immediately.
+A waiting window holds no GPU resources. Only the current opening can make a new picture live.
 If the device is lost, native text stays visible until a replacement draws its first picture.
 A fatal failure, a browser policy that blocks WebAssembly, or an explicit `stop()` leaves the window native until you call `dispose()`.
 One failed window does not stop another. The console names the window and the cause.

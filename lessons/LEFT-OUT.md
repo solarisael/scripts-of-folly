@@ -15,4 +15,4 @@ The previous root file included four coding lessons for other work:
 - 737: Read this before a Bend experiment. The current reader uses Rust and JavaScript.
 
 Keep host deployment, authorization and site layout rules with the host. Keep editor layout rules with the editor.
-The [integration guide](../docs/integration.md) identifies each owner. The [renderer plan](../docs/next_plan.md) also lists historical experiments.
+The [integration guide](../docs/integration.md) identifies each owner. The [renderer plan](../docs/archive/next_plan.md) also lists historical experiments.

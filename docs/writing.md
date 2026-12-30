@@ -6,11 +6,13 @@ A book contains one or more chapters. Each chapter is a UTF-8 Markdown file. Eac
 
 ## Build the sample
 
-Use Bun 1.4.4 and Rust 1.95 or later. Run these commands from the repository root. The binding generator must match [the Rust dependency](../Cargo.toml).
+Use Bun 1.4.4 and rustup. Run these commands from the repository root.
+The [toolchain file](../rust-toolchain.toml) selects Rust 1.100.1 and the `wasm32-unknown-unknown` target.
+The binding generator must match [the Rust dependency](../Cargo.toml).
 
 ```sh
 bun install --frozen-lockfile
-rustup target add wasm32-unknown-unknown
+rustup toolchain install --no-self-update
 cargo install wasm-bindgen-cli --version 0.2.121 --locked
 bun run book:build
 ```
@@ -21,7 +23,11 @@ Serve `dist/book/` over HTTP. For example, with Python 3:
 python3 -m http.server 8000 --bind 127.0.0.1 --directory dist/book
 ```
 
-Open `http://127.0.0.1:8000/index.html` in a browser with JavaScript and WebAssembly. The server must send `.wasm` files as `application/wasm`. You do not need Rust or WebAssembly to use [effects outside a book](effects.md).
+Open `http://127.0.0.1:8000/index.html` in a browser with JavaScript and WebAssembly.
+Serve the book reader (`folly_bg.wasm`) as `application/wasm`. The reader needs this file even with GPU effects off.
+
+For [web effects outside a book](effects.md), you do not need Rust or the book reader.
+The package includes the prebuilt [document engine](engine.md) (`folly-engine`) as inline WebAssembly. It needs no separate download.
 
 ### Read the sample
 
@@ -78,7 +84,8 @@ The [build script](../scripts/build_book.js) uses the sample chapters only when 
 - Separate paragraphs with blank lines. A single line break can continue a paragraph. Do not use Markdown hard breaks, such as two spaces before a line break.
 - Use plain text. The [chapter compiler](../crates/folly-compiler/src/compile.rs) rejects Markdown formatting such as emphasis, links, lists, code and HTML. Use `\*` for a literal asterisk where Markdown would start emphasis.
 - Put a marker around a nonempty text run: `{{fx:whisper}}stay.{{/fx}}`. Close it in the same paragraph. Do not nest markers. Keep `{{` and `}}` for markers only. Do not use markers in titles.
-- Use one of the 23 [text effect names](../src/js/contract.js#L4-L28). Join names with `+` without spaces, as in `{{fx:glow+float}}light{{/fx}}`. Do not repeat a name. Do not combine `rainbow` with `gradient` or `shake` with `float`.
+- Use one of the 23 [text effect names](../crates/folly-core/text_effects.json). Join names with `+` without spaces, as in `{{fx:glow+float}}light{{/fx}}`. Do not repeat a name. Do not combine `rainbow` with `gradient` or `shake` with `float`.
+- Use [ordered sequences](ordered-effects.md) and block markers such as `plaque` on web pages only. The book compiler does not accept them.
 - Use `plain`, `drown:baked` and `drown:reactive` alone, not in a stack. The ordinary `drown` effect can join a stack.
 
 ## Discover facts

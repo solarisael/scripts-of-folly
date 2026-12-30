@@ -1,7 +1,8 @@
 # Folly next: interactive books and responsive text
 
-Historical proposal for the `next` branch. The examples below include features and file names that differ from the release.
-Use the [manual](README.md) for current behavior and the [measurement report](performance.md) for results.
+> **Superseded.** This plan records proposals for the `next` branch.
+> Use the [manual](../README.md) for current behavior and file names.
+> See [Performance](../performance.md) for measurements.
 
 The [book engine](#book-engine) lets an author give a passage different behaviour on a later visit.
 The [first renderer experiment](#which-version-to-compare) measures the first cold scroll to Whisper.
@@ -131,11 +132,11 @@ flowchart TD
     Host --> GPU[Shared WebGPU or WebGL2 renderer]
 ```
 
-These names describe proposed responsibilities. The current [package exports](../package.json) stay available to sites that only use effects.
+These names describe proposed responsibilities. The current [package exports](../../package.json) stay available to sites that only use effects.
 
 - **`folly-core`** defines stable passage IDs, event rules and valid material descriptions. It has no browser or device dependencies.
 - **`folly-compiler`** reads the manuscript and scene rules. It checks references and collects the assets and materials for each chapter.
-  Keep the [Markdown integration](../src/markdown/remark.js) as the reference for existing markers.
+  Keep the [Markdown integration](../../src/markdown/remark.js) as the reference for existing markers.
 - **`folly-runtime`** applies reader events in order. It selects the active passages, updates story state and returns a batch of presentation commands.
 - **`folly-web`** loads resources and passes input, layout changes and completion events to the runtime.
   The browser owns text layout, selection and accessibility. The host uses the existing clock, device and atlas for GPU text.
@@ -223,7 +224,7 @@ All twelve Nouveau walks completed, including eight automatic rotations. The rep
 
 In the new WebGL2 walk on Mesa 26.1.8, the text program's link status query took 1749 ms.
 A separate Intel UHD 620 trace measured 5687 ms in that query. Both lacked `KHR_parallel_shader_compile`.
-[The WebGL2 linker](../src/webgl2/programs.js) yields a task without that extension. The next status query can still block the main thread.
+[The WebGL2 linker](../../src/webgl2/programs.js) yields a task without that extension. The next status query can still block the main thread.
 A promise or an idle callback alone cannot bound that wait.
 
 Both builds supplied identical text GLSL. The footer did not play Crumble.
@@ -234,15 +235,15 @@ Measure WebGPU separately. A similar frame gap does not identify the same cause.
 ## Replace the program choice, keep the rendering contract
 
 Write a new material planner and program selector. Use the tagged implementation as the reference for pictures and behaviour.
-Keep the [public exports](../package.json), markup, CSS, hydration, capture and presentation contracts.
+Keep the [public exports](../../package.json), markup, CSS, hydration, capture and presentation contracts.
 Preserve the shared clock, admission, budget and per-scale atlas for text and registered scenes.
-Independent features keep their [existing owners](lifecycle.md). Do not add a device, loop or canvas per variant.
+Independent features keep their [existing owners](../lifecycle.md). Do not add a device, loop or canvas per variant.
 
-Today [the backend](../src/gpu/backend.js) selects one shader and pools draws by kind.
-[The entry shader](../src/gpu/wgsl.js) branches on slot settings. The compiler sees all reachable paths even for one phrase.
+Today [the backend](../../src/gpu/backend.js) selects one shader and pools draws by kind.
+[The entry shader](../../src/gpu/wgsl.js) branches on slot settings. The compiler sees all reachable paths even for one phrase.
 Separate these decisions:
 
-1. **What can run?** Validate the authored stack against [the existing rules](../src/js/text/stack.js).
+1. **What can run?** Validate the authored stack against [the existing rules](../../src/js/text/stack.js).
    Preserve duplicate and conflict checks, channel limits, typography and the public order of effects.
    Derive the rendering stages from current behaviour. Do not sort names or assume that source order equals visual order.
 2. **What code does it need?** Resolve the required functions and resources at build time.
@@ -261,15 +262,15 @@ Separate these decisions:
 - Separate Pretext transitions from ordinary ink. Preserve dust, fog, free drift, travel and the priority of a well over travel.
   A second concurrent transition still uses native animation. Keep panels distinct where their geometry or output differs.
 
-Use [the shader build](../scripts/build_glsl.js) to generate prepared vgpu modules and matching GLSL from each WGSL entry.
+Use [the shader build](../../scripts/build_glsl.js) to generate prepared vgpu modules and matching GLSL from each WGSL entry.
 Use the same manifest for generation, validation and program selection. Keep the compiler and reflection parser out of the page.
 Set a finite list of variants. Add a variant only for a measured workload with a matching visual fixture.
 Do not enumerate slot combinations or compile arbitrary author input at runtime.
 
 ## Who owns a program
 
-Keep [document admission](../src/gpu/admission.js) and [the page lifecycle](../src/gpu/lifecycle.js) in charge of device lifetime.
-The [shared device](../src/gpu/shared.js) owns backend resources. The material planner never opens a device.
+Keep [document admission](../../src/gpu/admission.js) and [the page lifecycle](../../src/gpu/lifecycle.js) in charge of device lifetime.
+The [shared device](../../src/gpu/shared.js) owns backend resources. The material planner never opens a device.
 The selector returns a program key and instance data. A client holds a lease, never the device itself.
 
 Scope each cache to its device or context generation.
@@ -300,7 +301,7 @@ Keep readiness of a program separate from successful presentation of a particula
 
 Keep failure local to the key unless the device is lost. Allow another attempt only on explicit retry or a new generation.
 A route swap cancels route clients. Persistent clients survive. A stopped document cannot open another device.
-Respect [the host contract](lifecycle.md). Distinguish refusal during admission from loss after admission.
+Respect [the host contract](../lifecycle.md). Distinguish refusal during admission from loss after admission.
 
 ### Where a wait is allowed
 
@@ -316,7 +317,7 @@ Respect [the host contract](lifecycle.md). Distinguish refusal during admission 
 
 Keep native ink until the first successful copy for the current target. Never hold loading, navigation or input for decorative work.
 Skip distant captures. Preserve the one-viewport approach, full tiles, hidden-tab behaviour and a settled frame for reduced motion.
-[Atlas batches](../src/gpu/text_frame.js) can contain different programs. Keep one pass and settlement per compatible batch, including mixed stacks.
+[Atlas batches](../../src/gpu/text_frame.js) can contain different programs. Keep one pass and settlement per compatible batch, including mixed stacks.
 Retain the existing split for a failed batch. Never retry a failed tile on every frame.
 
 ## Which tools earn a place
@@ -366,7 +367,7 @@ The numbers identify the source rules for maintainers. The checks below are the 
 | Coding 558, 715 | Isolate the suspected cost before changing the stack. | Compare native, cold, already linked and specialized text at identical framing. |
 | Coding 628, 629; site 681 | Never make a reader wait for a decorative effect. | Delay or reject compilation during a click. The route and native content must advance. |
 | Coding 687, 634; site 729, 731 | Give each fact one owner. Record state before waiting. | Resize during opening. Swap routes before completion. Check the current size and owner. |
-| Coding 707–710 | Keep browser access in the host and bindings in entry shaders. | Extend [lint cases](lint.md) with valid and invalid modules. Check implicit binding reads separately. |
+| Coding 707–710 | Keep browser access in the host and bindings in entry shaders. | Extend [lint cases](../lint.md) with valid and invalid modules. Check implicit binding reads separately. |
 | Coding 532, 626; site 547 | Generate both backends from one source. Keep integer hashes. | Check blur row order, transparency and colour over both light and dark backgrounds. |
 | Coding 632 | Budget each item and submit compatible tiles together. | Mix slow and fast effects. Check pass counts, quality levels and suspect timestamps. |
 | Coding 151, 494, 496, 519, 526, 527 | Pin proof tools and protect the law from implementation changes. | Break retirement on purpose. Check the counterexample and replay it in the browser. |
@@ -380,7 +381,7 @@ Treat the loader, frame budget and proof checker as separate checks. None can ce
 
 ### 1. Establish the cost before writing a replacement
 
-Add a repeatable Firefox walk beside the [Chromium comparison](../scripts/gpu_compare.js).
+Add a repeatable Firefox walk beside the [Chromium comparison](../../scripts/gpu_compare.js).
 Serve the archived build and candidate from loopback with the same content, fonts, viewport, scale and motion settings.
 Use dedicated test hosts or isolated boots for driver changes. Never swap kernel drivers on a running shared host.
 
@@ -414,11 +415,11 @@ Proposed acceptance limits for the first review:
 
 ### 3. Check the package and its consumer
 
-Run the [repository checks](lint.md). Extend `bun run check:text-shader` to validate every generated entry.
+Run the [repository checks](../lint.md). Extend `bun run check:text-shader` to validate every generated entry.
 Require that check before merging the first variant.
-The [current workflow](../.github/workflows/glsl.yml) checks pull requests and selected branches. Add `next` to push checks before runtime work.
+The [current workflow](../../.github/workflows/glsl.yml) checks pull requests and selected branches. Add `next` to push checks before runtime work.
 Use `bun run gpu:compare --before archive/pre-next --executable "$CHROME_PATH"` for the software WebGL2 comparison.
-Use the [hardware checks](performance.md) for shared scenes, loss, disposal and both motion modes.
+Use the [hardware checks](../performance.md) for shared scenes, loss, disposal and both motion modes.
 
 In a separate site checkout, pin the candidate commit and update its lockfile together.
 Check all imports, including tests that bypass the package exports. Move those tests to public behaviour before removing internal paths.

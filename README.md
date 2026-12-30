@@ -13,9 +13,12 @@ The reader sees plain words until they discover `letter`. Then the same words wh
 ## Start here
 
 - **Write a book:** [Build the sample and write a passage](docs/writing.md). Choose from the [effect catalogue](docs/effects.md).
-- **Add effects to a site:** [Install Folly and connect a publisher](docs/integration.md). GPU effects include a small inline WebAssembly engine. They do not need the book reader.
+- **Add effects to a site:** [Connect a publisher](docs/integration.md). Use [ordered effects](docs/ordered-effects.md) to blur a word and its glow together.
 - **Embed a book:** [Load chapters, keep bookmarks and release the reader](docs/reader.md).
-- **Build an interactive atlas:** [Draw and pick a spatial scene](docs/spatial.md) with the shared camera, frame clock and GPU.
-- **Work on the engine:** Follow a phrase through [capture and rendering](docs/rendering.md). Check [resource ownership](docs/lifecycle.md) before you change a lifetime.
+- **Build an interactive atlas:** [Draw and pick nodes in 3D](docs/spatial.md). Import `attach_atlas_controls` from `scripts-of-folly/spatial` for pointer, touch and keyboard input.
+- **Navigate between pages:** [Stream zones](docs/zones.md) to prepare nearby pages and restore a parked page on Back.
+- **Work on the renderer:** Follow a phrase through [capture and rendering](docs/rendering.md). Check [resource ownership](docs/lifecycle.md) before you change a lifetime.
 
-The [manual](docs/README.md) includes the architecture, shader math, scenes, transitions, benchmarks and checks. It separates current behavior from design proposals.
+GPU effects and scenes share an inline WebAssembly [document engine](docs/engine.md). They do not need the separate book reader.
+
+The [manual](docs/README.md) covers the architecture, shader math, scenes, transitions and checks. See [design history](docs/README.md#design-history) for archived plans.

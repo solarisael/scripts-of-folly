@@ -1,6 +1,6 @@
 # A timeline with several viewpoints
 
-[Manual](README.md) · [Current reader](reader.md) · [Ordered effects proposal](ordered-effects.md)
+[Manual](README.md) · [Current reader](reader.md) · [Ordered effects on the web](ordered-effects.md)
 
 **Design proposal.** The [qualification API](#qualification-api) is available separately.
 The examples do not add keywords to [the manuscript grammar](writing.md) or change version 1 bookmarks.

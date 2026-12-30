@@ -64,7 +64,11 @@ bun run gpu:compare --catalogue --executable "$CHROME_PATH" --backend webgl2
 bun run gpu:compare --catalogue --executable "$CHROME_PATH" --backend webgpu
 bun run gpu:compare --before archive/pre-next --executable "$CHROME_PATH"
 bun run gpu:compare --shared dist/shared --executable "$CHROME_PATH"
-bun run gpu:compare --atlas --executable "$CHROME_PATH"
+bun run engine:check
+bun run gpu:compare --atlas dist/atlas --executable "$CHROME_PATH"
+bun run gpu:compare --zones --executable "$CHROME_PATH"
+bun run gpu:compare --routes 4 --executable "$CHROME_PATH"
+bun run gpu:compare --windows dist/windows --executable "$CHROME_PATH"
 cargo test --locked --release -p folly-engine spatial::tests::atlas_10k -- --nocapture --test-threads=1
 ```
 
@@ -73,6 +77,27 @@ Add `--stale 10` to count stale captures after late style changes. Add `--bench 
 Run these separately from `--catalogue`. The shared scene check uses both hardware backends.
 For a running browser, use `--browser` with its debugging URL. Forward port 4399 if the browser runs on another machine.
 The browser must reach the test server through its own loopback address. See [comparison options](../scripts/gpu_compare.js).
+
+## Measure the atlas and router
+
+`--atlas` uses 10,000 nodes and 5,000 edges. Count `rgba32float` writes at the graphics API, not just calls to `render()`. A complete data edit is the positive control. An orbit must change the picture without a new pack or texture write. The [atlas](spatial.md) still sends small uniforms. At rest it must stop both drawing and uploading.
+
+Separate display cadence from CPU pack time. Headless Chromium can schedule at 60 Hz even on a faster display. Use `--browser` with a visible, hardware-accelerated browser on the target display for a refresh-rate measurement. Compare completed frames with elapsed time. Do not convert CPU time into a frame rate.
+
+`--zones` checks cold page costs, a 25-zone walk, history and recovery. `--routes 4` exercises four rounds of replacement and return under a content security policy. `--windows` checks the host on both backends. Inspect the saved pictures as well as the failure and disposal counters.
+
+### Reference run
+
+Brave (Chromium 159) on Linux used a Radeon RX 9070 XT, RADV 26.1.8 and a 240 Hz display. The visible 960 × 640 atlas at DPR 1 submitted 481 frames per backend during a two-second orbit. These rates describe submissions, not monitor scanout. Browser and display settings affect pacing.
+
+| Backend | Frames/s | Median gap (ms) | p95 gap (ms) | Mean hit (µs) | Mean ray (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WebGPU | 240.32 | 4.165 | 4.345 | 2.1 | 0.7 |
+| WebGL2 | 240.08 | 4.165 | 4.280 | 1.8 | 0.8 |
+
+Initial geometry used 640,000 logical bytes (655,360 with row padding). Camera motion, viewport, slice and focus changes caused zero packs and zero data texture writes. All 26 pairs of captures matched exactly, including the settled plaque. Neither backend submitted a frame or an upload during the idle sample.
+
+The optimized native BVH test measured p95 times of 1.62 µs per screen hit and 0.98 µs per ray over 4,096 samples each. `engine:check` measured 80,947 gzip bytes for the combined shell and inline WASM. The debug and optimized engine modules imported no host functions.
 
 ## Check the book
 

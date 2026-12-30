@@ -1,17 +1,21 @@
 # GPU lifecycle and recovery
 
-[Manual](README.md) · [Rendering](rendering.md) · [Scene compositions](scenes.md)
+[Manual](README.md) · [Document engine](engine.md) · [Rendering](rendering.md) · [Scene compositions](scenes.md)
 
 Use `dispose()` when a component leaves. Use `swap()` when a router commits a change.
-Use `stop()` only to disable shared graphics for the rest of the document's life.
+Use `stop()` only to disable the document engine for the rest of the visit. It also stops the zone router.
 
 ## Who owns the device?
 
+One Rust [DocumentEngine](engine.md) tracks the route, GPU session, page clients, frame clock and budget.
+It updates them together before JavaScript notifies listeners. JavaScript owns the browser resources below.
+
 | Owner | What it controls | When it ends |
 | --- | --- | --- |
-| [Document admission](../src/gpu/admission.js) | The queue for opens and releases, route signals and browser frame callbacks | `stop(error)` ends GPU admission and cancels the callback queue. |
+| [Document admission](../src/gpu/admission.js) | Pending opens and releases, route signals and browser frame callbacks | `stop(error)` ends GPU admission and cancels the callback queue. |
 | [Shared session](../src/gpu/shared.js) | One WebGPU device or WebGL2 context and the leases on it | A failed open or cancellation of all callers can end an unpublished session. After the first grant, a stop, a device loss or a non-persisted `pagehide` ends it. |
-| [Page renderer](../src/gpu/lifecycle.js) | One lease, a hidden canvas, a frame loop and a budget for text and scene compositions | Failure drops the renderer. The page waits 1500 ms after the last client leaves. |
+| [Page renderer](../src/gpu/lifecycle.js) | One lease and a hidden canvas for text and scene compositions | Failure drops the renderer. The page waits 1500 ms after the last client leaves. |
+| [Compositor](scenes.md#composed-rendering) | One output canvas and the GPU resources for its inputs | Dispose the compositor or its output layer, or abort its `signal`. |
 | [Text controller](../src/gpu/runtime.js) | One root, its observers and its effect items | `dispose()` removes this controller. Other clients can continue. |
 | [Effect item](../src/gpu/presentation.js) | One target's draw handle and local canvas, called the presenter | A replacement can reuse the presenter. Removal or failure releases the item. |
 
@@ -53,70 +57,19 @@ See [Rendering](rendering.md) for `effects.budget.report()` and `effects.budget.
 
 ## Stream static pages as zones
 
-Serve each page at its own URL, with one `main` element and the same scripts and styles.
-The router replaces that element and the title. It does not run scripts from the next page.
-Use `data-zone-off` on links that need a full document load. Modified clicks, downloads,
-other origins, same-page fragments and `?gpu=off` use normal browser navigation.
+Install the [zone router](zones.md) after the static page paints. Let it call `swap()` for you.
+In `mount({ root, id, signal })`, use `zone: id` for the root's text controller, windows and compositions.
+The `ZoneId` groups clients. It does not cancel work. Pass `signal` to operations that accept it.
 
-Load the router after the static page paints. Do not install a separate document-wide text controller.
-
-```js
-import { create_zone_router } from "scripts-of-folly/zones";
-import { install_gpu_effects } from "scripts-of-folly/gpu";
-
-const router = create_zone_router({
-  mount({ root, id }) {
-    return install_gpu_effects({ root, zone: id });
-  },
-});
-```
-
-Use one router per document. `create_zone_router()` returns `null` if the document
-has no unique root, the engine cannot start, or the visitor selected `?gpu=off`.
-Set `selector` to use a different root. `router.dispose()` releases the roots and
-preparations and removes the listeners. It does not stop the shared GPU.
-
-- `mount({ root, id, url, signal, prepared, restored, router })` runs synchronously
-  on entry and return. Return a handle with `dispose()` to release listeners, effects
-  and timers on departure. Use `signal` to cancel pending work. A parked root keeps
-  its DOM and last picture, not its running effects. `restored` identifies a parked return.
-- `router.navigate(url)` resolves to `true` after the root mounts and the router
-  scrolls to the destination. It resolves to `false` for an ineligible, failed or
-  superseded request. Forward clicks use the transition even on cached pages.
-  Back and Forward restore cached roots synchronously. A fragment takes precedence
-  over the last scroll position for that URL. A missing fragment goes to the top.
-  Use `mode: () => "fade"` or `"off"` instead of ink. Reduced motion disables animation.
-- `on_change({ root, id, url, restored })` runs after a new root mounts.
-  Without `on_error(error, url)`, a failed navigation falls back to a full page load.
-  A failed speculative request does not navigate.
-- `router.hint(url, priority)` adds a candidate. Higher numbers go first.
-  The router scans links in the root after paint at idle. For `create_atlas`, use
-  `const doors = atlas_doors(router, atlas, (id, lod) => links.get(id))` from
-  `scripts-of-folly/zones`. Pass viewport pixels to `doors.hover(x, y)` or
-  `doors.proximity(x, y)`. Use `doors.focus(id)` for keyboard focus.
-  Save-Data and 2G connections cancel speculative requests. Clicking a link during
-  its prefetch uses the same request. It is no longer speculative.
-- `prepare({ root, id, url, signal })` can return a promise for a resource with
-  `bytes` and `dispose()`. The router owns it through eviction. To precompile and upload
-  without drawing, pass `prepare: create_zone_preparer({ open: open_gpu, resources })`.
-  Import the preparer from `scripts-of-folly/zones` and `open_gpu` from `scripts-of-folly/gpu`.
-  Return `{ draws, effects, textures }` from `resources(zone)`: shader descriptors for
-  draws and effects, and decoded image or canvas sources for textures. Bind inputs at mount.
-  If the GPU cannot open, `mount` receives `undefined` for `prepared`. Keep native
-  ink visible. Device loss retires old preparations and cached roots.
-- Defaults are `max_parked: 3`, `max_warm: 4`, `max_inflight: 2` for speculation,
-  and `max_bytes: 0` for no byte limit. The limit applies to retained pages, not the active
-  page. It counts HTML bytes, prepared textures, retained canvas pixels and extra retained
-  bytes reported by the mount handle. It is not a measurement of browser heap or driver caches.
-- `router.ring(url)` returns a `ZONE_RING` value. `router.visited(url)` records committed
-  entries only. Use `router.set_fact(number, boolean)` and `router.fact(number)` for
-  visit-local facts. The engine remembers up to 1,024 visits by URL and 1,024 true
-  facts independently of GPU eviction. The newest writes take precedence.
-  Neither speculative loads nor renderer state grant facts.
+Return a handle with `dispose()` from `mount`. On departure the router aborts the signal and disposes the handle.
+A parked root keeps its DOM and last picture. The router calls `mount` again on return.
+`router.dispose()` releases the router's resources without stopping the shared device.
 
 ## Document admission and scheduling
 
-`gpu_lifecycle(document)` returns the same [admission controller](../src/gpu/admission.js) for that document. It runs one release or acquisition per browser task. It uses `scheduler.postTask` when available. Otherwise it uses `setTimeout` with a delay of zero.
+`gpu_lifecycle(document)` returns the same [admission controller](../src/gpu/admission.js) for that document.
+[Rust](../crates/folly-engine/src/route.rs) checks each request against the current route generation (`RouteEpoch`).
+JavaScript runs one release or acquisition per browser task. It uses `scheduler.postTask` when available. Otherwise it uses `setTimeout` with a delay of zero.
 
 ```mermaid
 stateDiagram-v2
@@ -141,7 +94,7 @@ Cancellation frees the slot immediately. If the browser finishes later, Folly di
 | `signalFor({ persistent, signal })` | Returns a signal for the current route by default. `persistent: true` selects the document visit. An optional caller signal can end either request earlier. |
 | `open(start, options)` | Queues `start(signal)`. A queued cancellation rejects without calling `start`. For a late result, admission calls `options.discard(result)` or `result.gpu.dispose()` by default. |
 | `retire(release)` | Queues a synchronous release. After `stop`, it calls `release()` immediately. |
-| `swap(replace)` | Installs the next route signal before it aborts the old one. Calls `replace()` synchronously and returns its result, even after `stop`. |
+| `swap(replace)` | Advances the route epoch and installs the new signal before it aborts the old one. Calls `replace()` synchronously and returns its result. After `stop`, it only calls `replace()`. |
 | `stop(error)` | Aborts the visit and route, closes shared leases and their device, and drains pending releases. Later opens reject. `lifecycle.failure` gives the visit's abort reason. |
 
 ### Share a browser tick
@@ -204,7 +157,7 @@ A signal controls a **pending request**, not the lifetime of a granted lease.
 
 ## Page renderer states
 
-The document engine coordinates admission and the [renderer lifecycle](../src/gpu/lifecycle.js). A text install waits for a target in capture range. A [composition](../src/scene/compositor.js) requests the renderer during creation. Concurrent requests share one opening promise.
+The [page state](../crates/folly-engine/src/page.rs) counts clients by zone. A text install waits for a target in capture range. A [composition](../src/scene/compositor.js) requests the renderer during creation. Concurrent requests share one opening promise.
 
 When the last client leaves, Folly holds the renderer and budget for 1500 ms without drawing. A new client cancels the timer. `stop()` and a `pagehide` without a history cache entry bypass the wait.
 
@@ -213,18 +166,27 @@ stateDiagram-v2
     [*] --> idle
     idle --> booting : first demand
     booting --> ready : live renderer arrives
+    booting --> suspended : swap or hide
     booting --> failed : open error or early loss
-    ready --> failed : device loss
+    ready --> failed : device loss while active
+    ready --> suspended : non-persisted pagehide
+    suspended --> idle : active again
     failed --> idle : refresh, retry or navigation
     idle --> dead : hold expires
     booting --> dead : hold expires
     ready --> dead : hold expires
+    suspended --> dead : hold expires
     failed --> dead : hold expires
 ```
 
-Failure and disposal advance a generation number called the epoch. Work from an old epoch cannot install a renderer or a capture. The page stops its frame loop and asks each client to release its resources. It then disposes of the renderer and removes its hidden canvas. Document visibility still applies if a new controller arrives after the hold expires.
+Retiring a renderer advances the **page epoch**, not the route epoch. A late open cannot install a renderer from an old page epoch.
+Text capture checks both epochs. The page stops its frame loop and asks each client to release its resources.
+It then disposes of the renderer and removes its hidden canvas.
 
-Hiding a tab does not dispose of the renderer. Folly restores native text and stops scheduling draws. It waits for an outstanding draw before it uses the same device again. On return, it requests a new picture. A change to reduced motion also restores the text before the next picture. Device loss does not require a lost submission to finish.
+Hiding a tab pauses a ready renderer. Folly restores native text and stops scheduling draws.
+[Windows](windows.md#states) release their paintings. Folly waits for an outstanding draw before it uses the same device again.
+On return, it requests a new picture. A change to reduced motion also restores the text before the next picture.
+Device loss does not require a lost submission to finish.
 
 ## From an element to a picture
 
@@ -262,8 +224,9 @@ stateDiagram-v2
 | --- | --- |
 | One capture, draw or copy fails | Folly restores the target's native ink. It splits a rejected multi-item batch to isolate the failure. A failed child draw also invalidates parent pictures that omitted its ink. Correct the target. Call `await effects.refresh()`. |
 | One composition fails during a frame | Folly rejects its pending render, clears its [output](../src/scene/composition_gpu.js) and pauses automatic draws. Other clients continue. Correct the input before calling `render()` again. |
-| Renderer startup fails but admission is still open | Text stays native. `await effects.refresh()` rearms the failed renderer. A failed composition creation rejects. Create it again after the cause is gone. |
-| The shared device or [WebGL2 context](../src/webgl2/context.js) is lost | Text returns to native CSS. Compositions clear. Admission can resume after 100 ms or on navigation, `pageshow` or a return to a visible tab. The page retries after 250 ms if it has visible clients. Only `stop()` disables graphics for the rest of the visit. |
+| Renderer startup fails but admission is still open | Text stays native. `await effects.refresh()` rearms the failed renderer. By default, composition creation rejects. See [composition recovery](scenes.md#gpu-fields-and-planes) for `on_recover`. |
+| The shared device or [WebGL2 context](../src/webgl2/context.js) is lost | Text returns to native CSS. Compositions clear. Admission can resume after 100 ms or on navigation, `pageshow` or a return to a visible tab. An active page schedules one retry after 250 ms. |
+| The browser blocks WebAssembly | Text and windows stay native. Compositor creation rejects. `gpu_lifecycle(document).failure` gives the cause. |
 
 ## Independent owners
 

@@ -1,7 +1,7 @@
 # Plaque
 
-Words carved into a slab of worn marble. Old gold survives in some of the letters.
-One light falls across the stone. It follows the pointer and comes to rest when the pointer stops.
+Plaque draws carved letters in marble. A light follows the pointer.
+Use this block marker in [web Markdown](../../../docs/integration.md), not in a book chapter:
 
 ```md
 {{fx:plaque:remnant}}
@@ -16,12 +16,17 @@ import "scripts-of-folly/styles.css";
 import { open_window } from "scripts-of-folly/window";
 import { plaque } from "scripts-of-folly/playbooks/plaque";
 
-for (const panel of document.querySelectorAll(".sol__block_fx_plaque")) open_window(panel, plaque);
+const plaques = Array.from(document.querySelectorAll(".sol__block_fx_plaque"),
+  panel => open_window(panel, plaque));
 ```
 
-The page shows the words on a plain slab first. When the slab comes into view, the marble and gold appear around the same letters.
-If the reader prefers reduced motion, the first GPU picture shows the finished carving.
-Without a GPU, the plain slab stays in place.
+Call `dispose()` on each handle before you remove the panels.
+
+The page shows native text until the first GPU frame is ready.
+The [document engine](../../../docs/engine.md) drives `win.awake` from `0` (plain panel) to `1` (finished carving).
+Reduced motion skips the fade. A restored [zone](../../../docs/zones.md) with a saved window image starts at `1`.
+When the carving and light settle, the window stops requesting frames.
+If WebAssembly or GPU rendering is unavailable, the native text stays visible.
 
 ## What is in this folder
 
@@ -58,8 +63,23 @@ The shader builds one height for each point, in CSS pixels, and lights the slope
 - **Another font or size:** set `--folly_plaque_font` and `--folly_plaque_size`.
 - **Another marble:** edit [bake_stone.py](bake_stone.py), then run it from the repository root:
   `blender -b --factory-startup --python-exit-code 1 -P src/playbooks/plaque/bake_stone.py`
-- **Another effect:** copy this folder, then add its shader to `scripts/build_glsl.js`, its exports and its `wgsl:check` entry to `package.json`, and its styles to `src/css/index.css`.
 
-The padding above and below the words is `air` in the shader. Change both together.
+Keep the vertical padding in [styles.css](styles.css) equal to `air` in the shader.
 
-[Windows](../../../docs/windows.md) explains the definition, the states and what a shader gets.
+## Check the shader
+
+Use the [shader build tools](../../../docs/shaders.md#regenerate-and-check-a-change) from the repository root.
+Edit [plaque.wgsl](plaque.wgsl) for both WebGPU and WebGL2.
+
+```sh
+bun run wgsl:check
+bun run glsl:build
+bun run glsl:check
+bun run check:playbook-shaders
+```
+
+The last command needs a WebGPU device. To compare the finished plaque on both backends, set `CHROME_PATH` and run `bun run gpu:compare --atlas`.
+
+For a new playbook, register its shader in `PLAYBOOK_SHADERS` in [build_glsl.js](../../../scripts/build_glsl.js).
+Add its exports and `wgsl:check` entry to [package.json](../../../package.json). Import its styles in [index.css](../../css/index.css).
+See [Windows](../../../docs/windows.md) for the window states and shader inputs.

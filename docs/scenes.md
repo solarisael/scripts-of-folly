@@ -64,14 +64,21 @@ It never reads text, captures private content, or changes authorization.
 
 Use `await scene.compose(outputCanvas, options)` to create a GPU compositor.
 You can also import `create_compositor` from `scripts-of-folly/scene/compositor`.
-The compositor takes the context of the output canvas.
-On WebGL2 the WebGL2 leg draws each frame into a 2d context of the output.
-On WebGPU the output shows each frame through a bitmap renderer.
-The first GPU client sets the page backend and the `open_gpu` function.
-An explicit composition backend must match the active backend.
-The default backend is `auto`. It tries WebGPU and then WebGL2.
-`max_pixels` limits each composition. The default is 1,048,576 pixels.
-Both implementations of the built-in treatments use the same WGSL source.
+Give each compositor its own output canvas. The caller owns the element. The compositor takes its context.
+WebGL2 prefers a 2D copy. WebGPU uses a bitmap transfer when available, otherwise a 2D copy.
+The [shader build](../scripts/build_glsl.js) prepares WebGPU code and generates WebGL2 GLSL from one WGSL source per program.
+Edit the [scene WGSL](../src/scene/wgsl.js), not a separate WebGL2 implementation.
+
+| Option | Contract |
+| --- | --- |
+| `backend` | `auto` tries WebGPU, then WebGL2. An explicit `webgpu` or `webgl2` must match the page renderer. |
+| `open_gpu` | The first text or composition client sets the [page opener](lifecycle.md#open-a-shared-device) and backend. |
+| `max_pixels` | Positive integer limit on output pixels. The default is 1,048,576. |
+| `zone` | Unsigned 32-bit client group (`ZoneId`). The default is `0`. Use the same ID for all clients of one [zone](zones.md). |
+| `signal` | Aborting this signal cancels startup or disposes the live compositor. |
+
+In a router's `mount({ id, signal })`, pass `{ zone: id, signal }` to `scene.compose`.
+The zone groups clients on the [document engine](engine.md). It neither creates a device nor disposes a composition on navigation.
 
 Register each image with `compositor.source(layer, image, { rect })`.
 Inputs accept browser image sources that the backend can upload.
@@ -118,10 +125,10 @@ Call `input.update(newImage)` to replace its image.
 Only explicit image updates upload source pixels.
 Order, opacity, rectangle, and blur changes reuse uploaded images.
 An image-only composition skips a render when its inputs and dimensions do not change.
-The `stats` property reports frames, source uploads, and render passes.
+The `stats` property reports frames, source and instance uploads, and render passes.
 It does not report presented frames or GPU execution time.
 
-The page loop draws compositions and text effects on one device.
+The page loop draws compositions and text effects on one device at the [page target rate](rendering.md#follow-the-frame-clock).
 By default, a composition waits for `render()`.
 This method requests one page frame and resolves to true after its submission settles, or false for an unchanged image.
 Concurrent explicit requests fail instead of accumulating work.
@@ -171,19 +178,6 @@ Create effects and draws with the `api` from `build(gpu, api)` so the compositor
 
 A plane draws into the shared open pass with `frame.draw(drawable, options)` and cannot open another pass.
 Use a field for an intermediate pass, then read its texture from a plane.
-
-### Instanced planes
-
-Use `sky.instanced(layer, { shader, stride, vertices, read })` for repeated geometry.
-Supply a positive byte `stride` divisible by 16. `vertices` defaults to six.
-On each draw, `read(frame)` returns `{ data, generation, set }`. `data` is a `Float32Array` of complete records. `set` supplies other shader bindings.
-Change the unsigned `generation` whenever the data or the count changes. A clean generation reuses its texture. Empty input skips the draw.
-
-If you pad the final row to a multiple of 1024 texels, also return `instances` with the number of records before padding. The renderer then sends the complete rectangle in one transfer.
-
-The default binding `data_tex` is a samplerless `texture_2d<f32>`. Use `textureLoad` to read a texel by index at `(i & 1023, i >> 10)`.
-For direct uploads use `DataTexture(gpu, { size })` from `scripts-of-folly/scene`, with `size` in bytes. `write(data)` clears unused words. `write_prefix(data)` writes complete texels without clearing the tail. Call `dispose()` when finished.
-See [Spatial scenes](spatial.md) for a built-in node and edge plane.
 Adjacent GPU planes need no extra render pass, including after an image or backdrop draw.
 The highest image or backdrop and the planes above it draw directly into the output.
 A composition with only GPU inputs draws all its visible planes directly into the output.
@@ -225,10 +219,36 @@ Initialization and explicit render errors reach the caller.
 A failed frame clears and pauses only that composition. Other compositions and text keep drawing.
 The next explicit request rebuilds that composition's resources.
 
-Pass `on_release(reason)` to hear when the output is cleared: after a failed frame, or when the page loses its device.
-An automatic frame has no request that could reject, so this is the only notice for a moving composition.
-Show the native content again there. `dispose()` does not call it.
-The `format` property gives the texture format of the output.
+Pass `on_release(reason, recoverable)` to restore native content after a failed frame or device loss.
+An automatic frame has no request that could reject. `dispose()` does not call `on_release`.
+For a temporary device failure, `on_recover()` lets you request a fresh picture when the renderer returns.
+Supplying `on_recover` also lets startup wait for a page retry. The new output `format` can differ.
+
+### Instanced planes
+
+Use `sky.instanced(layer, { shader, stride, vertices, read })` for repeated geometry.
+Supply a prepared vertex and fragment shader. `stride` is the record size in bytes, a positive multiple of 16.
+`vertices` defaults to six per instance. Vertex and instance counts are integers from 0 to 2,147,483,647.
+The plane follows the same order, `blend`, field `reads` and device lifetime as other planes.
+
+Return `{ data, generation, instances, set }` synchronously from `read(frame)` at draw time.
+
+- `data` is a `Float32Array` of whole records. Obtain a fresh view for borrowed WebAssembly data.
+- `generation` is an unsigned 32-bit integer. Change it when records or their count change.
+  The first nonempty draw on a device uploads the records. An unchanged generation reuses the texture.
+  Changing the count without changing the generation throws. Zero instances skip the draw.
+- `instances` defaults to `data.byteLength / stride`. If you pad the last row to 1024 texels, pass the unpadded count.
+  The padded rectangle takes one transfer. `on_upload(bytes)` reports `instances * stride`, not padding.
+- `set` supplies other shader bindings on every nonempty draw, even when the records stay the same.
+  Do not include the plane's texture binding. Use uniforms for camera changes, as in the [spatial atlas](spatial.md).
+
+The `binding` option defaults to `data_tex`, a samplerless `texture_2d<f32>` with format `rgba32float`.
+Use `textureLoad` at `(i & 1023, i >> 10)` for texel `i`. Each texel holds four floats.
+
+For direct uploads, import `DataTexture` from `scripts-of-folly/scene`.
+Call `DataTexture(gpu, { size })` with the capacity in bytes. `write(data)` clears unused words.
+`write_prefix(data)` requires a four-byte aligned offset and whole texels. It leaves the tail untouched.
+Call `dispose()` on a texture you create. The instanced plane disposes its own texture.
 
 ## Backdrop treatments
 

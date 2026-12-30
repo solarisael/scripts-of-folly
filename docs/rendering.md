@@ -1,6 +1,6 @@
 # From text to pixels
 
-[Manual](README.md) · [Shader programs](shaders.md) · [Lifecycle](lifecycle.md)
+[Manual](README.md) · [Shader programs](shaders.md) · [Document engine](engine.md) · [Lifecycle](lifecycle.md)
 
 A browser can scroll a sentence without drawing its effect again. Folly keeps three operations separate:
 
@@ -27,7 +27,7 @@ flowchart TD
     Upload --> P[Prepare draw with effect parameters]
     P -->|Visible and due| Atlas[Draw a tile in the atlas]
     Atlas --> Present[Copy tile into the element]
-    Present -->|Next animation frame| Atlas
+    Present -->|Entrance or animation due| Atlas
     Present -->|Text or layout changes| C
 ```
 
@@ -96,15 +96,36 @@ stateDiagram-v2
     Queued --> Idle: Stop
 ```
 
-The [frame loop](../src/gpu/frame_loop.js) combines text and active [compositions](scenes.md) on one clock.
-A request during a draw sets a flag. After the draw settles, the loop schedules another frame if necessary.
-It does not start a second concurrent draw. Capture requests can still use the next display tick.
+The [DocumentEngine scheduler](../crates/folly-engine/src/frame.rs) gives text and active [compositions](scenes.md) one clock.
+The [browser loop](../src/gpu/frame_loop.js) supplies timers and display ticks. A timer can request a tick, not a draw.
+A request during a draw waits for it to finish. Captures can still use the next display tick.
+When no client needs another frame, the loop stops.
 
-`data-site-fps` selects the target rate. Use a positive number or `display` for the display rate. The default is 60 frames per second.
-The cap applies to draws and copies during scrolling. A static effect such as Gradient keeps its picture between changes.
-Visible text blends from native ink into the shader treatment. Folly starts near the viewport center but still captures a nested target before its parent.
-Reduced motion skips the blend and sets the text clock to zero. A composition controls its own motion with `wants_frame`.
-Set `instant: true` on `install_gpu_effects()` to skip only the entrance and keep the effect clock running.
+Set `data-site-fps` on `<html>` for the whole page. Folly uses the first valid value on `<html>`, `<body>`, then registered text roots in installation order.
+
+| Value | Draw schedule |
+| --- | --- |
+| Positive number, such as `30`, `60` or `120` | Use the first eligible display tick for each target interval. |
+| `display` or `refresh` | Follow display ticks. Use the median of up to nine recent tick intervals for the budget. |
+| No valid value | Target 60 frames per second. |
+
+The rate applies to draws and copies even during scrolling. A higher target cannot create extra display ticks.
+A static effect such as Gradient keeps its picture between changes.
+
+### Start visible effects
+
+Visible text and [windows](windows.md#motion-and-rest) that declare `win.awake` share an [entrance queue](../crates/folly-engine/src/awakening.rs).
+Folly starts each new group near the viewport center. Nested targets precede their parents.
+Starts are up to 40 ms apart. The last delay is at most 240 ms, even in a dense group.
+New arrivals do not restart earlier effects.
+
+`awake` goes from 0 (native ink) to 1 (full treatment) over 320 ms of sampled time.
+Each step counts at most 100 ms. A slow load does not consume the entrance.
+Text gets its final picture even if the budget would skip that draw.
+Set `instant: true` on `install_gpu_effects()` to skip only the entrance.
+Reduced motion also sets the text clock to zero. A custom composition controls its own motion with `wants_frame`.
+
+### Respond to changes
 
 | Change | Work that follows |
 | --- | --- |
@@ -117,8 +138,11 @@ Set `instant: true` on `install_gpu_effects()` to skip only the entrance and kee
 
 ## Read the budget
 
-The [budget](../src/gpu/budget.js) reserves half of the target frame interval by default. At 60 frames per second, this gives the group about 8.33 ms.
+The [Rust budget](../crates/folly-engine/src/budget.rs) selects a quality level for each active item.
+The [browser settings](../src/gpu/budget.js) reserve half of the target frame interval by default.
+At 60 frames per second, this gives the group about 8.33 ms.
 Each active item gets a fraction proportional to its weight. A stack adds its weights.
+A composition gets one `share` for all its fields and planes. A resting composition takes no share.
 For example, Drown has weight 2. Glow has weight 1. With only these two active, their allowances are about 5.56 and 2.78 ms.
 
 | Level | Scale on each axis | Draw rate relative to the clock |

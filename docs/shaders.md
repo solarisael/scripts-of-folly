@@ -14,9 +14,9 @@ They set type in CSS. The [target resolver](../src/gpu/targets.js) includes GPU 
 It takes each name once. The closest element that names the effect supplies its settings.
 A panel decorates its own box. Its children do not inherit the panel effect.
 
-The [manifest](../src/gpu/shader_manifest.js) defines 25 program keys. The [backend](../src/gpu/backend.js) chooses a key before it loads a shader.
-An [ordered sequence](ordered-effects.md) adds no key per order. Each group selects a key from this table, and `image_blur` filters the finished image of a group.
-It counts GPU names, not words or marker tokens.
+The [manifest](../src/gpu/shader_manifest.js) defines 26 program keys. The [backend](../src/gpu/backend.js) counts GPU names, not words or marker tokens.
+An [ordered sequence](ordered-effects.md) reuses the same programs for each group. `image_blur` filters a group image.
+For a sequence with several groups, `image_mix` blends the original letters with the finished image as the effects appear.
 
 | Input | Program | Reason |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ The [paint order](../src/gpu/paint_order.js) lists every stage by name: `MOTION_
 At build time, `ink_program(key)` walks both lists. It keeps the shared stages and every stage of a matching effect. `general` keeps all stages.
 Each stage supplies the WGSL parts it needs. A program includes each part once.
 The assembler rejects a key without a stage, a stage that the lists do not name, and a name without a stage.
-`water` and `transition` have separate entry points in the assembler.
+The assembler builds `water`, `transition`, `image_blur` and `image_mix` separately.
 
 An effect can have more than one stage. For example, Glitch moves the sample coordinates and later adds two displaced colors.
 Rift lays down pigment in `rift:plume` and changes the letter color in `rift:core`. Chroma paints between them.
@@ -47,14 +47,16 @@ Keep both parts when you change one of these effects.
 
 ### Inputs
 
-The [backend](../src/gpu/backend.js) fills group 0. The [slot map](../src/gpu/effect_slots.js) indexes two arrays of 21 rows.
+The [backend](../src/gpu/backend.js) fills group 0. The table excludes the two image programs, which have their own bindings.
+The [slot map](../src/gpu/effect_slots.js) indexes two arrays of 21 rows.
 Slot order is not paint order. A new capture clears the unused rows. `effect_active(slot)` requires positive intensity.
 
 | Binding | Value | Meaning |
 | --- | --- | --- |
 | 0 | `frame` | Draw area width and height in CSS pixels, time in seconds, device pixel ratio. |
 | 1, 2 | `rect`, `clip` | Left, top, width, height for the quad. Left, top, right, bottom for the clip. |
-| 3, 4 | `surface`, `base` | Capture width, height, font size in CSS pixels and input kind: `0` for letters, `1` for a panel, `2` for the image of an earlier group of a sequence. Base ink RGB and `1`. |
+| 3 | `surface` | Capture width, height and font size in CSS pixels. Input kind: `0` for letters, `1` for a panel, `2` for an earlier group image. |
+| 4 | `base` | Ink RGB and the [engine](engine.md) value `awake`. At `0` the shader shows the original letters. At `1` it shows the full effect. |
 | 5 | `settings[slot]` | Intensity, motion, speed and font size. |
 | 6 | `colors[slot]` | Accent RGB. The fourth value flags a Rift color override. It does not set opacity. |
 | 7, 8, 10 | `glyph`, `glyph_sampler`, `soft_glyph` | Sharp ink, linear sampler and soft coverage masks. |
@@ -252,23 +254,35 @@ Use the repository root. Install Bun dependencies and Naga CLI 30.0.1. Put `naga
 
 ```sh
 bun install --frozen-lockfile
-cargo install naga-cli --version 30.0.1
+cargo install naga-cli --version 30.0.1 --locked
 ```
 
-After a change to a text stage, a shared module, the paint order, a binding or the manifest, run:
+After a change to a shader, shared module, paint order, binding or manifest, run:
 
 ```sh
 bun run wgsl:check
 bun run glsl:build
 bun run glsl:check
-bun run check:text-shader
 ```
 
 - [The WGSL source check](../scripts/check_wgsl_purity.js) keeps bindings in entry modules, not helper strings.
 - [The generator](../scripts/build_glsl.js) assembles each key. [The resolver](../scripts/resolve_wgsl.js) replaces the imports. It names modules by their path in the repository, so the output is the same in every checkout. [Preparation](../scripts/prepared_shader.js) runs `prepareShader()` from `@vgpu/wgsl/prepare` at build time. vgpu 0.6 receives a frozen `ShaderSource` v2. The page does not load the WGSL parser.
-- Naga translates `vs_main` and `fs_main` to GLSL ES 3.00 for WebGL2. The generator also processes Scene, Vision and Terminal. Terminal reads a storage buffer, so it has no GLSL.
+- Naga translates `fs_main` and, if present, `vs_main` to GLSL ES 3.00 for WebGL2. Programs without a vertex stage use a full-screen triangle.
 - `glsl:check` compares fresh output with the repository files. It reports missing or stale files without updating them.
-- [The validation script](../scripts/check_shader.js) runs `vgpu check --require-validation` for each text program. It needs a WebGPU device.
+
+[The generator](../scripts/build_glsl.js) also processes Scene, Vision, Terminal, the spatial atlas and playbooks.
+For each affected family below, run the [validation script](../scripts/check_shader.js) on a WebGPU device.
+It runs `vgpu check --require-validation` on the resolved WGSL.
+
+| Source | Command |
+| --- | --- |
+| [Text programs](../src/gpu/wgsl.js) | `bun run check:text-shader` |
+| [Atlas](../src/spatial/atlas.wgsl) | `bun run check:atlas-shader` |
+| Playbooks, including [Plaque](../src/playbooks/plaque/plaque.wgsl) | `bun run check:playbook-shaders` |
+| [Terminal](../src/terminal/terminal.wgsl) | `bun run check:terminal-shader` |
+
+Terminal reads a storage buffer. It has no WebGL2 program. Commit [terminal_shader.js](../src/terminal/terminal_shader.js) if it changes.
+For changes to the Rust data layout, run `bun run engine:build` and `bun run engine:check` as well. See [engine checks](lint.md).
 
 Commit each changed `wgsl.generated.js` and `glsl.generated.js` pair with the source.
 The `general` pair lives in `src/gpu/`. Each other key has its own directory there.
@@ -299,16 +313,3 @@ The baker tests cover tile edges, the time seam and distinct columns. [The reade
 [The browser check](../scripts/check_book.js) checks native and GPU reading, bank requests and a page turn during a download.
 To inspect the wave, open the sample at **The landing**. Activate **water**. Check the neighboring sentence with normal and reduced motion.
 For a picture comparison on both backends or a Whisper startup comparison, use the [performance checks](performance.md).
-
-### Change the separate terminal shader
-
-The terminal does not use the text manifest. After you edit [terminal.wgsl](../src/terminal/terminal.wgsl), run:
-
-```sh
-bun run glsl:build
-bun run glsl:check
-bun run check:terminal-shader
-```
-
-The generator writes [terminal_shader.js](../src/terminal/terminal_shader.js) with the other shaders. Commit it with the source.
-`check:terminal-shader` validates the resolved WGSL and needs a WebGPU device.

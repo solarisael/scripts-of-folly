@@ -2,7 +2,12 @@
 
 [Manual](README.md) · [Write and build a book](writing.md) · [Performance and browser checks](performance.md)
 
-The native Rust compiler turns a chapter into JSON. The WebAssembly `Reader` owns the current passage and discovered facts. The JavaScript `mount_reader` function displays that state. Your page owns storage and the lifetime of both objects.
+The native Rust compiler turns a chapter into JSON. Two WebAssembly modules have separate roles:
+
+- [folly-runtime](../crates/folly-runtime/src/lib.rs) supplies `Reader`. It tracks the passage and discovered facts. Load `folly_bg.wasm` even for native text.
+- The [document engine](engine.md) (`folly-engine`) schedules GPU effects. The package includes it inline. It does not read chapters or save bookmarks.
+
+The JavaScript `mount_reader` function displays the current view. Your page manages storage, the mount and the `Reader`.
 
 ## Build output
 
@@ -18,7 +23,8 @@ Follow [Build the sample](writing.md#build-the-sample) first. The [build script]
 | `stress.html`, `stress.js`, `stress.css` | The stress page and its assets. |
 | Additional JavaScript chunks | Shared code and programs that the bundles load on demand. |
 
-For the supplied pages, serve the entire directory over HTTP. Do not copy only the entry files. The [package exports](../package.json) include `scripts-of-folly/book` and `scripts-of-folly/styles.css`. They do not include the generated book or WebAssembly files.
+Serve the entire directory over HTTP. The [package exports](../package.json) include `scripts-of-folly/book` and `scripts-of-folly/styles.css`.
+Use `bun run book:build` to generate the book, `folly.js` and `folly_bg.wasm`. You do not need `engine:build` to publish a book.
 
 ### Assemble the book
 
@@ -159,7 +165,7 @@ With `gpu: false`, the mount still creates effect spans and discovery buttons. I
 ```mermaid
 flowchart TD
     A[Load manifest and chapters] --> C[Open Reader]
-    B[Initialize WebAssembly] --> C
+    B[Initialize folly-runtime] --> C
     C --> D{Bookmark available?}
     D -->|No| M[Mount current passage]
     D -->|Yes| R[Restore on mount]
