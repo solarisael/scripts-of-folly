@@ -1,7 +1,7 @@
 import { WINDOW_ACTION as ACTION, WINDOW_STATE as STATE } from "../engine/abi.generated.js";
 import { engine } from "../engine/index.js";
 import { effect_seed } from "../gpu/parameters.js";
-import { restore_snapshot, windows } from "../gpu/snapshot.js";
+import { held_windows, restore_snapshot, windows } from "../gpu/snapshot.js";
 import { observe_window } from "./observe.js";
 import { open_painting, uses_awakening } from "./painting.js";
 
@@ -61,7 +61,9 @@ export function open_window(host, definition, options = {}) {
 
   host.style.setProperty("--folly_window_inset_x", `${x}px`);
   host.style.setProperty("--folly_window_inset_y", `${y}px`);
-  handle?.connect();
+
+  if (handle) handle.connect();
+  else held_windows.get(host)?.release();
 
   return {
     get state() { return disposed ? "disposed" : handle?.state() ?? "native"; },
@@ -72,6 +74,8 @@ export function open_window(host, definition, options = {}) {
       disposed = true;
       handle?.dispose();
       windows.delete(host);
+
+      held_windows.get(host)?.release();
 
       delete host.dataset.follyWindow;
       delete host.dataset.follyWindowState;
@@ -89,13 +93,15 @@ function mount(host, definition, options, e, view) {
 
   const connected = () => host.isConnected && host.ownerDocument === doc;
 
-  const progressive = uses_awakening(definition);
+  const restored = held_windows.has(host);
+  const progressive = uses_awakening(definition) && !restored;
   const pictures = { ...definition.pictures, ...options.pictures };
   const uniforms = {
     seed: effect_seed(host.dataset.follyWindowSeed ?? definition.name),
     frame_radius: definition.radius ?? 0,
     ...definition.values?.(panel),
   };
+  if (restored) uniforms.awake = 1;
 
   const { api } = e;
   const id = api.window_create();
@@ -118,6 +124,8 @@ function mount(host, definition, options, e, view) {
 
     painting = opened;
     host.dataset.follyWindowState = state();
+
+    if (host.dataset.follyWindowState === "live") held_windows.get(host)?.release();
     apply(actions);
   }
 
@@ -168,6 +176,9 @@ function mount(host, definition, options, e, view) {
     schedule(actions);
     if (actions & (ACTION.OPEN | ACTION.CLOSE | ACTION.NATIVE | ACTION.RECOVER))
       host.dataset.follyWindowState = state();
+
+    if (actions & (ACTION.CLOSE | ACTION.NATIVE | ACTION.RECOVER))
+      held_windows.get(host)?.release();
 
     if (actions & ACTION.NATIVE) disconnect();
     if (actions & ACTION.CLOSE) close();

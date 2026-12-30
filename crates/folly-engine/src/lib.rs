@@ -34,6 +34,7 @@ mod spatial;
 mod table;
 use table::Table;
 mod window;
+mod zones;
 
 #[cfg(test)]
 mod trials;
@@ -57,6 +58,7 @@ pub struct DocumentEngine {
     frame: frame::State,
     budget: budget::State,
     window: window::State,
+    zones: zones::State,
     stopped: bool,
     hidden: bool,
     document_hidden: bool,
@@ -75,6 +77,7 @@ impl DocumentEngine {
             frame: frame::State::new(),
             budget: budget::State::new(),
             window: window::State::new(),
+            zones: zones::State::default(),
             stopped: false,
             hidden: false,
             document_hidden: false,
@@ -88,6 +91,8 @@ impl DocumentEngine {
     // listener runs, even a reentrant one sees the new state everywhere.
     fn transition(&mut self, event: Event) {
         self.route.transition(event);
+        self.zones.transition(event);
+
         self.spatial.transition(event);
         self.awakening.transition(event);
 

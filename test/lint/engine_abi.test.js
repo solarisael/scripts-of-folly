@@ -24,6 +24,15 @@ beforeEach(async () => {
     pub const SPATIAL_FLAG_HIDDEN: u32 = 1;
     pub const SPATIAL_LOD_MACRO: u32 = 0;
     pub const SPATIAL_LAYOUT_ROW_FLOATS: u32 = 4096;
+    pub const ZONE_RING_COLD: u32 = 0;
+    pub const ZONE_RING_PREFETCHING: u32 = 1;
+    pub const ZONE_RING_WARM: u32 = 2;
+    pub const ZONE_RING_ACTIVE: u32 = 3;
+    pub const ZONE_RING_PARKED: u32 = 4;
+    pub const ZONE_ACTION_FETCH: u32 = 1;
+    pub const ZONE_ACTION_CANCEL: u32 = 2;
+    pub const ZONE_ACTION_READY: u32 = 3;
+    pub const ZONE_ACTION_EVICT: u32 = 4;
   `);
   await Bun.write(budget, `
     pub const BUDGET_SOURCE_GAPS: u32 = 0;
@@ -46,6 +55,8 @@ test("the ABI exports only Rust declarations and freezes nested budget choices",
   const abi = await import(generated);
   expect(abi.PAGE_ACTION).toEqual({ HOLD: 1 });
   expect(abi.FRAME_ACTION.REQUEST_FRAME).toBe(2);
+  expect(abi.ZONE_RING).toEqual({ COLD: 0, PREFETCHING: 1, WARM: 2, ACTIVE: 3, PARKED: 4 });
+  expect(abi.ZONE_ACTION).toEqual({ FETCH: 1, CANCEL: 2, READY: 3, EVICT: 4 });
   expect(abi.BUDGET_ITEM.NONE).toBe(4294967295);
   expect(abi.BUDGET_LEVELS).toEqual([{ scale: 1, rate: 1 }, { scale: 0.5, rate: 0 }]);
   expect(Object.values(abi).every(Object.isFrozen)).toBe(true);
@@ -63,11 +74,23 @@ test.each([
   expect(() => abi_module([actions, budget, extra])).toThrow(reason);
 });
 
-test.each(["SPATIAL_FLAG", "SPATIAL_LOD", "SPATIAL_LAYOUT"])("reject an incomplete ABI missing %s", async (group) => {
+test.each([
+  "SPATIAL_FLAG", "SPATIAL_LOD", "SPATIAL_LAYOUT", "ZONE_RING", "ZONE_ACTION",
+])("reject an incomplete ABI missing %s", async (group) => {
   const source = await Bun.file(actions).text();
-  await Bun.write(actions, source.replace(group, "OTHER_GROUP"));
+  await Bun.write(actions, source.replaceAll(group, "OTHER_GROUP"));
 
   expect(() => abi_module([actions, budget])).toThrow(`Missing engine constants: ${group}`);
+});
+
+test.each([
+  ["ZONE_RING_PARKED", "ZONE_RING_ARCHIVED", "ZONE_RING_PARKED = 4"],
+  ["ZONE_ACTION_CANCEL: u32 = 2", "ZONE_ACTION_CANCEL: u32 = 1", "ZONE_ACTION_CANCEL = 2"],
+])("reject a missing or renumbered zone constant: %s", async (original, replacement, expected) => {
+  const source = await Bun.file(actions).text();
+  await Bun.write(actions, source.replace(original, replacement));
+
+  expect(() => abi_module([actions, budget])).toThrow(expected);
 });
 
 test("a nonliteral budget level must not be silently dropped from the JS index", async () => {

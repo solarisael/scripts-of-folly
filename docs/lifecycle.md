@@ -51,6 +51,62 @@ Call `await effects.refresh()` to rescan the root and recapture targets after an
 Use `ignore_mutation(record)` only for changes that cannot affect the picture.
 See [Rendering](rendering.md) for `effects.budget.report()` and `effects.budget.tune()`.
 
+## Stream static pages as zones
+
+Serve each page at its own URL, with one `main` element and the same scripts and styles.
+The router replaces that element and the title. It does not run scripts from the next page.
+Use `data-zone-off` on links that need a full document load. Modified clicks, downloads,
+other origins, same-page fragments and `?gpu=off` use normal browser navigation.
+
+Load the router after the static page paints. Do not install a separate document-wide text controller.
+
+```js
+import { create_zone_router } from "scripts-of-folly/zones";
+import { install_gpu_effects } from "scripts-of-folly/gpu";
+
+const router = create_zone_router({
+  mount({ root, id }) {
+    return install_gpu_effects({ root, zone: id });
+  },
+});
+```
+
+Use one router per document. `create_zone_router()` returns `null` if the document
+has no unique root, the engine cannot start, or the visitor selected `?gpu=off`.
+Set `selector` to use a different root. `router.dispose()` releases the roots and
+preparations and removes the listeners. It does not stop the shared GPU.
+
+- `mount({ root, id, url, signal, prepared, restored, router })` runs synchronously
+  on entry and return. Return a handle with `dispose()` to release listeners, effects
+  and timers on departure. Use `signal` to cancel pending work. A parked root keeps
+  its DOM and last picture, not its running effects. `restored` identifies a parked return.
+- `router.navigate(url)` resolves to `true` at commit, or `false` for an ineligible,
+  failed or superseded request. A cold request starts the page transition. Warm and
+  parked roots mount immediately. Use `mode: () => "fade"` or `"off"` instead of ink.
+  Reduced motion always disables the animation.
+- `on_change({ root, id, url, restored })` runs after a new root mounts.
+  Without `on_error(error, url)`, a failed navigation falls back to a full page load.
+  A failed speculative request does not navigate.
+- `router.hint(url, priority)` adds a candidate. Higher numbers go first.
+  The router scans links in the root after paint at idle. For `create_atlas`, use
+  `const doors = atlas_doors(router, atlas, (id, lod) => links.get(id))` from
+  `scripts-of-folly/zones`. Pass viewport pixels to `doors.hover(x, y)` or
+  `doors.proximity(x, y)`. Use `doors.focus(id)` for keyboard focus.
+  Save-Data and 2G connections cancel speculative requests.
+- `prepare({ root, id, url, signal })` can return a promise for a resource with
+  `bytes` and `dispose()`. The router owns it through eviction. To precompile and upload
+  without drawing, pass `prepare: create_zone_preparer({ open: open_gpu, resources })`.
+  Import the preparer from `scripts-of-folly/zones` and `open_gpu` from `scripts-of-folly/gpu`.
+  Return `{ draws, effects, textures }` from `resources(zone)`: shader descriptors for
+  draws and effects, and decoded image or canvas sources for textures. Bind inputs at mount.
+- Defaults are `max_parked: 3`, `max_warm: 4`, `max_inflight: 2` for speculation,
+  and `max_bytes: 0` for no byte limit. The limit applies to retained pages, not the active
+  page. It counts HTML bytes, prepared textures, retained canvas pixels and extra retained
+  bytes reported by the mount handle. It is not a measurement of browser heap or driver caches.
+- `router.ring(url)` returns a `ZONE_RING` value. `router.visited(url)` records committed
+  entries only. Use `router.set_fact(number, boolean)` and `router.fact(number)` for
+  visit-local facts. Neither speculative loads nor renderer state grant facts.
+
 ## Document admission and scheduling
 
 `gpu_lifecycle(document)` returns the same [admission controller](../src/gpu/admission.js) for that document. It runs one release or acquisition per browser task. It uses `scheduler.postTask` when available. Otherwise it uses `setTimeout` with a delay of zero.

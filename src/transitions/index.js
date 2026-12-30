@@ -548,6 +548,11 @@ export function create_page_transition({
 
     end_lead,
 
+    cancel() {
+      interrupt();
+      end_lead();
+    },
+
     // Changes the page with `change` (it may return a promise) inside the
     // transition. `origin` is the viewport point, [0..1, 0..1], where the
     // ring starts; a waiting lead drop overrides it. Resolves when the

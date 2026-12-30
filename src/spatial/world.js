@@ -106,6 +106,9 @@ export function create_spatial({ doc, width = 1, height = 1, dpr = 1 } = {}, inv
     dispose() {
       if (disposed) return;
       disposed = true;
+
+      // A retained world accessor must not pin the dead renderer and canvas.
+      invalidate = undefined;
       api.spatial_dispose(h);
     },
   };

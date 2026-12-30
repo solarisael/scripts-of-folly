@@ -1,4 +1,5 @@
 import { LEVELS } from "./budget.js";
+import { held_text } from "./snapshot.js";
 import { PANEL_READY_ATTRIBUTE, TEXT_READY_ATTRIBUTE } from "./markers.js";
 import { effect_dpr, presentation_is_attached, present_tile } from "./presentation.js";
 
@@ -122,6 +123,7 @@ export async function draw_text(items, renderer, budget, view, now, frame_ms, se
 
         item.presentation.canvas.style.visibility = "visible";
         item.target.setAttribute(ready_attribute(item), "ready");
+        held_text.get(item.target)?.release(item.presentation);
         item.presented = true;
         item.shown?.();
       }

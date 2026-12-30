@@ -53,14 +53,14 @@
 [data-folly-window="plaque"] > .sol__block_fx_plaque {
   margin: 0;
 }
-[data-folly-window="plaque"][data-folly-window-state="live"].sol__block_fx_plaque,
-[data-folly-window="plaque"][data-folly-window-state="live"] > .sol__block_fx_plaque {
+[data-folly-window="plaque"]:is([data-folly-window-state="live"], :has(> [data-zone-frozen="window"])).sol__block_fx_plaque,
+[data-folly-window="plaque"]:is([data-folly-window-state="live"], :has(> [data-zone-frozen="window"])) > .sol__block_fx_plaque {
   background: none;
 }
 
 /* The stone shows the letters. They stay real text, and hide only while the
    shader draws them. */
-[data-folly-window="plaque"][data-folly-window-state="live"]:not([data-folly-capture]).sol__block_fx_plaque,
-[data-folly-window="plaque"][data-folly-window-state="live"]:not([data-folly-capture]) > .sol__block_fx_plaque {
+[data-folly-window="plaque"]:is([data-folly-window-state="live"], :has(> [data-zone-frozen="window"])):not([data-folly-capture]).sol__block_fx_plaque,
+[data-folly-window="plaque"]:is([data-folly-window-state="live"], :has(> [data-zone-frozen="window"])):not([data-folly-capture]) > .sol__block_fx_plaque {
   color: transparent;
 }

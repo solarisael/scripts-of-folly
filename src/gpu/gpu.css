@@ -23,8 +23,8 @@
   position: relative !important;
 }
 
-[data-folly-gpu-text="ready"],
-[data-folly-gpu-text="ready"] * {
+:is([data-folly-gpu-text="ready"], [data-folly-gpu-text="frozen"]),
+:is([data-folly-gpu-text="ready"], [data-folly-gpu-text="frozen"]) * {
   color: transparent !important;
   text-shadow: none !important;
   filter: none !important;
@@ -33,7 +33,7 @@
   -webkit-text-fill-color: transparent !important;
 }
 
-[data-folly-gpu-panel="ready"].sol__block_fx_skill_popup::before {
+:is([data-folly-gpu-panel="ready"], [data-folly-gpu-panel="frozen"]).sol__block_fx_skill_popup::before {
   display: none !important;
 }
 

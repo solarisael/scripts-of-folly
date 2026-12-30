@@ -39,17 +39,20 @@ const source_effect = (value) => {
 };
 
 function own_input(layer, input, remove) {
-  let disposed = false;
   Object.defineProperty(input, "disposed", {
     enumerable: true,
-    get: () => disposed || layer.disposed,
+    get: () => !layer || layer.disposed,
   });
   input.dispose = () => {
-    if (disposed) return;
+    if (!layer) return;
 
-    disposed = true;
-    layer.disown(input.dispose);
-    remove(input);
+    // V8 can retain the first accessor in the allocation site's shape.
+    // Sever its closure before callbacks can re-enter or throw.
+    const owner = layer, entry = input, release = remove;
+    layer = input = remove = null;
+
+    owner.disown(entry.dispose);
+    release(entry);
   };
   layer.own(input.dispose);
 

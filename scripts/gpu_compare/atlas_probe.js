@@ -45,7 +45,10 @@ function observe_window(sample, data, offset = 0, length) {
 
   const words = new Float32Array(data.buffer ?? data, (data.byteOffset ?? 0) + offset * stride, 11);
 
-  if (words[4] !== 28 || words[5] !== 30) return;
+  // The narrow-page rule limits the plaque inset to .75rem by 1.5rem.
+  const wide = words[4] === 28 && words[5] === 30;
+  const narrow = words[4] === 12 && words[5] === 24;
+  if (!wide && !narrow) return;
 
   sample(words[10]);
 }

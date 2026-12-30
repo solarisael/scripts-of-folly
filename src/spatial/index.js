@@ -1,5 +1,6 @@
 import { engine } from "../engine/index.js";
 import { gpu_lifecycle } from "../gpu/admission.js";
+import { held_outputs } from "../gpu/snapshot.js";
 import { scene_for } from "../scene/index.js";
 import { add_atlas_planes } from "./planes.js";
 import { create_spatial } from "./world.js";
@@ -118,6 +119,17 @@ function requests(signal, options) {
 }
 
 export async function create_atlas(canvas, options = {}) {
+  const held = held_outputs.get(canvas);
+
+  try {
+    return await open_atlas(canvas, options, held);
+  } catch (error) {
+    held?.release();
+    throw error;
+  }
+}
+
+async function open_atlas(canvas, options, held) {
   const doc = canvas.ownerDocument;
   const view = doc.defaultView ?? globalThis;
   const size = {
@@ -142,6 +154,7 @@ export async function create_atlas(canvas, options = {}) {
   let surface;
 
   signal.addEventListener("abort", () => {
+    held?.release();
     surface?.disown(dispose);
     try { layer.dispose(); } finally { world.dispose(); }
   }, { once: true });
@@ -151,7 +164,10 @@ export async function create_atlas(canvas, options = {}) {
       backend: options.backend, open_gpu: options.open_gpu, zone: options.zone, signal,
       max_pixels: options.max_pixels, share: options.share, levels: [0, 1, 2],
       wants_frame: frame.wants_frame,
-      on_release: options.on_release,
+      on_release: held ? (...args) => {
+        held.release();
+        options.on_release?.(...args);
+      } : options.on_release,
       on_recover: queue.request,
     });
     signal.throwIfAborted();

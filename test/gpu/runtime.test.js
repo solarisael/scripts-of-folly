@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { engine } from "../../src/engine/index.js";
 import { install_gpu_effects } from "../../src/gpu/runtime.js";
+import { freeze_zone } from "../../src/zones/park.js";
 import { scene_for } from "../../src/scene/index.js";
 import { gpu_lifecycle } from "../../src/gpu/admission.js";
 import { shared_gpu } from "../../src/gpu/shared.js";
@@ -354,6 +355,69 @@ function make_page({ reduced_motion = false } = {}) {
 
   return page;
 }
+
+test("a rapid second park retains the last presented panel until replacement", async () => {
+  const page = make_page({ reduced_motion: true });
+  const { panel, document: { body } } = page;
+  const first = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+
+  const canvas = panel.querySelector(".folly-gpu-presenter");
+  const reads = page.layout_reads;
+  const cancelled = freeze_zone(body);
+  cancelled.dispose();
+  expect(canvas.parentElement).toBe(panel);
+  expect(panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+
+  const parked = freeze_zone(body);
+  expect(parked.bytes).toBe(canvas.width * canvas.height * 4);
+  expect(page.layout_reads).toBe(reads);
+  first.dispose();
+  parked.restore();
+  const interrupted = page.install();
+  expect(canvas.getAttribute("data-zone-frozen")).toBe("text");
+  expect(panel.getAttribute("data-folly-gpu-panel")).toBe("frozen");
+
+  const again = freeze_zone(body);
+  interrupted.dispose();
+  parked.dispose();
+  again.restore();
+  expect(panel.querySelector(".folly-gpu-presenter")).toBe(canvas);
+
+  const resumed = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+
+  expect(panel.getAttribute("data-folly-gpu-panel")).toBe("ready");
+  expect(panel.querySelectorAll(".folly-gpu-presenter")).toHaveLength(1);
+  expect(canvas.parentElement).toBeNull();
+  again.dispose();
+  resumed.dispose();
+  expect(panel.hasAttribute("data-folly-gpu-panel")).toBe(false);
+});
+
+test("a recalled panel with no effect falls back to native ink", async () => {
+  const page = make_page({ reduced_motion: true });
+  const first = page.install();
+  await page.idle();
+  page.run_frame();
+  await page.idle();
+
+  const parked = freeze_zone(page.document.body);
+  first.dispose();
+  parked.restore();
+  page.panel.removeAttribute("data-text-fx");
+  const resumed = page.install();
+  await page.idle();
+
+  expect(page.panel.hasAttribute("data-folly-gpu-panel")).toBe(false);
+  expect(page.panel.querySelector(".folly-gpu-presenter")).toBeNull();
+  resumed.dispose();
+  parked.dispose();
+});
 
 test("history remount restores native ink before asynchronous GPU boot", () => {
   const page = make_page();

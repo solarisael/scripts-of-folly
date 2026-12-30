@@ -105,6 +105,21 @@ export const WINDOW_STATE = Object.freeze({
   WAITING: 1,
 });
 
+export const ZONE_ACTION = Object.freeze({
+  CANCEL: 2,
+  EVICT: 4,
+  FETCH: 1,
+  READY: 3,
+});
+
+export const ZONE_RING = Object.freeze({
+  ACTIVE: 3,
+  COLD: 0,
+  PARKED: 4,
+  PREFETCHING: 1,
+  WARM: 2,
+});
+
 export const ZONE_STATE = Object.freeze({
   ACTIVE: 1,
   EMPTY: 0,

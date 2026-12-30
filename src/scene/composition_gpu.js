@@ -3,6 +3,7 @@ import { FRAG, VERT } from "./glsl.generated.js";
 import { shader_module } from "../webgl2/shader_module.js";
 import { first_group, PAIR_FORMAT, scaled_size } from "./passes.js";
 import { validated } from "../gpu/shared.js";
+import { held_outputs, painted, parking } from "../gpu/snapshot.js";
 
 const shader = shader_module(scene_shader, { frag: FRAG, vert: VERT });
 
@@ -26,6 +27,21 @@ function resize(target, size) {
   const current = target.size;
 
   if (current[0] !== size[0] || current[1] !== size[1]) target.resize(size);
+}
+
+function presented(canvas) {
+  if (painted.has(canvas)) return;
+
+  painted.add(canvas);
+  held_outputs.get(canvas)?.release(true);
+}
+
+function discard(canvas, bitmap, copy) {
+  painted.delete(canvas);
+  if (parking.has(canvas) || held_outputs.has(canvas)) return;
+
+  if (bitmap) bitmap.transferFromImageBitmap(null);
+  else copy.clearRect(0, 0, canvas.width, canvas.height);
 }
 
 export function composition_gpu(canvas, { api, gpu, kind }) {
@@ -52,11 +68,14 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
     if (canvas.width !== output[0]) canvas.width = output[0];
     if (canvas.height !== output[1]) canvas.height = output[1];
   };
+
   // The leg calls this inside the frame, only after every pass succeeded.
   const show = (image, x, y, width, height) => {
     fit_output();
     copy.globalCompositeOperation = "copy";
     copy.drawImage(image, x, y, width, height, 0, 0, output[0], output[1]);
+
+    presented(canvas);
   };
   const keep = (value) => {
     owned.push(value);
@@ -70,8 +89,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
     const errors = [];
     // Resetting the canvas width does not evict a transferred bitmap.
     try {
-      if (bitmap) bitmap.transferFromImageBitmap(null);
-      else copy.clearRect(0, 0, canvas.width, canvas.height);
+      discard(canvas, bitmap, copy);
     } catch (error) {
       errors.push(error);
     }
@@ -165,6 +183,7 @@ export function composition_gpu(canvas, { api, gpu, kind }) {
 
         if (bitmap) bitmap.transferFromImageBitmap(drawing.transferToImageBitmap());
         else { copy.globalCompositeOperation = "copy"; copy.drawImage(drawing, 0, 0, width, height); }
+        presented(canvas);
 
         return passes;
       },

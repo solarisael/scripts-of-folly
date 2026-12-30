@@ -8,7 +8,7 @@
 //   ./lifecycle.js     the renderer: boot, loss and disposal
 import { engine } from "../engine/index.js";
 import { native_budget } from "./budget.js";
-import { restore_snapshot } from "./snapshot.js";
+import { held_text, release_frozen, restore_snapshot } from "./snapshot.js";
 import { WIDE_CAPTURE_PADDING } from "./blur_levels.js";
 import { capture_text, resize_key } from "./text_capture.js";
 import { read_effect_parameters } from "./parameters.js";
@@ -94,10 +94,15 @@ function make_panel_capture(element) {
 export { gpu_lifecycle } from "./admission.js";
 export { shared_gpu } from "./shared.js";
 export { capture_text } from "./text_capture.js";
-export { open_webgpu, webgpu_init_options, within as within_gpu_limit } from "./open_gpu.js";
+export { open_gpu, open_webgpu, webgpu_init_options, within as within_gpu_limit } from "./open_gpu.js";
+
 function native_effects(root) {
   let active = true;
-  if (root) restore_snapshot(root);
+
+  if (root) {
+    release_frozen(root);
+    restore_snapshot(root);
+  }
 
   return {
     budget: native_budget(),
@@ -159,6 +164,7 @@ export function install_gpu_effects({
     release: release_targets, recover: refresh_targets_once,
   }, "text");
   if (lifecycle.dead) return native_effects(root);
+  if (lifecycle.failed) release_frozen(root);
 
   const alive = (token) => !disposed && token.route === e.epoch && lifecycle.is_alive(token.device);
 
@@ -216,7 +222,7 @@ export function install_gpu_effects({
       item.bloom = null;
       item.awake = item.painted_awake = 0;
     }
-    if (item?.presented === false) return;
+    if (item?.presented === false || held_text.has(target)) return;
 
     target.removeAttribute(TEXT_READY_ATTRIBUTE);
     target.removeAttribute(PANEL_READY_ATTRIBUTE);
@@ -252,6 +258,7 @@ export function install_gpu_effects({
 
   function fail_target(target, error) {
     console.warn("[Scripts of Folly] GPU effect failed; keeping native CSS.", error);
+    held_text.get(target)?.release();
     dispose_item(target, false);
 
     if (is_sequence_target(target)) {
@@ -404,6 +411,7 @@ export function install_gpu_effects({
 
   function release_targets() {
     // After device loss there may be no discovery pass to release a departing page.
+    release_frozen(query_root);
     clock.clearTimeout(settle_timer);
     settle_timer = null;
     frame.cancel_capture(schedule_refresh);
@@ -479,6 +487,7 @@ export function install_gpu_effects({
 
     // A sequence draws whole or not at all. Its words keep their native ink.
     if (sequence?.refusal) {
+      held_text.get(target)?.release();
       if (existing) dispose_item(target);
       else restore_target(target);
 
@@ -554,6 +563,7 @@ export function install_gpu_effects({
         });
 
     if (!panel && !captured) {
+      held_text.get(target)?.release();
       dispose_item(target);
 
       return true;
@@ -572,7 +582,7 @@ export function install_gpu_effects({
     const time = paused_time(target);
     // A decorative panel has a transparent 1px capture, not native text.
     const progressive = !panel && !instant && time === undefined &&
-      !frame.motion?.matches && previous?.awake !== 1;
+      !frame.motion?.matches && previous?.awake !== 1 && !held_text.has(target);
     const handle = sequence
       ? await lifecycle.renderer.prepare_sequence(
           captured, sequence_parameters(target, sequence.groups, captured), time, progressive)
@@ -626,7 +636,10 @@ export function install_gpu_effects({
         dispose_item(target);
         item.presentation = create_presentation(target, item.width, item.height);
 
-        if (!item.presentation) return false;
+        if (!item.presentation) {
+          held_text.get(target)?.release();
+          return false;
+        }
       }
 
       items.set(target, item);
@@ -665,6 +678,7 @@ export function install_gpu_effects({
 
     if (discover) {
       const next = new Set(find_targets(query_root).reverse());
+      release_frozen(query_root, next);
       for (const target of targets) {
         if (next.has(target)) continue;
 
