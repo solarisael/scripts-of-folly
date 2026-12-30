@@ -248,6 +248,21 @@ The shader uses CSS pixels for travel so words of different sizes share a front.
 - The tap adds up to `0.075 em` of bend before the shared limit. A blue-green glint also colors the core. Adding white alone would scarcely change light text.
 - After 1.2 seconds the backend clears the drop. The [text frame](../src/gpu/text_frame.js) allows a final draw even at still quality. This prevents a frozen ripple.
 
+## Paper burn
+
+[Paper burn](../src/transitions/paper_burn.wgsl) draws a veil from the click in CSS pixels.
+The cover passes the farthest corner. On reveal, the low parts of a fixed PCG stain break first.
+Both backends write premultiplied colour at half resolution. The two beats meet at opaque paper.
+
+Run this check in a hardware browser on the RX 9070 XT. On both backends it tests the live page controller
+from a cold 2D start through a GPU hold, swap and interrupted reveal. It checks every pixel for opaque paper
+at the hold and transparent black after each completed reveal. It also compares 22 painter frames per backend.
+The output directory contains middle frames and `metrics.json` with device names, pixel counts and `live` results.
+
+```sh
+bun run gpu:compare --burn /tmp/folly_burn_proof --executable "$(which brave)"
+```
+
 ## Regenerate and check a change
 
 Use the repository root. Install Bun dependencies and Naga CLI 30.0.1. Put `naga` on `PATH`.

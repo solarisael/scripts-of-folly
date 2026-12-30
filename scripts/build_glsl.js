@@ -75,9 +75,15 @@ export const ATLAS_SHADER = {
   glsl: "src/spatial/glsl.generated.js",
 };
 
+export const BURN_SHADER = {
+  source: "src/transitions/paper_burn.wgsl", name: "paper_burn",
+  shader: "src/transitions/wgsl.generated.js", glsl: "src/transitions/glsl.generated.js",
+};
+
 const SHADERS = [
   ...TEXT_SHADERS,
   ATLAS_SHADER,
+  BURN_SHADER,
   {
     source: "src/vision/wgsl.js",
     name: "BANNER_WGSL",

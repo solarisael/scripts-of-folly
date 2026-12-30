@@ -71,6 +71,17 @@ The [cache](../crates/folly-engine/src/zones/) tracks retained pages separately 
 The [router](zones.md) owns requests, DOM roots, history and prepared resources.
 Parking a root keeps its last picture, not a running animation.
 
+## When can the page change?
+
+The [burn transition](../crates/folly-engine/src/transition.rs) gives each navigation a token.
+Only the current token can advance the animation or commit a swap.
+The engine waits for both full cover and the incoming page. If a tick requests both `DRAW` and `SWAP`, draw first.
+After the DOM swap, commit the token to start the reveal. Remove the cover on `HIDE`.
+
+A new request during the reveal closes the opening before the next swap.
+Device loss, a permanent page hide or an engine stop cancels the transition.
+If the document becomes hidden during the reveal, the reveal ends at once.
+
 ## Change the engine
 
 Use [Rust 1.100.1](../rust-toolchain.toml) with the `wasm32-unknown-unknown` target.

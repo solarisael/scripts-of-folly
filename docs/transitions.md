@@ -8,7 +8,7 @@ For static pages, the [zone router](zones.md) runs the page transition for you. 
 
 ## Reveal a page
 
-The [page controller](../src/transitions/index.js) uses the View Transitions API. The browser keeps the old picture.
+The [page controller](../src/transitions/index.js) uses ink by default. In this mode, the View Transitions API keeps the old picture.
 A circle reveals the new page. A band of ink covers the edge of the circle.
 
 ```js
@@ -23,27 +23,53 @@ The example starts halfway across the viewport and 35% down the page.
 
 | Mode | Result | Default duration |
 | --- | --- | ---: |
+| `burn` | Cover the page with paper. Burn through it to show the new page. | `cover_ms`: 220 ms, `reveal_ms`: 340 ms |
 | `ink` | Expand the ring from the origin. | `ring_ms`: 1600 ms |
 | `fade` | Cross-fade the two pages. | `fade_ms`: 600 ms |
 | `off` | Apply the update directly. | No animation |
 
-Reduced motion or missing View Transitions support selects `off`. The page remains clickable during the ring.
-Give a fixed element its own `view-transition-name` to keep it above the ring.
+Reduced motion selects `off`. Only `ink` and `fade` need the View Transitions API. Without it, these modes select `off`.
+The page remains clickable during the ring. Give a fixed element its own `view-transition-name` to keep it above the ring.
+
+### Cover the live page
+
+Set `mode: () => "burn"` to use the document engine and a fixed canvas. Set `z_index` to change its stack level (default 50).
+The canvas ignores pointer input. If the engine is unavailable, the controller applies the change directly.
+
+Call `lead(origin)` when a request starts. The paper covers the page and waits without drawing more frames.
+Call `run(change, { origin })` when the content is ready. You can also call `run` without a lead.
+The controller waits for full cover, calls `change` once and waits for its result before it reveals the new page.
+A new request continues the cover or closes the hole in the paper. Only the new request can remove the cover.
+
+Call `end_lead()` or `cancel()` to clear and hide the canvas. Cancellation, replacement and engine loss release a waiting update.
+The update still runs. Check that the request is current before you change the DOM. A failed update rejects `run`.
+Call `dispose()` to release the painters and remove the canvas.
+
+The controller opens a shared GPU painter in the background. It uses a 2D painter until the GPU opens or if it fails.
+The GPU painter and its shader load on the first burn or the first `warm()`. They are not part of the first page load.
+A burn that starts on the 2D painter changes to the GPU painter only when the paper covers the whole page.
+Call `warm()` at idle to draw and clear a transparent frame. Supply `colors: () => colors_of(element)` to change the paper and ink.
+To replace the GPU painter, supply `open_painter(canvas)`. Return a promise for `{ kind, draw, clear, dispose }`.
+Size the backing store in `draw(frame)`. Use `origin_x`, `origin_y`, `view_width` and `view_height` in CSS pixels.
+The frame includes an integer `seed` and `paper` and `ink` RGBA arrays with values from 0 to 1.
+For `mode` 0, draw transparent pixels at `progress` 0 and opaque paper at 1. For `mode` 1, reverse these endpoints.
+`clear()` must set all pixels to transparent black immediately. The controller calls it before it hides the canvas.
+Both transition events report `detail.mode` as `burn` and `detail.painter` as `gpu`, `soft` or `host`.
 
 ### Join a transition that the router owns
 
 Call `transition.join(viewTransition, { origin })` during the router's update. Let the router make the change.
 Do not await `join` inside the update callback. The browser needs that callback to return before it can paint.
 Await the result outside the callback. Both `run` and `join` wait for completion and reject if the update fails.
-In `off` mode, `join` skips the animation. The router still owns the update.
+In `off` and `burn` modes, `join` skips the native animation. The router still owns the update. Use `run` for a burn.
 
-For a slow request, call `transition.lead(origin)` before the browser captures the old page.
+For a slow request in ink mode, call `transition.lead(origin)` before the browser captures the old page.
 The next `run` or `join` continues from the drop and uses its origin. Call `transition.end_lead()` if no update follows.
 A new `lead`, `run` or `join` interrupts the previous animation.
 Use `viewTransition.skipTransition()` to stop the animation without cancelling the update.
 Call `transition.dispose()` when the host releases the controller.
 
-### Supply a painter
+### Supply an ink painter
 
 Pass `open_painter(canvas)` to the controller. Return a promise for an object with `draw(frame)` and `dispose()` methods.
 Call `transition.warm()` during idle time to prepare the painter.

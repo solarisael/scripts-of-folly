@@ -59,18 +59,27 @@ Use the result's `hover(x, y)` or `proximity(x, y)` with atlas viewport coordina
 
 ## Navigate and return
 
+Pass [page transition options](transitions.md) in `transition`, for example `transition: { mode: () => "burn", cover_ms: 220, reveal_ms: 340 }`.
+`transition.mode` takes precedence over `mode`. The router warms the burn painter once at idle after paint.
+Call `router.warm_transition()` to prepare the selected painter yourself. Navigation does not wait for it.
+A second click continues the burn. If device loss cancels a pending burn navigation, the router reports a navigation failure. A page hide cancels it without a report, because the document is leaving.
+
 - `router.navigate(url, origin)` resolves to `true` after the router commits and scrolls, not after the animation. An ineligible, failed or superseded request gives `false`.
   The optional origin uses viewport fractions. Clicks use the [page transition](transitions.md) even on a cache hit. Set `mode: () => "fade"` or `mode: () => "off"` instead of ink.
 - On Back or Forward, the router mounts a cached root **before the `popstate` handler returns**. It skips the fetch and animation. A cold destination needs a request.
   A fragment takes precedence over the saved scroll position for that URL. A missing target goes to the top.
-- `on_change({ id, url, root, restored })` runs after a root change and scroll. `on_error(error, url)` replaces the default full page load on navigation failure.
+- `before_swap({ id, url, previous_root, root, prepared, restored })` runs synchronously after the old mount stops and before the new root replaces the old root.
+  If it throws, the router still publishes the new root and title. It skips the mount and reports the error.
+- `on_change({ id, url, root, prepared, restored })` runs after a root change and scroll. `on_error(error, url)` replaces the default full page load on navigation failure.
   A failed prefetch does not navigate. A custom `fetch(url, init)` must honor `init.signal` and return same-origin HTML without a redirect. Keep the document base compatible.
 - `router.visited(url)` checks committed visits, including the initial page. Use `router.set_fact(id, boolean)` and `router.fact(id)` with unsigned 32-bit IDs.
   The router remembers up to 1,024 distinct visits and 1,024 true facts independently of eviction. A prefetch grants neither.
 
 ## Prepare and mount
 
-`prepare({ id, url, root, signal })` runs on a detached root after a fetch. It can return a promise for a resource with `bytes` and `dispose()`.
+`prepare({ id, url, root, document, signal })` runs on a detached root after a fetch. Read the parsed HTML document here.
+The router keeps the root, not the source document. Do not retain the document in the resource.
+You can return a promise for a resource with `bytes` and `dispose()`.
 The router owns the resource through parking and recall. The initial page needs no fetch, so `prepared` can be absent.
 
 To compile shaders and upload textures without drawing, import `create_zone_preparer` from `scripts-of-folly/zones` and `open_gpu` from `scripts-of-folly/gpu`.

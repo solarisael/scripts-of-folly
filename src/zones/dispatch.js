@@ -6,17 +6,30 @@ import { load, discard } from "./residency.js";
 export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   const jobs = new Map();
   let draining = false, stopped = false;
+  let owner = 0;
+
+  function cancel(job) {
+    if (owner !== job.token) return;
+
+    owner = 0;
+    transition.cancel();
+  }
 
   function retire(job, committed) {
     if (!jobs.delete(job.token)) return;
 
     if (!committed) {
-      if (job.animating) transition.cancel();
+      // A successor can take the same cover in this drain or promote a
+      // flight just after it. Never cancel the new owner's transition.
+      if (owner === job.token && job.burn && !job.interruption)
+        queueMicrotask(() => cancel(job));
+      else cancel(job);
       job.controller?.abort();
       discard(job.page);
     }
 
     job.resolve?.(committed);
+    if (!committed && job.interruption && !stopped) hooks.error(job.interruption, job.url, job.pop);
   }
 
   function failed(job, error) {
@@ -56,8 +69,13 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     }
   }
 
+  function claim(job) {
+    owner = job.token;
+    job.burn = transition.mode() === "burn";
+  }
+
   function lead(job) {
-    job.animating = true;
+    claim(job);
     transition.lead(job.origin);
   }
 
@@ -87,12 +105,13 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   function ready(job) {
     if (job.pop && !job.page) {
       // A cached root must be live before the popstate listener returns.
+      owner = 0;
       transition.cancel();
       apply(job);
       return;
     }
 
-    job.animating = true;
+    claim(job);
     transition.run(() => apply(job), { origin: job.origin }).catch(error => failed(job, error));
   }
 
@@ -173,5 +192,14 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     for (const job of jobs.values()) retire(job, false);
   }
 
-  return { drain, navigate, stop };
+  function interrupt(name) {
+    const job = jobs.get(owner);
+
+    // Rust revoked the navigation. Report it through the same path as
+    // a failed fetch, not as a click that the reader superseded.
+    if (job?.burn && !api.zone_pending(owner))
+      job.interruption = new Error(`Zone transition interrupted: ${name}`);
+  }
+
+  return { drain, navigate, interrupt, stop };
 }

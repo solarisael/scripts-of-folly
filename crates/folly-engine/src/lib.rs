@@ -33,6 +33,7 @@ mod route;
 mod spatial;
 mod table;
 use table::Table;
+mod transition;
 mod window;
 mod zones;
 
@@ -59,6 +60,7 @@ pub struct DocumentEngine {
     budget: budget::State,
     window: window::State,
     zones: zones::State,
+    transition: transition::State,
     stopped: bool,
     hidden: bool,
     document_hidden: bool,
@@ -78,6 +80,7 @@ impl DocumentEngine {
             budget: budget::State::new(),
             window: window::State::new(),
             zones: zones::State::default(),
+            transition: transition::State::default(),
             stopped: false,
             hidden: false,
             document_hidden: false,
@@ -92,6 +95,7 @@ impl DocumentEngine {
     fn transition(&mut self, event: Event) {
         self.route.transition(event);
         self.zones.transition(event);
+        self.transition.on_event(event);
 
         self.spatial.transition(event);
         self.awakening.transition(event);

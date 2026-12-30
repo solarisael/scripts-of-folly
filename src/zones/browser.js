@@ -29,7 +29,7 @@ export async function read_zone(view, fetch, selector, url, signal) {
   if (roots.length !== 1 || !compatible_base(page, view.document, url))
     throw new Error(`Expected one ${selector} and a compatible base in ${url}`);
 
-  return { url, root: roots[0], title: page.title, bytes: data.byteLength };
+  return { url, root: roots[0], document: page, title: page.title, bytes: data.byteLength };
 }
 
 function compatible_base(page, current, url) {
@@ -93,7 +93,10 @@ function paint_gate(doc, api, signal, hooks) {
     const root = scan;
     scan = null;
 
-    try { idle_turn(doc, root, api, signal, hooks); }
+    try {
+      hooks.warm?.();
+      idle_turn(doc, root, api, signal, hooks);
+    }
     finally { idle = undefined; }
   }
 

@@ -17,7 +17,7 @@
     "book:build": "bun scripts/build_book.js",
     "book:check": "bun scripts/check_book.js",
     "lint": "sg scan src && sg test",
-    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/wgsl.js vision/wgsl.js terminal/terminal.wgsl playbooks/plaque/plaque.wgsl spatial/atlas.wgsl",
+    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/wgsl.js vision/wgsl.js terminal/terminal.wgsl playbooks/plaque/plaque.wgsl spatial/atlas.wgsl transitions/paper_burn.wgsl",
     "test": "bun test"
   },
   "dependencies": {

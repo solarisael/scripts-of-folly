@@ -81,6 +81,26 @@ export const SPATIAL_LOD = Object.freeze({
   MICRO: 2,
 });
 
+export const TRANSITION_ACTION = Object.freeze({
+  DRAW: 1,
+  HIDE: 4,
+  NONE: 0,
+  SWAP: 2,
+});
+
+export const TRANSITION_MODE = Object.freeze({
+  COVER: 0,
+  REVEAL: 1,
+});
+
+export const TRANSITION_PHASE = Object.freeze({
+  COVERING: 1,
+  HOLDING: 2,
+  IDLE: 0,
+  REVEALING: 4,
+  SWAP_READY: 3,
+});
+
 export const WINDOW_ACTION = Object.freeze({
   CANCEL_LEAVE: 32,
   CLOSE: 2,

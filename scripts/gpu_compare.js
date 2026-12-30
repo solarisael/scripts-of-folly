@@ -47,6 +47,7 @@ import { catalogue_html, compare_catalogue } from "./gpu_compare/catalogue.js";
 import { compare_scenes, check_shared_page, scene_html } from "./gpu_compare/scenes.js";
 import { check_windows, window_html, write_shaders } from "./gpu_compare/windows.js";
 import { check_routes } from "./gpu_compare/routes.js";
+import { burn_html, check_burn } from "./gpu_compare/burn.js";
 import { atlas_html, check_atlas } from "./gpu_compare/atlas.js";
 import { check_zones, zone_server, zones_html } from "./gpu_compare/zones.js";
 import { check_zone_edges } from "./gpu_compare/zone_edges.js";
@@ -65,9 +66,15 @@ const backend = option("backend", null);
 const shared_directory = option("shared", null);
 const window_directory = option("windows", null);
 const routes = flag("routes");
+const burn = flag("burn");
 const atlas = flag("atlas");
 const zones = flag("zones");
-const standalone = routes || atlas || zones;
+// A standalone check has its own page and runs on both backends.
+const standalone_pages = {
+  burn: [burn_html, "burn_page.js"], atlas: [atlas_html, "atlas_page.js"],
+  zones: [zones_html, "zones_page.js"], routes: [window_html, "route_page.js"],
+};
+const standalone = Object.keys(standalone_pages).find(flag);
 const rounds = Number(option("routes", "0"));
 if (routes && (!Number.isSafeInteger(rounds) || rounds < 1))
   throw new Error("--routes takes a positive number of rounds.");
@@ -78,8 +85,8 @@ if (!before && !shared_directory && !window_directory && !standalone) {
 const settle = Number(option("settle", "900"));
 const scene_directory = shared_directory ?? option("scenes", null);
 const both_backends = scene_directory ?? window_directory ?? standalone;
-if (standalone && [routes, atlas, zones, window_directory, scene_directory, before, flag("bench"), flag("stale")].filter(Boolean).length > 1)
-  throw new Error("Run --routes, --atlas and --zones separately from other comparisons.");
+if (standalone && [burn, routes, atlas, zones, window_directory, scene_directory, before, flag("bench"), flag("stale")].filter(Boolean).length > 1)
+  throw new Error("Run --burn, --routes, --atlas and --zones separately from other comparisons.");
 const port = Number(option("port", "4399"));
 const stale_rounds = Number(option("stale", "0"));
 const bench_rounds = Number(option("bench", "0"));
@@ -88,7 +95,7 @@ const modes = option("motion", "reduced,full").split(",");
 
 if (backend !== null && !["webgpu", "webgl2"].includes(backend))
   throw new Error("--backend takes webgpu or webgl2.");
-if (both_backends && backend) throw new Error("--scenes, --shared, --windows, --routes, --atlas and --zones check both backends.");
+if (both_backends && backend) throw new Error("--scenes, --shared, --windows, --burn, --routes, --atlas and --zones check both backends.");
 if (window_directory && scene_directory) throw new Error("Run --windows separately from --scenes and --shared.");
 if (catalogue && (both_backends || stale_rounds || bench_rounds))
   throw new Error("Run --catalogue separately from --scenes, --shared, --windows, --stale and --bench.");
@@ -132,9 +139,7 @@ const trees = {
 };
 const fixtures = join(here, "gpu_compare");
 const [html, script] = catalogue ? [catalogue_html, "catalogue_page.js"]
-  : atlas ? [atlas_html, "atlas_page.js"]
-  : zones ? [zones_html, "zones_page.js"]
-  : routes ? [window_html, "route_page.js"]
+  : standalone ? standalone_pages[standalone]
   : window_directory ? [window_html, "window_page.js"]
   : scene_directory ? [scene_html, "scene_page.js"]
   : [readFileSync(join(fixtures, "index.html"), "utf8"), "page.js"];
@@ -156,7 +161,8 @@ for (const [name, tree] of Object.entries(trees)) {
     entrypoints: [join(source, "index.html")],
     outdir: join(work, `dist-${name}`),
     minify: zones,
-    ...(zones && { publicPath: "/after/" }),
+    ...(burn && { splitting: true }),
+    ...((zones || burn) && { publicPath: "/after/" }),
   });
   if (!result.success) {
     console.error(result.logs);
@@ -383,6 +389,7 @@ async function bench(name) {
 }
 
 let failed = false;
+let adapter;
 try {
   const requested = both_backends ? "webgpu + webgl2" : backend ?? (browser_url ? "auto" : "webgl2");
 
@@ -392,14 +399,16 @@ try {
     const session = await browser.target().createCDPSession();
     const { gpu } = await session.send("SystemInfo.getInfo");
     await session.detach();
-    const adapter = gpu.auxAttributes?.glRenderer ?? gpu.devices.map((d) => d.deviceString).join(", ");
+    adapter = gpu.auxAttributes?.glRenderer ?? gpu.devices.map((d) => d.deviceString).join(", ");
     console.log(`${await browser.version()}: requested ${requested}, adapter ${adapter}`);
 
     if (hardware && (!adapter.trim() || /swiftshader|llvmpipe|lavapipe|softpipe|software/i.test(adapter)))
       throw new Error(`Not hardware: ${adapter}`);
   }
 
-  if (zones) {
+  if (burn) {
+    await check_burn(browser, `http://127.0.0.1:${server.port}/after/`, option("burn"), adapter);
+  } else if (zones) {
     const url = `http://127.0.0.1:${server.port}/after/`;
     await check_zones(browser, url, zone_pages);
     await check_zone_edges(browser, url);

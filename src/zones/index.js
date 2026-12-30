@@ -46,7 +46,20 @@ function connect(options, e, doc, active) {
 
   const lifetime = new AbortController();
   const gpu = gpu_lifecycle(doc);
-  const transition = create_page_transition({ document: doc, mode: options.mode });
+  const transition = create_page_transition({ mode: options.mode, ...options.transition, document: doc });
+
+  let warmed = false;
+
+  async function warm() {
+    if (warmed) return;
+    warmed = true;
+
+    try {
+      if (transition.mode() === "burn") await transition.warm();
+    } catch (error) {
+      console.warn("[folly] zone transition warm failed", error);
+    }
+  }
 
   const commands = dispatcher(view, options, api, pages, urls, transition, {
     change, error, idle: () => browser.request_idle(),
@@ -79,7 +92,7 @@ function connect(options, e, doc, active) {
     else view.location.assign(url);
   }
 
-  function swap(page, previous, frozen, restored) {
+  function swap(page, previous, frozen, restored, url) {
     urls.get(previous.id).scroll = frozen.scroll;
     active = page;
     pages.set(page.id, page);
@@ -89,11 +102,20 @@ function connect(options, e, doc, active) {
 
     gpu.swap(() => {
       if (lifetime.signal.aborted) return;
-      previous.root.replaceWith(page.root);
 
       try {
-        doc.title = page.title;
-        mount(page, options, router, restored);
+        // History and Rust already committed. Publish readable HTML even
+        // if the host cannot prepare the swap. Do not mount on failure.
+        try {
+          options.before_swap?.({
+            id: page.id, url, previous_root: previous.root, root: page.root, prepared: page.prepared, restored,
+          });
+        } finally {
+          previous.root.replaceWith(page.root);
+          doc.title = page.title;
+        }
+
+        if (!lifetime.signal.aborted) mount(page, options, router, restored);
       } finally {
         if (!lifetime.signal.aborted) browser.after_paint(page.root);
       }
@@ -130,12 +152,12 @@ function connect(options, e, doc, active) {
     }
 
     job.page = undefined;
-    if (frozen) swap(page, previous, frozen, restored);
+    if (frozen) swap(page, previous, frozen, restored, url);
     if (lifetime.signal.aborted) return false;
 
     const scroll = job.pop && urls.get(id).scroll;
     scroll_to_target(view, url, scroll);
-    if (frozen) options.on_change?.({ id, url, root: page.root, restored });
+    if (frozen) options.on_change?.({ id, url, root: page.root, prepared: page.prepared, restored });
 
     return true;
   }
@@ -156,7 +178,7 @@ function connect(options, e, doc, active) {
   }
 
   const router = {
-    navigate, hint, dispose,
+    navigate, hint, dispose, warm_transition: transition.warm,
     get active() { return active.url; },
 
     ring: href => api.zone_ring(lookup(href, doc.baseURI)),
@@ -179,11 +201,12 @@ function connect(options, e, doc, active) {
       release(prepared);
     }
 
+    if (name === "lost") commands.interrupt(name);
     commands.drain();
     if (name === "show" || (name === "visibility" && !persisted)) browser.after_paint(active.root);
   });
 
-  const browser = watch_browser(doc, api, lifetime.signal, { drain: commands.drain, hint, navigate, pop });
+  const browser = watch_browser(doc, api, lifetime.signal, { drain: commands.drain, hint, navigate, pop, warm });
 
   try {
     if (restoration) view.history.scrollRestoration = "manual";

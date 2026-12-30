@@ -36,12 +36,20 @@ function cost(bytes = 0) {
 
 export async function load(view, options, id, url, signal) {
   const fetch = options.fetch ?? view.fetch.bind(view);
-  const page = await read_zone(view, fetch, options.selector ?? "main", url, signal);
+  const { document, ...page } = await read_zone(view, fetch, options.selector ?? "main", url, signal);
   page.id = id;
 
-  const prepared = await options.prepare?.({ id, url, root: page.root, signal });
+  let prepared;
 
   try {
+    try {
+      prepared = await options.prepare?.({ id, url, root: page.root, document, signal });
+    } finally {
+      // Keep the root inert without retaining the parsed head and siblings.
+      if (page.root.ownerDocument === document)
+        document.implementation.createHTMLDocument().adoptNode(page.root);
+    }
+
     signal.throwIfAborted();
     page.prepared_bytes = cost(prepared?.bytes);
     page.bytes += page.prepared_bytes;

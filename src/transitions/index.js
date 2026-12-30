@@ -1,4 +1,5 @@
 import { gpu_lifecycle } from "../gpu/admission.js";
+import { page_transition } from "./page.js";
 
 // Page transitions: one ring of ink grows from the link the reader clicked,
 // and the new page shows inside the ring. The View Transitions API keeps a
@@ -10,10 +11,6 @@ import { gpu_lifecycle } from "../gpu/admission.js";
 // If the host already started a view transition, use `join` instead:
 //   const done = transition.join(view_transition, { origin: [0.5, 0.3] });
 //
-// Modes: "ink" grows the ring. "fade" cross-fades the two pages. "off"
-// changes the page at once. Reduced motion, and a browser without View
-// Transitions, always mean "off".
-//
 // The ring is a band of ink with the clip line of the new page at its middle.
 // A host can draw the band itself: `open_painter(canvas)` resolves to
 // `{ draw(frame), dispose() }`. `draw` must cover the line with opaque ink and
@@ -23,7 +20,7 @@ import { gpu_lifecycle } from "../gpu/admission.js";
 // A ring can start before the change exists: `lead(origin)` grows a drop of
 // ink at the origin and holds it there. The next `run` or `join` grows the
 // ring out of that drop. `end_lead()` removes a drop that no change followed.
-export const TRANSITION_MODES = Object.freeze(["ink", "fade", "off"]);
+export const TRANSITION_MODES = Object.freeze(["burn", "ink", "fade", "off"]);
 
 const STYLE_ID = "folly-transition-style";
 const RING_CLASS = "folly-transition-ring";
@@ -135,7 +132,7 @@ const create_soft_painter = (canvas, view) => {
   };
 };
 
-export function create_page_transition({
+function create_page_transition({
   document: document_value = globalThis.document,
   mode = () => "ink",
   ring_ms = 1600,
@@ -605,3 +602,6 @@ export function create_page_transition({
   if (!visit.aborted) visit.addEventListener("abort", controller.dispose, { once: true });
   return controller;
 }
+
+const with_burn = (options) => page_transition(create_page_transition, colors_of, options);
+export { with_burn as create_page_transition };
