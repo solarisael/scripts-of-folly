@@ -81,8 +81,9 @@ export function instanced_plane(options, format, counts) {
         dispose() {
           try { drawable.dispose?.(); }
           finally {
-            this.map?.dispose();
+            const map = this.map;
             this.map = null;
+            map?.dispose();
           }
         },
       };

@@ -137,6 +137,16 @@ test("a WebGPU draw without dispose preserves the original compile failure", asy
   await expect(plane.build({}, { draw: () => drawable })).rejects.toBe(error);
 });
 
+test("a throwing texture release cannot strand the instance map", async () => {
+  const plane = instanced_plane({ shader, stride: 16, read: () => null },
+    () => "rgba8unorm", { uploads: 0 });
+  const state = await plane.build({}, { draw: () => ({ compile() {} }) });
+  state.map = { dispose() { throw new Error("release failed"); } };
+
+  expect(() => state.dispose()).toThrow("release failed");
+  expect(state.map).toBeNull();
+});
+
 test("instance storage doubles up to the device limit and releases even without draw disposal", async () => {
   const { gl } = fake_gl();
   gl.getParameter = () => 5;

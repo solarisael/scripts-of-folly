@@ -3,9 +3,14 @@ use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, LOG2_E};
 // Camera angles are already wrapped into [-pi, pi]. Fold to ±pi/4 so
 // the first omitted Taylor terms are below 2e-10 before rounding to f32.
 pub(crate) fn sin_cos(angle: f32) -> (f32, f32) {
+    if !angle.is_finite() {
+        return (f32::NAN, f32::NAN);
+    }
+
     let a = f64::from(angle);
-    let quadrant = ((a.abs() + FRAC_PI_4) / FRAC_PI_2) as u8;
-    let x = a.abs() - f64::from(quadrant) * FRAC_PI_2;
+    let turn = a.abs() % core::f64::consts::TAU;
+    let quadrant = ((turn + FRAC_PI_4) / FRAC_PI_2) as u8;
+    let x = turn - f64::from(quadrant) * FRAC_PI_2;
     let z = -x * x;
 
     let mut sin = 1.0;
@@ -17,10 +22,11 @@ pub(crate) fn sin_cos(angle: f32) -> (f32, f32) {
     }
     sin *= x;
 
-    let (s, c) = match quadrant {
+    let (s, c) = match quadrant & 3 {
         0 => (sin, cos),
         1 => (cos, -sin),
-        _ => (-sin, -cos),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
     };
     ((if a.is_sign_negative() { -s } else { s }) as f32, c as f32)
 }
@@ -46,19 +52,75 @@ pub(crate) fn decay(exponent: f64) -> f32 {
     (scale * polynomial) as f32
 }
 
-#[cfg(target_arch = "wasm32")]
 pub(crate) fn sqrt(x: f64) -> f64 {
-    // Stable no_std lacks f64::sqrt. The target's compiler builtin lowers
-    // to f64.sqrt without a host import. Its ABI accepts every f64.
-    unsafe extern "C" {
-        fn sqrt(value: f64) -> f64;
+    if x == 0.0 || x == f64::INFINITY || x.is_nan() {
+        return x;
     }
-    unsafe { sqrt(x) }
+    if x < 0.0 {
+        return f64::NAN;
+    }
+
+    // Normalize subnormals with an exact, even power of two.
+    let (normal, shift) = if x.is_subnormal() {
+        (x * (1_u64 << 54) as f64, 54)
+    } else {
+        (x, 0)
+    };
+    let bits = normal.to_bits();
+    let exponent = (bits >> 52) as i32 - 1023 - shift;
+    let unit = 1_u64 << 52;
+    let mantissa = (unit | (bits & (unit - 1))) << (exponent & 1);
+
+    // Newton iteration on [1, 4) avoids overflow and underflow.
+    let value = mantissa as f64 / unit as f64;
+    let mut root = 2.0;
+    for _ in 0..6 {
+        root = (root + value / root) * 0.5;
+    }
+
+    // The last Newton step may miss by one ulp. In significand units
+    // the midpoint squared is n² + n + 1/4, so a tie is impossible.
+    let square = u128::from(mantissa) << 52;
+    let mut n = (root * unit as f64) as u128;
+    if n * n > square {
+        n -= 1;
+    }
+    if square > n * n + n {
+        n += 1;
+    }
+
+    let biased = ((exponent >> 1) + 1023) as u64;
+    f64::from_bits((biased << 52) + (n as u64 - unit))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn sqrt(x: f64) -> f64 {
-    x.sqrt()
+#[test]
+fn roots_match_ieee_rounding_at_exponent_boundaries() {
+    for value in [f64::NAN, -1.0, f64::NEG_INFINITY] {
+        assert!(sqrt(value).is_nan());
+    }
+    for value in [0.0, -0.0, f64::INFINITY, f64::MAX, f64::from_bits(1)] {
+        assert_eq!(sqrt(value).to_bits(), value.sqrt().to_bits());
+    }
+    for exponent in 0..2047_u64 {
+        for fraction in [0, 1, 3, 1 << 51, 0xabcde12345678, (1 << 52) - 1] {
+            let value = f64::from_bits((exponent << 52) | fraction);
+            assert_eq!(sqrt(value).to_bits(), value.sqrt().to_bits(), "{value}");
+        }
+    }
+}
+
+#[test]
+fn trigonometry_rejects_nonfinite_angles_and_wraps_full_turns() {
+    for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let (s, c) = sin_cos(angle);
+        assert!(s.is_nan() && c.is_nan());
+    }
+    for i in -32..=32 {
+        let angle = i as f32 * core::f32::consts::FRAC_PI_4;
+        let (s, c) = sin_cos(angle);
+        assert!((s - angle.sin()).abs() <= f32::EPSILON);
+        assert!((c - angle.cos()).abs() <= f32::EPSILON);
+    }
 }
 
 #[test]

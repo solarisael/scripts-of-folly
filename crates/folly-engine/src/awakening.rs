@@ -130,7 +130,7 @@ impl State {
             return 0;
         };
         let distance_squared = if distance_squared.is_finite() && distance_squared >= 0.0 {
-            distance_squared
+            distance_squared + 0.0
         } else {
             f64::INFINITY
         };
@@ -141,6 +141,15 @@ impl State {
             order: self.pending.len() as u32,
         });
         id
+    }
+
+    fn compact_pending(&mut self) {
+        self.pending
+            .retain(|entry| self.clocks.index(entry.id).is_some());
+        // Future registrations use pending.len() as their tie breaker.
+        for (index, entry) in self.pending.iter_mut().enumerate() {
+            entry.order = index as u32;
+        }
     }
 
     // Freeze only the new cohort. Scroll arrivals never restart a live effect.
@@ -203,6 +212,8 @@ engine_api! {
             state.clocks.remove(index);
             if state.clocks.live.is_empty() {
                 state.pending.clear();
+            } else if state.pending.len() > 2 * state.clocks.live.len().max(64) {
+                state.compact_pending();
             }
         }
     }
@@ -265,6 +276,17 @@ mod tests {
     }
 
     #[test]
+    fn signed_zero_respects_registration_order() {
+        let mut e = DocumentEngine::new();
+        let first = e.awakening_enqueue(0.0, 1);
+        let second = e.awakening_enqueue(-0.0, 1);
+        e.awakening_sample(first, 0.0);
+        e.awakening_sample(second, 0.0);
+        assert!(e.awakening_sample(first, 20.0) > 0.0);
+        assert_eq!(e.awakening_sample(second, 20.0), 0.0);
+    }
+
+    #[test]
     fn invalid_distances_sort_after_every_finite_distance() {
         let mut e = DocumentEngine::new();
         let invalid = [-f64::NAN, f64::NEG_INFINITY, -1.0, f64::NAN, f64::INFINITY]
@@ -309,6 +331,7 @@ mod tests {
         for &id in &stale {
             e.awakening_dispose(id);
         }
+        assert!(e.awakening.pending.len() <= 128);
         let second = e.awakening_enqueue(1.0, 1);
         let third = e.awakening_enqueue(1.0, 1);
         for id in stale {
