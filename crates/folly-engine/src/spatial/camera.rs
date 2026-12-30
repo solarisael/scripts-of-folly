@@ -233,16 +233,19 @@ impl Camera {
         if !x.is_finite() || !y.is_finite() || !factor.is_finite() || factor <= 0.0 {
             return false;
         }
+        if factor == 1.0 {
+            return false;
+        }
 
         // Accumulate wheel deltas, but anchor the ray the user sees now,
         // even if the last event targeted a different pixel mid-flight.
         let zoom = (self.target.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let pose = self.pose;
 
-        if zoom == self.target.zoom {
-            return instant && self.snap();
+        if zoom == pose.zoom && zoom == self.target.zoom {
+            return false;
         }
 
-        let pose = self.pose;
         let [right, up, _] = pose.basis();
 
         let dx = x - self.width * 0.5;
@@ -533,6 +536,27 @@ mod tests {
     }
 
     #[test]
+    fn zoom_limit_reanchors_the_displayed_ray_before_settling() {
+        for instant in [false, true] {
+            let mut c = camera();
+            c.viewport(800.0, 600.0, 1.0);
+            c.zoom_at(100.0, 100.0, MAX_ZOOM, false);
+            c.step(16.0);
+            let [x, y, z] = *c.origin();
+            let point = [x + 300.0 / c.pose.zoom, y, z];
+
+            assert!(c.zoom_at(700.0, 300.0, 1.05, instant));
+            assert_eq!(c.awake(), !instant);
+            settle(&mut c);
+            assert_eq!(c.pose.zoom, MAX_ZOOM);
+            let [u, v, _, _] = c.project(point, 0.001).unwrap();
+            // A world-space f32 step near -300 spans 0.305 CSS px at MAX_ZOOM.
+            assert!((u - 700.0).abs() < 0.5);
+            close(v, 300.0);
+        }
+    }
+
+    #[test]
     fn pan_follows_orbited_screen_axes_and_accumulates_before_ticks() {
         let mut camera = camera();
         let center = [10.0, 20.0, 30.0];
@@ -592,6 +616,8 @@ mod tests {
         assert!(!a.zoom_at(0.0, 0.0, f32::INFINITY, true));
         assert!(!a.zoom_at(0.0, 0.0, -1.0, true));
         assert!(!a.zoom_at(0.0, 0.0, 1.0, false));
+        assert!(!a.zoom_at(700.0, 300.0, 1.0, true));
+        assert!(a.awake());
         assert!(!a.step(-1.0));
 
         a.step(80.0);

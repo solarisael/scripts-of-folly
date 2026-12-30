@@ -20,22 +20,25 @@ function pinch(canvas, atlas, point, other, dx, dy) {
 function glide(atlas, point, time) {
   // One target, not a second animation loop. The native time constant is
   // 100 ms. Fade stale samples and limit a fling to 300 CSS pixels.
-  const age = time - point.time;
+  const age = Math.max(0, time - point.time);
   const coast = Math.min(100 * (1 - age / 80), 300 / Math.hypot(point.vx, point.vy));
 
   if (coast > 0) drag(atlas, point.pan, point.vx * coast, point.vy * coast);
 }
 
-function wheel_factor(event, mode, height) {
-  const unit = mode === 1 ? 16 : 1;
-  const pixels = event.deltaY * (mode === 2 ? height : unit);
-  const delta = pixels * (event.ctrlKey ? 0.01 : 0.002);
-
-  return Math.exp(-Math.max(-0.5, Math.min(0.5, delta)));
+function capture(canvas, id) {
+  try {
+    canvas.setPointerCapture(id);
+    return true;
+  } catch (error) {
+    // A queued press may outlive its pointer or the connected canvas.
+    if (error.name === "NotFoundError" || error.name === "InvalidStateError") return false;
+    throw error;
+  }
 }
 
-export function attach_gestures(canvas, atlas, options, { signal, hover, select, reduced, settle }) {
-  const { deadzone = 5, padding = 0, inertia = true, bounds } = options;
+export function attach_gestures(canvas, atlas, options, { signal, view, hover, click, reduced, settle }) {
+  const { deadzone = 5, inertia = true, bounds } = options;
   let first, second, panning = false;
 
   function follow() {
@@ -53,15 +56,11 @@ export function attach_gestures(canvas, atlas, options, { signal, hover, select,
     const { button, pointerId, pointerType, clientX, clientY, timeStamp } = event;
     const touch = pointerType === "touch";
 
-    if (event.defaultPrevented || button > 2 || (first && (!touch || !first.touch || second))) return;
+    if (event.defaultPrevented || button < 0 || button > 2) return;
+    if (active(pointerId)) cancel(event);
 
-    try {
-      canvas.setPointerCapture(pointerId);
-    } catch (error) {
-      // The pointer can vanish before a queued down reaches the canvas.
-      if (error.name === "NotFoundError") return;
-      throw error;
-    }
+    if (first && (!touch || !first.touch || second)) return;
+    if (signal.aborted || !capture(canvas, pointerId)) return;
 
     event.preventDefault();
     hover.cancel();
@@ -71,15 +70,20 @@ export function attach_gestures(canvas, atlas, options, { signal, hover, select,
       pan: button !== 0 || event.shiftKey, click: button === 0, dragging: false,
     };
 
-    if (first) {
-      second = point;
-      first.paired = second.paired = true;
-      hover.clear();
-    } else {
+    // A finger can rejoin while a previous pinch is still springing back.
+    atlas.halt();
+
+    if (!first) {
       first = point;
-      atlas.halt();
       canvas.focus({ preventScroll: true });
+      return;
     }
+
+    second = point;
+    first.paired = second.paired = true;
+
+    panning = true;
+    hover.clear();
   }
 
   function update(point, event) {
@@ -121,7 +125,15 @@ export function attach_gestures(canvas, atlas, options, { signal, hover, select,
   function move(event) {
     const point = active(event.pointerId);
 
-    if (point) return update(point, event);
+    if (point) {
+      if (!point.touch) {
+        if (event.buttons === 0) return cancel(event);
+        // Chord changes are pointermoves, not additional down/up pairs.
+        if ((event.button ?? -1) !== -1) point.click = false;
+      }
+
+      return update(point, event);
+    }
     if (first || event.pointerType === "touch" || event.buttons) return;
 
     const rect = canvas.getBoundingClientRect();
@@ -151,9 +163,7 @@ export function attach_gestures(canvas, atlas, options, { signal, hover, select,
       return finish();
     }
 
-    if (!point.click) return;
-    const rect = canvas.getBoundingClientRect();
-    select(atlas.hit(event.clientX - rect.left, event.clientY - rect.top, padding), event);
+    if (point.click) click(event);
   }
 
   function cancel(event) {
@@ -169,32 +179,19 @@ export function attach_gestures(canvas, atlas, options, { signal, hover, select,
     hover.clear(signal.aborted);
   }
 
-  function wheel(event) {
-    // Some browsers expose different delta units if deltaY is read first.
-    const mode = event.deltaMode;
-    if (event.defaultPrevented || !event.deltaY) return;
-
-    event.preventDefault();
-    if (first) return;
-
-    const rect = canvas.getBoundingClientRect();
-    const factor = wheel_factor(event, mode, rect.height);
-
-    atlas.zoom_at(event.clientX - rect.left, event.clientY - rect.top, factor, reduced());
-    if (bounds) settle();
-  }
-
   canvas.addEventListener("pointerdown", down, { signal });
   canvas.addEventListener("pointermove", move, { signal });
   canvas.addEventListener("pointerup", up, { signal });
 
   canvas.addEventListener("pointercancel", cancel, { signal });
-  canvas.addEventListener("lostpointercapture", cancel, { signal });
+  // A detached capture target loses capture at the document instead.
+  canvas.ownerDocument.addEventListener("lostpointercapture", cancel, { capture: true, signal });
   canvas.addEventListener("pointerleave", () => hover.clear(), { signal });
 
   canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
-  canvas.addEventListener("wheel", wheel, { passive: false, signal });
 
-  canvas.ownerDocument.defaultView.addEventListener("blur", cancel, { signal });
+  view.addEventListener?.("blur", cancel, { signal });
   signal.addEventListener("abort", cancel, { once: true });
+
+  return () => Boolean(first);
 }

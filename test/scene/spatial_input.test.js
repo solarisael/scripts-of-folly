@@ -23,7 +23,7 @@ function surface() {
     clearTimeout(fn) { timers.delete(fn); },
   });
   const canvas = Object.assign(new EventTarget(), {
-    ownerDocument: { defaultView: view }, style: { touchAction: "pan-y" },
+    ownerDocument: Object.assign(new EventTarget(), { defaultView: view }), style: { touchAction: "pan-y" },
     hasAttribute: () => canvas.tabIndex !== undefined,
     removeAttribute() { delete canvas.tabIndex; },
     focus() { canvas.ownerDocument.activeElement = canvas; },
@@ -53,7 +53,8 @@ function scene(options, page = surface()) {
 
   function pointer(type, dx = 0, dy = 0, time = 0, props) {
     return send(canvas, `pointer${type}`, {
-      pointerId: 1, pointerType: "mouse", button: 0, clientX: 470 + dx, clientY: 335 + dy, ...props,
+      pointerId: 1, pointerType: "mouse", button: type === "move" ? -1 : 0,
+      clientX: 470 + dx, clientY: 335 + dy, ...props,
     }, time);
   }
 
@@ -140,7 +141,7 @@ test("same-timestamp flings have bounded travel and capture loss never adds mome
 
   pointer("down", 0, 0, 0, { button: 2 });
   pointer("move", 10, 10);
-  send(canvas, "lostpointercapture", { pointerId: 1 });
+  send(canvas.ownerDocument, "lostpointercapture", { pointerId: 1 });
   pointer("up", 100, 100);
   expect([...atlas.origin]).toEqual([-280, 370, 0]);
   expect(atlas.awake).toBe(false);
@@ -149,15 +150,111 @@ test("same-timestamp flings have bounded travel and capture loss never adds mome
 test("a vanished pointer does not take focus, interrupt a flight or leave a phantom drag", () => {
   const { atlas, canvas, pointer, captures } = scene();
   const capture = canvas.setPointerCapture;
-  canvas.setPointerCapture = () => { throw new DOMException("Pointer ended", "NotFoundError"); };
   atlas.pan(40, 0);
-  expect(pointer("down")).toBe(false);
-  expect(atlas.awake).toBe(true);
-  expect(canvas.ownerDocument.activeElement).toBeUndefined();
+  for (const reason of ["NotFoundError", "InvalidStateError"]) {
+    canvas.setPointerCapture = () => { throw new DOMException("Capture unavailable", reason); };
+    expect(pointer("down")).toBe(false);
+    expect(atlas.awake).toBe(true);
+    expect(canvas.ownerDocument.activeElement).toBeUndefined();
+  }
   canvas.setPointerCapture = capture;
   pointer("down");
   expect([...captures]).toEqual([1]);
   expect(atlas.awake).toBe(false);
+});
+
+test("missed release cannot turn bare hover or a reused pointer into a drag", () => {
+  const clicks = [];
+  const { pointer, atlas, captures } = scene({ on_select: id => clicks.push(id) });
+  atlas.node({ id: 7, x: 50, y: 0 });
+  const before = atlas.view_proj;
+  pointer("down");
+  pointer("move", 50, 0, 10, { buttons: 0 });
+  expect(captures.size).toBe(0);
+  expect(atlas.view_proj).toEqual(before);
+  pointer("up", 50);
+
+  pointer("down");
+  expect(pointer("down", 50)).toBe(true);
+  pointer("up", 50);
+  expect(clicks).toEqual([7]);
+  expect(atlas.view_proj).toEqual(before);
+  expect(atlas.awake).toBe(false);
+});
+
+test("chorded buttons and unsupported presses cannot masquerade as primary clicks", () => {
+  const clicks = [];
+  const { pointer, atlas, captures } = scene({ on_select: id => clicks.push(id) });
+  atlas.node({ id: 1, x: 0, y: 0 });
+  for (const button of [-1, 3]) {
+    expect(pointer("down", 0, 0, 0, { button })).toBe(false);
+    expect(captures.size).toBe(0);
+  }
+  for (const button of [1, 2]) {
+    const mask = button === 1 ? 4 : 2;
+    pointer("down");
+    pointer("move", 0, 0, 1, { button, buttons: mask | 1 });
+    pointer("move", 0, 0, 2, { button: 0, buttons: mask });
+    pointer("up", 0, 0, 3, { button });
+
+    pointer("down");
+    pointer("move", 0, 0, 4, { button, buttons: mask | 1 });
+    pointer("move", 0, 0, 5, { button, buttons: 1 });
+    pointer("up");
+
+    pointer("down");
+    pointer("up", 0, 0, 6, { button });
+  }
+  expect(clicks).toEqual([]);
+  expect(atlas.selected).toBe(0);
+  pointer("down");
+  pointer("move", 1, 0, 7, { buttons: 1 });
+  pointer("up");
+  expect(clicks).toEqual([1]);
+});
+
+test("a click resolves an owned hover before dwell, including a miss", () => {
+  const events = [];
+  const { pointer, atlas, timers, dwell } = scene({
+    on_hover: id => events.push(["hover", id]),
+    on_select: id => events.push(["click", id, atlas.hovered]),
+  });
+  atlas.node({ id: 1, x: 0, y: 0 });
+  atlas.node({ id: 2, x: 40, y: 0 });
+  pointer("move");
+  dwell();
+
+  for (const dx of [40, 80]) {
+    pointer("move", dx, 0, 60);
+    expect(timers.size).toBe(1);
+    pointer("down", dx, 0, 65);
+    pointer("up", dx, 0, 70);
+    expect(timers.size).toBe(0);
+    dwell();
+  }
+  expect(events).toEqual([
+    ["hover", 1], ["hover", 2], ["click", 2, 2], ["hover", 0], ["click", 0, 0],
+  ]);
+  expect([atlas.hovered, atlas.selected]).toEqual([0, 0]);
+});
+
+test("a release timestamp before the latest sample cannot amplify the fling", () => {
+  const { pointer, atlas } = scene();
+  pointer("down", 0, 0, 0, { shiftKey: true });
+  pointer("move", 20, 0, 20);
+  pointer("up", 20, 0, 10);
+  settle(atlas);
+  expect(atlas.origin[0]).toBe(-120);
+});
+
+test("a document without a browsing context still accepts and detaches controls", () => {
+  const page = surface();
+  page.canvas.ownerDocument.defaultView = null;
+  const { controls, key, atlas } = scene({ reduced_motion: true }, page);
+  expect(key("w")).toBe(true);
+  expect(atlas.origin[1]).toBe(40);
+  controls.dispose();
+  expect(key("w")).toBe(false);
 });
 
 test("hover dwell survives jitter, not replacement, scene changes, drag, or leave", () => {
@@ -273,7 +370,7 @@ test("lost capture, cancellation and window blur unwind both touches without sel
     touch("cancel", 3, 0);
     expect(captures.size).toBe(2);
     if (type === "blur") send(view, type);
-    else send(canvas, type, { pointerId: 2 });
+    else send(type === "lostpointercapture" ? canvas.ownerDocument : canvas, type, { pointerId: 2 });
     expect(captures.size).toBe(0);
     touch("up", 1, 0);
     expect(atlas.awake).toBe(false);
@@ -334,6 +431,30 @@ test("soft pan bounds spring home on release or cancellation and never clamp unr
   controls.dispose();
   settle(atlas);
   expect(atlas.origin[0]).toBe(100);
+});
+
+test("a returning second finger pans from the displayed spring position, not its target", () => {
+  const { atlas, touch } = scene({ bounds });
+  touch("down", 1, -100);
+  touch("down", 2, 100);
+  touch("move", 2, 300);
+  touch("up", 2, 300);
+  expect(atlas.awake).toBe(true);
+  atlas.step(16);
+  const x = atlas.origin[0];
+  expect(x).toBeLessThan(-14);
+
+  touch("down", 3, -98);
+  expect(atlas.awake).toBe(false);
+  expect(atlas.origin[0]).toBe(x);
+  // Same separation, midpoint moves -2px. At 2x this pans one world unit.
+  touch("move", 3, -102);
+  const excess = x + 1 + 10;
+  expect(atlas.origin[0]).toBeCloseTo(-10 + excess * 24 / (24 - excess));
+  touch("up", 3, -102);
+  touch("up", 1, -100);
+  settle(atlas);
+  expect(atlas.origin[0]).toBe(-10);
 });
 
 test("a bounded pinch springs back even when disposed with both fingers down", () => {

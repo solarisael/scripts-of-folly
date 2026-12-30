@@ -275,6 +275,26 @@ function precision() {
   atlas.edge({ id: high + 1, src: high + 4, dst: high + 5, weight: 4 });
 }
 
+// Isolate three strokes to the right of the field. The horizontal one
+// crosses the eye; the other two reach the right border in opposite orders.
+function spans(zoom, depth) {
+  const x = 4096;
+  const center = high + 6;
+
+  atlas.fly_to({ x, zoom, instant: true });
+  atlas.highlight();
+
+  atlas.node({ id: center, x, y: 0, radius: 0.00001 });
+  atlas.node({ id: center + 1, x: x + 100, y: 0, z: depth });
+
+  atlas.node({ id: center + 2, x: x + 1e6, y: 1e5 });
+  atlas.node({ id: center + 3, x: x + 1e7, y: -1e6 });
+
+  atlas.edge({ id: high + 2, src: center + 1, dst: center, weight: 10 });
+  atlas.edge({ id: high + 3, src: center + 2, dst: center, weight: 2 });
+  atlas.edge({ id: high + 4, src: center, dst: center + 3, weight: 2 });
+}
+
 function select() {
   const id = atlas.hit(608, 192);
   if (id !== high || atlas.hit(352, 192) !== high + 1) throw new Error("High-ID sights disagree with picking");
@@ -311,4 +331,8 @@ window.demo = {
   fly: () => atlas.fly_to({ x: 48, y: 64, z: 32, yaw: 0.18, pitch: -0.2, zoom: 1.1 }),
   pan: () => atlas.pan(48, 0),
   resize: () => atlas.viewport(800, 540),
+  span_10000: () => spans(10000, 1e5),
+  span_1000: () => spans(1000, 1e6),
+  span_100: () => spans(100, 1e7),
+  span_1: () => spans(1, 1e8),
 };

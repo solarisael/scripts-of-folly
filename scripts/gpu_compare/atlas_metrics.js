@@ -70,6 +70,22 @@ export function difference(a, b) {
   return { changed, visible, mean: round(sum / (3 * a.length / 4)) };
 }
 
+export function check_spans(image, name) {
+  const stroke = (x, y) => image[(y * 960 + x) * 4 + 2] > 45;
+
+  // Slopes ±0.1 reach the last column. A truncated chord still paints
+  // most of the line, but misses one of these two pixels.
+  for (const y of [272, 367]) assert(stroke(959, y), `${name}: truncated edge at y=${y}`);
+  assert(!stroke(959, 320), `${name}: unexpected horizontal extension`);
+
+  // A 10px round cap survives even when the visible segment is subpixel.
+  assert(stroke(480, 323), `${name}: near-plane cap lost`);
+
+  // At depth 1e5 the near plane cuts at 640 * 99 * 100 / 1e5 = 63.36px.
+  if (name === "span_10000") assert(stroke(543, 320), "Near-plane stroke cut short");
+  assert(!stroke(555, 320), `${name}: stroke crossed the near plane`);
+}
+
 // These probes use analytically known screen positions, not the engine's
 // projection or its hit results. The oblique stroke crosses the eye plane.
 export function precision(plain, selected) {

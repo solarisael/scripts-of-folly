@@ -132,7 +132,7 @@ stateDiagram-v2
     opening --> live : first picture presented
     opening --> waiting : no longer eligible
     live --> waiting : away for 450 ms or gate closed
-    opening --> native : failure
+    opening --> native : failure or stop
     live --> opening : device loss
     live --> native : failure or stop
     waiting --> native : stop

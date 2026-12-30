@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PNG } from "pngjs";
-import { difference, geometry, precision, round, timings, unchanged } from "./atlas_metrics.js";
+import { check_spans, difference, geometry, precision, round, timings, unchanged } from "./atlas_metrics.js";
 
 export const atlas_html = `<!doctype html>
 <html data-site-fps="display">
@@ -203,8 +203,13 @@ async function edits({ run, pose, transfer, shots, pixels }) {
   await pose("selected", shots.precision, 40);
   precision(shots.precision, shots.selected);
 
+  for (const name of ["span_10000", "span_1000", "span_100", "span_1"]) {
+    await transfer(name, 10011, 5005);
+    check_spans(shots[name], name);
+  }
+
   await run("restore");
-  await pose("field", shots.selected, 30000);
+  await pose("field", shots.span_1, 30000);
   assert(shots.field.equals(shots.edit), "Restoring the camera changed the edited scene");
 }
 

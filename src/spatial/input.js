@@ -49,7 +49,20 @@ function hover_state(view, atlas, { hover_ms = 50, padding = 0, on_hover }) {
     timer = view.setTimeout(dwell, hover_ms);
   }
 
-  return { move, cancel, clear };
+  function reconcile(id) {
+    // A click can beat the dwell timer. Never overwrite an external hover.
+    if (owned && owned === atlas.hovered && id !== owned) apply(id);
+  }
+
+  return { move, cancel, clear, reconcile };
+}
+
+function wheel_factor(event, mode, height) {
+  const unit = mode === 1 ? 16 : 1;
+  const pixels = event.deltaY * (mode === 2 ? height : unit);
+  const delta = pixels * (event.ctrlKey ? 0.01 : 0.002);
+
+  return Math.exp(-Math.max(-0.5, Math.min(0.5, delta)));
 }
 
 const motion_keys = new Map([
@@ -66,13 +79,13 @@ function owns_key(canvas, event) {
 }
 
 export function attach_atlas_controls(canvas, atlas, options = {}) {
-  const { on_select, on_reset, reduced_motion, bounds } = options;
+  const { on_select, on_reset, reduced_motion, bounds, padding = 0 } = options;
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, atlas.signal, options.signal].filter(Boolean));
 
   signal.throwIfAborted();
 
-  const view = canvas.ownerDocument.defaultView;
+  const view = canvas.ownerDocument.defaultView ?? globalThis;
   const motion = reduced_motion == null && view.matchMedia?.("(prefers-reduced-motion: reduce)");
   const reduced = () => reduced_motion ?? motion?.matches ?? false;
 
@@ -83,6 +96,31 @@ export function attach_atlas_controls(canvas, atlas, options = {}) {
   function select(id, event) {
     atlas.highlight(atlas.hovered, id);
     on_select?.(id, event);
+  }
+
+  function click(event) {
+    if ((event.button ?? 0) !== 0) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const id = atlas.hit(event.clientX - rect.left, event.clientY - rect.top, padding);
+
+    hover.reconcile(id);
+    if (!signal.aborted) select(id, event);
+  }
+
+  function wheel(event) {
+    // Some browsers expose different delta units if deltaY is read first.
+    const mode = event.deltaMode;
+    if (event.defaultPrevented || !event.deltaY) return;
+
+    event.preventDefault();
+    if (pointer_active()) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const factor = wheel_factor(event, mode, rect.height);
+
+    atlas.zoom_at(event.clientX - rect.left, event.clientY - rect.top, factor, reduced());
+    if (bounds) settle();
   }
 
   function settle() {
@@ -111,8 +149,10 @@ export function attach_atlas_controls(canvas, atlas, options = {}) {
   canvas.style.touchAction = "none";
   if (add_focus) canvas.tabIndex = 0;
 
-  attach_gestures(canvas, atlas, options, { signal, hover, select, reduced, settle });
+  const pointer_active = attach_gestures(canvas, atlas, options, { signal, view, hover, click, reduced, settle });
+  canvas.addEventListener("wheel", wheel, { passive: false, signal });
   canvas.addEventListener("keydown", keydown, { signal });
+
   if (motion) motion.addEventListener("change", () => {
     if (motion.matches) atlas.snap();
   }, { signal });

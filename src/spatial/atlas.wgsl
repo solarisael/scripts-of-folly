@@ -47,25 +47,39 @@ fn fade(z: f32) -> f32 {
   return t * t * (3.0 - 2.0 * t);
 }
 
-// Clip a segment in homogeneous space before dividing by w. A chord may
-// cross the entire view with both ends outside or one behind the eye.
-fn cut(t: vec2f, a: f32, b: f32) -> vec2f {
-  if (a < 0.0 && b < 0.0) { return vec2f(1.0, 0.0); }
-  if (a < 0.0) { return vec2f(max(t.x, a / (a - b)), t.y); }
-  if (b < 0.0) { return vec2f(t.x, min(t.y, a / (a - b))); }
-  return t;
+struct Segment {
+  a: vec4f,
+  b: vec4f,
 }
 
-fn segment(a: vec4f, b: vec4f, width: f32) -> vec2f {
+// Keep the inside endpoint exact. On long chords the intersection fraction
+// can round to 1 in f32, so measure it from the end nearer the cutting plane.
+fn cut(line: Segment, normal: vec4f) -> Segment {
+  let da = dot(line.a, normal);
+  let db = dot(line.b, normal);
+  if (da >= 0.0 && db >= 0.0) { return line; }
+  if (da < 0.0 && db < 0.0) { return Segment(); }
+
+  var point: vec4f;
+  if (abs(da) <= abs(db)) {
+    point = line.a + (line.b - line.a) * (da / (da - db));
+  } else {
+    point = line.b + (line.a - line.b) * (db / (db - da));
+  }
+  if (da < 0.0) { return Segment(point, line.b); }
+  return Segment(line.a, point);
+}
+
+// Clip in homogeneous space. The empty segment stays at w = 0 through
+// every remaining half-space and is rejected before perspective division.
+fn segment(a: vec4f, b: vec4f, width: f32) -> Segment {
   let margin = 1.0 + width / plane.viewport;
-  let u = a.w * margin;
-  let v = b.w * margin;
-  var t = cut(vec2f(0.0, 1.0), a.z, b.z);
-  t = cut(t, a.w - a.z, b.w - b.z);
-  t = cut(t, u.x + a.x, v.x + b.x);
-  t = cut(t, u.x - a.x, v.x - b.x);
-  t = cut(t, u.y + a.y, v.y + b.y);
-  return cut(t, u.y - a.y, v.y - b.y);
+  var line = cut(Segment(a, b), vec4f(0, 0, 1, 0));
+  line = cut(line, vec4f(0, 0, -1, 1));
+  line = cut(line, vec4f(1, 0, 0, margin.x));
+  line = cut(line, vec4f(-1, 0, 0, margin.x));
+  line = cut(line, vec4f(0, 1, 0, margin.y));
+  return cut(line, vec4f(0, -1, 0, margin.y));
 }
 
 // Keep ordinary stars in stable ID order. Move the two focused records
@@ -96,15 +110,10 @@ fn node_index(i: u32) -> u32 {
     let dst = texel(instance * 2u + 1u);
     let alpha = min(fade(src.z), fade(dst.z));
     if (alpha == 0.0) { return out; }
-    let a = clip_point(src.xyz);
-    let b = clip_point(dst.xyz);
-    let t = segment(a, b, src.w);
-    if (t.x > t.y) { return out; }
-    let p = mix(a, b, t.x);
-    let q = mix(a, b, t.y);
-    if (min(p.w, q.w) <= 0.0) { return out; }
-    let start = screen(p);
-    let finish = screen(q);
+    let line = segment(clip_point(src.xyz), clip_point(dst.xyz), src.w);
+    if (min(line.a.w, line.b.w) <= 0.0) { return out; }
+    let start = screen(line.a);
+    let finish = screen(line.b);
     let delta = finish - start;
     let span = length(delta);
     // A projected segment can collapse to a point. Keep its round cap.

@@ -146,6 +146,40 @@ test("camera, slice and focus preserve both world planes through every animation
   world.dispose();
 });
 
+test("instant flags use JS truthiness and a unit zoom cannot finish another camera command", () => {
+  const world = create_spatial(viewport);
+  world.fly_to({ x: 12, instant: "now" });
+  expect(world.origin[0]).toBe(12);
+  world.zoom_at(500, 300, 2, {});
+  expect(world.awake).toBe(false);
+  expect(world.origin[0]).toBe(62);
+
+  for (const begin of [() => world.pan(20, 5), () => world.orbit(0.2, 0.1), () => world.fly_to({ zoom: 3 })]) {
+    begin();
+    world.step(20);
+    const origin = world.origin, matrix = world.view_proj;
+    expect(world.zoom_at(700, 300, 1, true)).toBe(false);
+    expect(world.awake).toBe(true);
+    expect(world.origin).toEqual(origin);
+    expect(world.view_proj).toEqual(matrix);
+    world.snap();
+  }
+  world.dispose();
+});
+
+test("instant zoom at a pending limit pins the new cursor, not the previous wheel anchor", () => {
+  const world = create_spatial(viewport);
+  world.zoom_at(100, 100, 10000);
+  world.step(16);
+  const [x, y] = world.origin;
+  world.node({ id: 1, x: x + world.view_proj[15] / 2, y, radius: 0.001 });
+  expect(world.hit(700, 300)).toBe(1);
+  expect(world.zoom_at(700, 300, 1.05, true)).toBe(true);
+  expect(world.hit(700, 300)).toBe(1);
+  expect(world.awake).toBe(false);
+  world.dispose();
+});
+
 test("soft limits scale with zoom, spring back and stop at the displayed pose on interruption", () => {
   const world = create_spatial(viewport);
   const bounds = { min: [-10, -10, -10], max: [10, 10, 10] };

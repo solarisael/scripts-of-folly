@@ -31,12 +31,14 @@ function geometry(api, h, change) {
 function camera(api, h, change) {
   return {
     fly_to({ x = 0, y = 0, z = 0, zoom = 1, yaw = 0, pitch = 0, instant = false } = {}) {
-      return change(api.spatial_fly_to(h, x, y, z, zoom, yaw, pitch, instant));
+      return change(api.spatial_fly_to(h, x, y, z, zoom, yaw, pitch, Boolean(instant)));
     },
     pan(dx, dy) { return change(api.spatial_pan(h, dx, dy)); },
     orbit(yaw, pitch) { return change(api.spatial_orbit(h, yaw, pitch)); },
     zoom(factor) { return change(api.spatial_zoom(h, factor)); },
-    zoom_at(x, y, factor, instant = false) { return change(api.spatial_zoom_at(h, x, y, factor, instant)); },
+    zoom_at(x, y, factor, instant = false) {
+      return change(api.spatial_zoom_at(h, x, y, factor, Boolean(instant)));
+    },
     snap() { return change(api.spatial_snap(h)); },
     halt() { return change(api.spatial_halt(h)); },
     constrain({ min, max }, softness = 0) {
