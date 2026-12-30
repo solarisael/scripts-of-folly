@@ -73,11 +73,14 @@ function webgpu(probe, sample) {
     observe_window(sample, data, offset, size);
   });
 
-  watch(queue, "writeTexture", (_, [destination, , , size]) => {
+  function write(destination, size) {
     probe.upload();
     if (destination.texture.format === "rgba32float")
       probe.transfer(size.width ?? size[0], size.height ?? size[1] ?? 1);
-  });
+  }
+
+  watch(queue, "writeTexture", (_, [destination, , , size]) => write(destination, size));
+  watch(GPUCommandEncoder.prototype, "copyBufferToTexture", (_, [, destination, size]) => write(destination, size));
 }
 
 function webgl2(probe, sample) {
@@ -96,7 +99,13 @@ function webgl2(probe, sample) {
   });
 
   for (const method of ["drawArrays", "drawElements", "drawElementsInstanced"]) watch(gl, method, probe.submit);
-  for (const method of ["texImage2D", "bufferData"]) watch(gl, method, probe.upload);
+  watch(gl, "bufferData", probe.upload);
+
+  watch(gl, "texImage2D", (context, [, , , width, height, , , type, data]) => {
+    probe.upload();
+    if (type === context.FLOAT && data !== null) probe.transfer(width, height);
+  });
+
   watch(gl, "bufferSubData", (context, [target, , bytes, offset, size]) => {
     probe.upload();
     if (target === context.UNIFORM_BUFFER) observe_window(sample, bytes, offset, size);
@@ -108,8 +117,8 @@ function webgl2(probe, sample) {
   });
 }
 
-// Sharing stays mandatory for --atlas. Only an explicitly triggered and
-// observed loss in --zones authorizes a different physical device.
+// Only an explicitly triggered and observed loss authorizes a different
+// physical device. The atlas and plaque must still share its replacement.
 function physical_device(backend) {
   const lost = new WeakSet(), destroyed = new WeakSet();
   let device;
@@ -180,7 +189,7 @@ export function observe(backend, open_gpu, sample) {
   const live = new Map(), leases = new Set();
 
   const calls = { submits: 0, uploads: 0, bytes: 0, transfers: 0, frames: 0 };
-  const cpu_ms = [], draws = [];
+  const cpu_ms = [], submitted = [], draws = [];
 
   const device = physical_device(backend);
   let adapter, awake, stale_leases, stale_resources;
@@ -233,7 +242,10 @@ export function observe(backend, open_gpu, sample) {
       const start = performance.now();
       const result = frame(...args);
 
-      cpu_ms.push(performance.now() - start);
+      const end = performance.now();
+
+      submitted.push(end);
+      cpu_ms.push(end - start);
       calls.frames++;
 
       if (awake !== undefined) {
@@ -248,7 +260,7 @@ export function observe(backend, open_gpu, sample) {
   }
 
   return {
-    open, lose, calls, draws, cpu_ms,
+    open, lose, calls, draws, cpu_ms, submitted,
     snapshot: () => ({
       adapter, ...pending(), leases: leases.size, resources: [...live.values()],
       stale_leases: stale_leases?.size ?? 0, stale_resources: stale_resources?.size ?? 0,

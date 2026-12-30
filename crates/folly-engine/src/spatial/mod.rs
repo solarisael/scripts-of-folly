@@ -77,13 +77,14 @@ struct World {
     index_dirty: bool,
     // [edge, source, destination] slots in draw order, cached across frames.
     endpoints: Vec<[usize; 3]>,
-    projected: Vec<packing::Projection>,
-    order: Vec<(u64, usize)>,
+    // (ID, dense slot) for each visible node in the published buffers.
+    order: Vec<(u32, usize)>,
+    order_dirty: bool,
     packed_nodes: Vec<f32>,
     packed_edges: Vec<f32>,
     edge_floats: usize,
-    dirty: bool,
-    generation: u32,
+    data_dirty: bool,
+    data_generation: u32,
 }
 
 impl World {
@@ -102,13 +103,13 @@ impl World {
             index: Index::new(),
             index_dirty: false,
             endpoints: Vec::new(),
-            projected: Vec::new(),
             order: Vec::new(),
+            order_dirty: false,
             packed_nodes: Vec::new(),
             packed_edges: Vec::new(),
             edge_floats: 0,
-            dirty: true,
-            generation: 0,
+            data_dirty: true,
+            data_generation: 0,
         }
     }
 
@@ -165,13 +166,7 @@ impl State {
     }
 
     fn camera(&mut self, h: u32, edit: impl FnOnce(&mut Camera) -> bool) -> bool {
-        let Some(world) = self.get_mut(h) else {
-            return false;
-        };
-
-        let changed = edit(&mut world.camera);
-        world.dirty |= changed;
-        changed
+        self.get_mut(h).is_some_and(|w| edit(&mut w.camera))
     }
 }
 
@@ -216,6 +211,18 @@ engine_api! {
     fn spatial_highlight(&mut self, h: u32, hover: u32, selected: u32) -> bool {
         self.spatial.get_mut(h).is_some_and(|w| w.highlight(hover, selected))
     }
+    fn spatial_hovered(&mut self, h: u32) -> u32 {
+        self.spatial.get(h).map_or(0, |w| w.hover)
+    }
+    fn spatial_selected(&mut self, h: u32) -> u32 {
+        self.spatial.get(h).map_or(0, |w| w.selected)
+    }
+    fn spatial_hover_slot(&mut self, h: u32) -> u32 {
+        self.spatial.get(h).map_or(0, |w| w.packed_slot(w.hover))
+    }
+    fn spatial_selected_slot(&mut self, h: u32) -> u32 {
+        self.spatial.get(h).map_or(0, |w| w.packed_slot(w.selected))
+    }
     fn spatial_viewport(&mut self, h: u32, width: f32, height: f32, dpr: f32) -> bool {
         self.spatial.camera(h, |c| c.viewport(width, height, dpr))
     }
@@ -231,6 +238,18 @@ engine_api! {
     }
     fn spatial_zoom(&mut self, h: u32, factor: f32) -> bool {
         self.spatial.camera(h, |c| c.zoom(factor))
+    }
+    fn spatial_zoom_at(&mut self, h: u32, x: f32, y: f32, factor: f32, instant: bool) -> bool {
+        self.spatial.camera(h, |c| c.zoom_at(x, y, factor, instant))
+    }
+    fn spatial_halt(&mut self, h: u32) -> bool {
+        self.spatial.camera(h, Camera::halt)
+    }
+    fn spatial_constrain(&mut self, h: u32, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, softness: f32) -> bool {
+        self.spatial.camera(h, |c| c.constrain([x0, y0, z0], [x1, y1, z1], softness))
+    }
+    fn spatial_snap(&mut self, h: u32) -> bool {
+        self.spatial.camera(h, |c| c.snap())
     }
     fn spatial_slice(&mut self, h: u32, min: f32, max: f32, feather: f32) -> bool {
         self.spatial.camera(h, |c| c.slice(min, max, feather))
@@ -258,7 +277,7 @@ engine_api! {
         self.spatial.get_mut(h).map_or(0, World::pack)
     }
     fn spatial_generation(&mut self, h: u32) -> u32 {
-        self.spatial.get(h).map_or(0, |w| w.generation)
+        self.spatial.get(h).filter(|w| !w.data_dirty).map_or(0, |w| w.data_generation)
     }
     fn spatial_nodes_ptr(&mut self, h: u32) -> usize {
         self.spatial.get(h).filter(|w| !w.order.is_empty()).map_or(0, |w| w.packed_nodes.as_ptr() as usize)
@@ -277,5 +296,8 @@ engine_api! {
     }
     fn spatial_origin_ptr(&mut self, h: u32) -> usize {
         self.spatial.get(h).map_or(0, |w| w.camera.origin().as_ptr() as usize)
+    }
+    fn spatial_slice_ptr(&mut self, h: u32) -> usize {
+        self.spatial.get(h).map_or(0, |w| w.camera.slice_params().as_ptr() as usize)
     }
 }

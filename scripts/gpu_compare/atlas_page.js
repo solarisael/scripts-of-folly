@@ -2,7 +2,8 @@ import "__REPO__/src/window/styles.css";
 import "__REPO__/src/playbooks/plaque/styles.css";
 import { open_gpu } from "__REPO__/src/gpu/open_gpu.js";
 import { gpu_lifecycle } from "__REPO__/src/gpu/runtime.js";
-import { create_atlas, SPATIAL_LOD } from "__REPO__/src/spatial/index.js";
+import { attach_atlas_controls, create_atlas, SPATIAL_LOD } from "__REPO__/src/spatial/index.js";
+import { pending_work } from "__REPO__/scripts/gpu_compare/zones_dom.js";
 import { open_window } from "__REPO__/src/window/index.js";
 import { plaque } from "__REPO__/src/playbooks/plaque/index.js";
 import { observe } from "./atlas_probe.js";
@@ -16,10 +17,12 @@ const anchor = 5051;
 const request = requestAnimationFrame.bind(window);
 const frame = () => new Promise(request);
 const samples = [], uploads = [], dates = [];
+const pending = pending_work();
 const probe = observe(backend, open_gpu, sample);
 const route = gpu_lifecycle(document);
 const options = { backend, open_gpu: probe.open };
-let atlas, host, painting, hit, native;
+let atlas, host, painting, hit, hover, native;
+let checked = 0;
 let first, middle, last;
 
 // Near and far move in opposite directions on orbit. Leave a channel at
@@ -89,11 +92,9 @@ function bloom() {
   return { samples, stone, letters, early, late };
 }
 
-function inspect(event) {
-  hit = atlas.hit(event.offsetX, event.offsetY);
+function inspect(id) {
+  hit = id;
   if (!hit || painting) return;
-
-  atlas.highlight(0, hit);
   host = document.createElement("article");
 
   host.className = "sol__block_fx_plaque";
@@ -106,41 +107,17 @@ function inspect(event) {
 }
 
 function controls() {
-  const listener = { signal: route.signalFor() };
-  let moved, x, y;
+  const signal = route.signalFor();
 
-  canvas.addEventListener("pointerdown", (event) => {
-    moved = false;
-    x = event.clientX;
-    y = event.clientY;
-
-    canvas.setPointerCapture(event.pointerId);
-  }, listener);
-
-  canvas.addEventListener("pointermove", (event) => {
-    if (!canvas.hasPointerCapture(event.pointerId)) return;
-
-    const dx = event.clientX - x, dy = event.clientY - y;
-    if (!dx && !dy) return;
-
-    moved = true;
-    x += dx;
-    y += dy;
-
-    if (event.shiftKey) atlas.pan(dx, dy);
-    else atlas.orbit(dx / 400, dy / 400);
-  }, listener);
-
-  canvas.addEventListener("click", (event) => { if (!moved) inspect(event); }, listener);
-  canvas.addEventListener("wheel", (event) => {
-    event.preventDefault();
-    atlas.zoom(Math.exp(-event.deltaY / 1000));
-  }, { ...listener, passive: false });
+  // Release speed depends on CDP delivery. Keep the final pose reproducible.
+  attach_atlas_controls(canvas, atlas, {
+    signal, inertia: false, hover_ms: 0, on_select: inspect, on_hover: (id) => { hover = id; },
+  });
 
   document.querySelector("#depth").addEventListener("input", (event) => {
     if (event.target.valueAsNumber) atlas.slice(40, 80);
-    else atlas.slice(0, 0);
-  }, listener);
+    else atlas.slice();
+  }, { signal });
 }
 
 async function start() {
@@ -154,13 +131,13 @@ async function start() {
 
   populate();
   controls();
-  await atlas.render();
 }
 
 function status() {
   return {
-    ...probe.snapshot(), hit, native, state: painting?.state,
+    ...probe.snapshot(), ...pending(), hit, hover, native, state: painting?.state, stats: atlas?.stats,
     disposed: atlas?.disposed, canvases: document.querySelectorAll("canvas").length,
+    controls_restored: !canvas.hasAttribute("tabindex") && !canvas.style.touchAction,
     awake: samples.at(-1), samples: samples.length,
   };
 }
@@ -178,16 +155,29 @@ async function settle(test, label) {
 }
 
 async function idle() {
-  const before = probe.snapshot();
+  const before = status();
   for (let i = 0; i < 30; i++) await frame();
 
-  return { before, after: probe.snapshot() };
+  return { before, after: status() };
 }
 
 async function picture() {
-  await settle(() => !atlas.awake, "atlas");
+  await settle(() => !atlas.awake && atlas.stats.frames === dates.length, "atlas");
+
+  // Check every intermediate submission, not just the settled draw pair.
+  const { draws } = probe;
+  const { nodes, edges, frames } = atlas.stats;
+
+  if (draws.length !== frames * 2) throw new Error(`${draws.length} atlas draws in ${frames} frames`);
+
+  for (; checked < draws.length; checked++) {
+    const expected = checked % 2 ? nodes : edges;
+    if (draws[checked] !== expected)
+      throw new Error(`Draw ${checked} had ${draws[checked]} instances, expected ${expected}`);
+  }
+
   return {
-    ...status(), backend: atlas.backend, stats: atlas.stats, planes: uploads, draws: probe.draws,
+    ...status(), backend: atlas.backend, planes: uploads,
     close: atlas.lod === SPATIAL_LOD.MICRO,
     center: atlas.hit(width / 2, height / 2),
     shifted: atlas.hit(width / 2 + 48, height / 2),
@@ -219,14 +209,76 @@ function hits() {
   return { found, runs, hit_ms, intersections, ray_ms: (performance.now() - ray_start) / runs };
 }
 
-function begin() {
-  dates.length = probe.cpu_ms.length = 0;
-  return { ...probe.calls, stats: atlas.stats };
+// Retarget before damping comes to rest. Sample the compositor's own draws
+// during the sweep, not the long settling tail, screenshots or CDP round trips.
+async function sustain() {
+  const start = dates.length, draws = probe.draws.length;
+  const { frames, submits } = probe.calls;
+
+  for (let i = 0; i < 10; i++) {
+    atlas.orbit(0.028, 0.004);
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+
+  return {
+    dates: dates.slice(start), submitted: probe.submitted.slice(frames), cpu: probe.cpu_ms.slice(frames),
+    frames: probe.calls.frames - frames, submits: probe.calls.submits - submits, draws: probe.draws.length - draws,
+  };
 }
 
-async function finish() {
-  const result = await picture();
-  return { ...result, dates, cpu: probe.cpu_ms };
+function restore() {
+  atlas.viewport(width, height);
+  atlas.fly_to({ instant: true });
+  atlas.highlight();
+}
+
+function edit() {
+  atlas.node({ id: 1, x: -150, y: -260, radius: 8, color: 0x61d7ffff });
+  atlas.edge({ id: 1, src: 1, dst: 2, weight: 7 });
+}
+
+async function lose() {
+  const uploads = atlas.stats.uploads;
+  await probe.lose();
+
+  await settle(() => {
+    const state = probe.snapshot();
+
+    return atlas.stats.uploads > uploads && !state.stale_resources && !state.stale_leases && state.leases === 1;
+  }, "atlas recovery");
+}
+
+// Multiples of 64 are representable here. One decoy shares the low 16 bits;
+// the other becomes indistinguishable if IDs pass through a numeric f32.
+const high = 0xf0004e20;
+function precision() {
+  const base = 1e9 - 1024;
+
+  atlas.fly_to({ x: base, y: base, z: base, instant: true });
+  atlas.highlight();
+
+  function node(id, x, y, z, radius = 2) {
+    atlas.node({ id, x: base + x, y: base + y, z: base + z, radius, color: 0x80ff60ff });
+  }
+
+  node(high, 128, 128, 0, 12);
+  node(high + 1, -128, 128, 0, 12);
+  node(high & 0xffff, 0, 128, 0, 12);
+
+  node(high + 2, -1024, 0, 0);
+  node(high + 3, 1024, 0, 0);
+
+  node(high + 4, 0, 0, 768);
+  node(high + 5, 128, -128, 0);
+
+  atlas.edge({ id: high, src: high + 2, dst: high + 3, weight: 6 });
+  atlas.edge({ id: high + 1, src: high + 4, dst: high + 5, weight: 4 });
+}
+
+function select() {
+  const id = atlas.hit(608, 192);
+  if (id !== high || atlas.hit(352, 192) !== high + 1) throw new Error("High-ID sights disagree with picking");
+  atlas.highlight(0, id);
 }
 
 async function opened() {
@@ -254,4 +306,9 @@ async function stop() {
   return status();
 }
 
-window.demo = { start, status, picture, hits, begin, finish, idle, opened, swap, stop };
+window.demo = {
+  start, status, picture, hits, sustain, restore, edit, lose, precision, select, idle, opened, swap, stop,
+  fly: () => atlas.fly_to({ x: 48, y: 64, z: 32, yaw: 0.18, pitch: -0.2, zoom: 1.1 }),
+  pan: () => atlas.pan(48, 0),
+  resize: () => atlas.viewport(800, 540),
+};

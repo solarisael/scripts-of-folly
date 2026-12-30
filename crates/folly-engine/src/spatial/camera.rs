@@ -2,6 +2,9 @@ use super::{LIMIT, SPATIAL_LOD_MACRO, SPATIAL_LOD_MESO, SPATIAL_LOD_MICRO};
 use crate::math::{decay, sin_cos};
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
 
+const MIN_ZOOM: f32 = 0.0001;
+const MAX_ZOOM: f32 = 10000.0;
+
 #[derive(Clone, Copy, PartialEq)]
 struct Pose {
     center: [f32; 3],
@@ -70,29 +73,37 @@ impl Pose {
     }
 
     fn damp(self, target: Self, remaining: f32) -> Self {
-        let approach = |from: f32, to: f32, epsilon: f32| {
-            let error = (from - to) * remaining;
+        // Center must travel in proportion to eye distance (1 / zoom), not
+        // zoom. Blend zoom and zoom * center together before dividing.
+        let from = f64::from(self.zoom) * f64::from(remaining);
+        let to = f64::from(target.zoom) * (1.0 - f64::from(remaining));
+        let scale = from + to;
 
-            if error.abs() <= epsilon {
-                to
-            } else {
-                to + error
-            }
-        };
-        let yaw_error = wrap(self.yaw - target.yaw) * remaining;
+        let mut pose = target;
+        let zoom = scale as f32;
+        let center = core::array::from_fn(|i| {
+            ((from * f64::from(self.center[i]) + to * f64::from(target.center[i])) / scale) as f32
+        });
 
-        Self {
-            center: core::array::from_fn(|i| {
-                approach(self.center[i], target.center[i], 0.001 / target.zoom)
-            }),
-            zoom: approach(self.zoom, target.zoom, 0.00001 * target.zoom),
-            yaw: if yaw_error.abs() <= 0.00001 {
-                target.yaw
-            } else {
-                wrap(target.yaw + yaw_error)
-            },
-            pitch: approach(self.pitch, target.pitch, 0.00001),
+        // Snapping one component early would move the cursor ray.
+        if (zoom - target.zoom).abs() > 0.00001 * target.zoom
+            || (0..3).any(|i| (center[i] - target.center[i]).abs() > 0.001 / target.zoom)
+        {
+            pose.zoom = zoom;
+            pose.center = center;
         }
+
+        let yaw_error = wrap(self.yaw - target.yaw) * remaining;
+        let pitch_error = (self.pitch - target.pitch) * remaining;
+
+        if yaw_error.abs() > 0.00001 {
+            pose.yaw = wrap(target.yaw + yaw_error);
+        }
+        if pitch_error.abs() > 0.00001 {
+            pose.pitch += pitch_error;
+        }
+
+        pose
     }
 }
 
@@ -136,6 +147,7 @@ impl Camera {
         if !size.contains(&width) || !size.contains(&height) || !dpr.is_finite() || dpr <= 0.0 {
             return false;
         }
+
         if self.width == width && self.height == height && self.dpr == dpr {
             return false;
         }
@@ -145,6 +157,7 @@ impl Camera {
             self.height = height;
             self.view_proj = self.pose.matrix(width, height);
         }
+
         self.dpr = dpr;
         true
     }
@@ -168,7 +181,7 @@ impl Camera {
 
         let target = Pose {
             center,
-            zoom: zoom.clamp(0.0001, 10000.0),
+            zoom: zoom.clamp(MIN_ZOOM, MAX_ZOOM),
             yaw: wrap(yaw),
             pitch: pitch.clamp(-FRAC_PI_2, FRAC_PI_2),
         };
@@ -182,9 +195,9 @@ impl Camera {
         self.elapsed_ms = 0.0;
 
         if instant {
-            self.pose = target;
-            self.view_proj = target.matrix(self.width, self.height);
+            self.snap();
         }
+
         true
     }
 
@@ -216,17 +229,82 @@ impl Camera {
         self.fly_to(pose.center, pose.zoom * factor, pose.yaw, pose.pitch, false)
     }
 
+    pub(super) fn zoom_at(&mut self, x: f32, y: f32, factor: f32, instant: bool) -> bool {
+        if !x.is_finite() || !y.is_finite() || !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+
+        // Accumulate wheel deltas, but anchor the ray the user sees now,
+        // even if the last event targeted a different pixel mid-flight.
+        let zoom = (self.target.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+
+        if zoom == self.target.zoom {
+            return instant && self.snap();
+        }
+
+        let pose = self.pose;
+        let [right, up, _] = pose.basis();
+
+        let dx = x - self.width * 0.5;
+        let dy = self.height * 0.5 - y;
+        let delta = pose.zoom.recip() - zoom.recip();
+
+        // Move the eye along the pointer ray to pin every depth.
+        let center =
+            core::array::from_fn(|i| pose.center[i] + (dx * right[i] + dy * up[i]) * delta);
+
+        self.fly_to(center, zoom, pose.yaw, pose.pitch, instant)
+    }
+
+    pub(super) fn halt(&mut self) -> bool {
+        let moving = self.awake();
+        self.target = self.pose;
+        moving
+    }
+
+    pub(super) fn constrain(&mut self, min: [f32; 3], max: [f32; 3], softness: f32) -> bool {
+        if !(0.0..=LIMIT).contains(&softness)
+            || !(0..3).all(|i| -LIMIT <= min[i] && min[i] <= max[i] && max[i] <= LIMIT)
+        {
+            return false;
+        }
+
+        let pose = self.target;
+        let reach = softness / pose.zoom;
+        let center = core::array::from_fn(|i| {
+            // Bounds were checked above. A dynamic clamp pulls float-to-text
+            // formatting into the inline WASM for its panic message.
+            let bound = pose.center[i].max(min[i]).min(max[i]);
+            let excess = pose.center[i] - bound;
+
+            if excess == 0.0 || reach == 0.0 {
+                bound
+            } else {
+                bound + excess * (reach / (reach + excess.abs()))
+            }
+        });
+
+        self.fly_to(center, pose.zoom, pose.yaw, pose.pitch, false)
+    }
+
+    pub(super) fn snap(&mut self) -> bool {
+        self.set_pose(self.target)
+    }
+
     pub(super) fn step(&mut self, dt_ms: f64) -> bool {
         if !self.awake() || dt_ms <= 0.0 || !dt_ms.is_finite() {
             return false;
         }
 
-        // Interpolate from a fixed pose, not from the last rounded f32 result:
-        // high refresh rates and large coordinates must not prevent settling.
         self.elapsed_ms += dt_ms;
         let remaining = decay(-self.elapsed_ms / 100.0);
-        let pose = self.start.damp(self.target, remaining);
 
+        // Interpolate from a fixed pose, not from the last rounded f32 result:
+        // high refresh rates and large coordinates must not prevent settling.
+        self.set_pose(self.start.damp(self.target, remaining))
+    }
+
+    fn set_pose(&mut self, pose: Pose) -> bool {
         if pose == self.pose {
             return false;
         }
@@ -268,6 +346,11 @@ impl Camera {
         true
     }
 
+    pub(super) fn slice_params(&self) -> &[f32; 3] {
+        static FULL: [f32; 3] = [-LIMIT, LIMIT, 0.0];
+        self.slice.as_ref().unwrap_or(&FULL)
+    }
+
     pub(super) fn alpha(&self, z: f32) -> f32 {
         let Some([min, max, feather]) = self.slice else {
             return 1.0;
@@ -290,6 +373,7 @@ impl Camera {
         let Some([min, max, feather]) = self.slice else {
             return true;
         };
+
         let outside = (min - hi).max(lo - max);
         outside <= 0.0 || outside < feather
     }
@@ -333,56 +417,6 @@ impl Camera {
         }
 
         Some([x, y, r, z / w])
-    }
-
-    pub(super) fn project_edge(
-        &self,
-        src: [f32; 3],
-        dst: [f32; 3],
-        width: f32,
-    ) -> Option<[f32; 4]> {
-        // Clip before dividing by w: both endpoints may be offscreen, or one
-        // behind the eye. Expand the side planes by half the CSS stroke width.
-        let a = self.clip(src);
-        let b = self.clip(dst);
-        let planes = |[x, y, z, w]: [f32; 4]| {
-            let h = w * (1.0 + width / self.width);
-            let v = w * (1.0 + width / self.height);
-            [z, w - z, h + x, h - x, v + y, v - y]
-        };
-
-        let mut lo = 0.0_f64;
-        let mut hi = 1.0_f64;
-        for (p, q) in planes(a).into_iter().zip(planes(b)) {
-            if p < 0.0 && q < 0.0 {
-                return None;
-            }
-            if p < 0.0 || q < 0.0 {
-                let t = p as f64 / (p as f64 - q as f64);
-
-                if p < 0.0 {
-                    lo = lo.max(t);
-                } else {
-                    hi = hi.min(t);
-                }
-                if lo > hi {
-                    return None;
-                }
-            }
-        }
-
-        let point =
-            |t: f64| core::array::from_fn(|i| ((1.0 - t) * a[i] as f64 + t * b[i] as f64) as f32);
-        let start = if lo == 0.0 { a } else { point(lo) };
-        let end = if hi == 1.0 { b } else { point(hi) };
-
-        if start[3] <= 0.0 || end[3] <= 0.0 {
-            return None;
-        }
-
-        let [x1, y1] = self.screen(start);
-        let [x2, y2] = self.screen(end);
-        Some([x1, y1, x2, y2])
     }
 }
 
@@ -433,28 +467,69 @@ mod tests {
     }
 
     #[test]
-    fn edge_clip_keeps_crossings_and_stroke_but_rejects_misses() {
-        let camera = camera();
-        let crossing = camera
-            .project_edge([-800.0, 0.0, 0.0], [800.0, 0.0, 0.0], 4.0)
-            .unwrap();
-        close(crossing[0], -2.0);
-        close(crossing[2], 802.0);
-        let behind = camera
-            .project_edge([0.0, 0.0, 500.0], [50.0, 0.0, 0.0], 2.0)
-            .unwrap();
-        close(behind[0], 801.0);
-        close(behind[2], 450.0);
-        assert!(
-            camera
-                .project_edge([-1000.0, 0.0, 0.0], [0.0, 900.0, 0.0], 2.0)
-                .is_none()
-        );
-        assert!(
-            camera
-                .project_edge([0.0, 0.0, 401.0], [0.0, 0.0, 402.0], 2.0)
-                .is_none()
-        );
+    fn zoom_pins_near_focus_and_far_points_through_the_last_damped_frame() {
+        let mut camera = camera();
+        assert!(camera.zoom_at(500.0, 150.0, 2.0, false));
+        assert!(camera.awake());
+        for _ in 0..180 {
+            camera.step(16.0);
+            for point in [
+                [75.0, 37.5, 100.0],
+                [100.0, 50.0, 0.0],
+                [200.0, 100.0, -400.0],
+            ] {
+                let [x, y, _, _] = camera.project(point, 1.0).unwrap();
+                close(x, 500.0);
+                close(y, 150.0);
+            }
+            if !camera.awake() {
+                break;
+            }
+        }
+        assert!(!camera.awake());
+        assert_eq!(camera.origin(), &[50.0, 25.0, 0.0]);
+        assert_eq!(camera.matrix()[15], 200.0);
+    }
+
+    #[test]
+    fn orbited_zoom_retargets_the_visible_ray_and_snap_keeps_the_full_delta() {
+        let mut camera = camera();
+        camera.fly_to([10.0, 20.0, 30.0], 1.0, 0.8, -0.4, true);
+        assert!(camera.zoom_at(130.0, 290.0, 1.25, false));
+        assert!(camera.step(30.0));
+        let point = [40.0, 60.0, -20.0];
+        let [x, y, _, _] = camera.project(point, 1.0).unwrap();
+        assert!(camera.zoom_at(x, y, 1.2, false));
+        assert!(camera.step(60.0));
+        let [u, v, _, _] = camera.project(point, 1.0).unwrap();
+        close(u, x);
+        close(v, y);
+        assert!(camera.snap());
+        assert!(!camera.awake());
+        assert!(!camera.snap());
+        close(camera.matrix()[15], 400.0 / 1.5);
+        let [u, v, _, _] = camera.project(point, 1.0).unwrap();
+        close(u, x);
+        close(v, y);
+    }
+
+    #[test]
+    fn instant_zoom_uses_the_clamped_dolly_and_does_not_drift_at_limits() {
+        for (start, factor, limit) in [
+            (5000.0, f32::MAX, MAX_ZOOM),
+            (0.0002, f32::MIN_POSITIVE, MIN_ZOOM),
+        ] {
+            let mut camera = camera();
+            camera.fly_to([0.0; 3], start, 0.0, 0.0, true);
+            let point = [100.0 / start, -50.0 / start, 0.0];
+            assert!(camera.zoom_at(500.0, 250.0, factor, true));
+            assert!(!camera.awake());
+            assert_eq!(camera.matrix()[15], 400.0 / limit);
+            assert!(!camera.zoom_at(500.0, 250.0, factor, true));
+            let [x, y, _, _] = camera.project(point, 1.0).unwrap();
+            close(x, 500.0);
+            close(y, 250.0);
+        }
     }
 
     #[test]
@@ -512,6 +587,11 @@ mod tests {
         assert!(!a.orbit(f32::INFINITY, 0.0));
         assert!(!a.zoom(0.0));
         assert!(!a.zoom(1.0));
+        assert!(!a.zoom_at(f32::NAN, 0.0, 2.0, true));
+        assert!(!a.zoom_at(0.0, f32::INFINITY, 2.0, true));
+        assert!(!a.zoom_at(0.0, 0.0, f32::INFINITY, true));
+        assert!(!a.zoom_at(0.0, 0.0, -1.0, true));
+        assert!(!a.zoom_at(0.0, 0.0, 1.0, false));
         assert!(!a.step(-1.0));
 
         a.step(80.0);
@@ -530,6 +610,7 @@ mod tests {
         camera.orbit(FRAC_PI_2, 0.0);
         camera.zoom(2.0);
         camera.slice(-1.0, 3.0, 4.0);
+        assert_eq!(camera.slice_params(), &[-1.0, 3.0, 4.0]);
         settle(&mut camera);
         for z in [-1.0, 0.0, 3.0] {
             assert_eq!(camera.alpha(z), 1.0);
@@ -543,6 +624,7 @@ mod tests {
         assert_eq!(camera.alpha(3.0), 1.0);
         assert_eq!(camera.alpha(3.1), 0.0);
         camera.slice(-1.0, f32::INFINITY, 0.0);
+        assert_eq!(camera.slice_params(), &[-LIMIT, LIMIT, 0.0]);
         assert_eq!(camera.alpha(-100.0), 1.0);
         camera.slice(-1.0, 3.0, 0.0);
         camera.slice(2.0, 2.0, 0.0);

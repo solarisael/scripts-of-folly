@@ -35,13 +35,13 @@ test("atlas reacquires packed views after memory growth and scales AA to the act
   expect(before.data.byteLength).toBe(0);
   expect(edge.data[0]).toBe(40);
   expect(node.data[0]).toBe(60);
-  expect(edge.set.plane.edges).toBe(1);
-  expect(node.set.plane.edges).toBe(0);
+  expect(edge.set.plane.node_count).toBe(0);
+  expect(node.set.plane.node_count).toBe(1);
 
   for (const draw of [edge, node]) {
     expect(draw.set.plane.pixel).toBe(2);
     expect(draw.set.plane.viewport).toEqual([240, 120]);
-    expect(draw.set.plane.tint[3]).toBe(0.4);
+    expect(draw.set.plane.opacity).toBe(0.4);
   }
 
   dispose();

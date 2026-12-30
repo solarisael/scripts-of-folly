@@ -26,8 +26,7 @@ test("CSS picking, straight color and packed rows survive memory growth and unre
   const after = first.pack();
   expect(after.nodes.buffer).toBe(memory(doc).buffer);
   expect(after.generation).toBe(before.generation);
-  expect(after.nodes[0]).toBeCloseTo(400);
-  expect(after.nodes[1]).toBeCloseTo(300);
+  expect([...after.nodes.subarray(0, 4)]).toEqual([0, 0, 0, 6]);
   expect(after.nodes[4]).toBe(1);
   expect(after.nodes[5]).toBeCloseTo(128 / 255);
   expect(after.nodes[6]).toBe(0);
@@ -36,8 +35,9 @@ test("CSS picking, straight color and packed rows survive memory growth and unre
 
   first.highlight(id, id);
   const picked = first.pack();
-  expect(picked.generation).not.toBe(after.generation);
-  expect([...picked.nodes.slice(10)]).toEqual([1, 1]);
+  expect(picked.generation).toBe(after.generation);
+  expect([...picked.nodes.slice(10)]).toEqual([65535, 65535]);
+  expect([first.hovered, first.selected]).toEqual([id, id]);
   expect(() => first.remove_node(-1)).toThrow(RangeError);
   expect(() => first.remove_node(2 ** 32)).toThrow(RangeError);
   expect(first.hit(400, 300)).toBe(id);
@@ -79,7 +79,8 @@ test("a moved, hidden or deleted endpoint changes both the packed plane and hit 
   expect(world.pack().edges).toHaveLength(SPATIAL_LAYOUT.EDGE_FLOATS);
 
   world.slice(-1, 1);
-  expect(world.pack().edges).toHaveLength(0);
+  expect([...world.pack().edges]).toEqual([0, 0, 0, 1, 100, 0, -10, 0]);
+  expect(world.hit(498, 300)).toBe(0);
   world.slice();
   world.target(1, 50, 0, 0);
   expect(world.awake).toBe(true);
@@ -94,6 +95,80 @@ test("a moved, hidden or deleted endpoint changes both the packed plane and hit 
   world.remove_node(1);
   world.node({ id: 1, x: 50, y: 0 });
   expect(world.pack().edges).toHaveLength(0);
+  world.dispose();
+});
+
+test("camera, slice and focus preserve both world planes through every animation step", () => {
+  const world = create_spatial(viewport);
+  world.node({ id: 1, x: 24, y: -12, z: 120, radius: 1 });
+  world.node({ id: 2, x: -20, y: 32 });
+  world.edge({ id: 1, src: 2, dst: 1, weight: 3 });
+
+  const { nodes, edges, generation } = world.pack();
+  const snapshot = [nodes.slice(), edges.slice()];
+  expect(world.zoom_at(430, 315, 1.5)).toBe(true);
+  for (let i = 0; i < 100 && world.awake; i++) {
+    world.step(16);
+    expect(world.hit(430, 315)).toBe(1);
+    expect(world.pack().generation).toBe(generation);
+  }
+  expect(world.awake).toBe(false);
+
+  world.orbit(0.5, 0.25);
+  world.pan(40, -35);
+  world.zoom(0.5);
+  world.snap();
+  expect(world.awake).toBe(false);
+
+  world.viewport(500, 400, 1.25);
+  world.slice(-10, 10, 2);
+  world.slice_range.fill(0);
+  expect([...world.slice_range]).toEqual([-10, 10, 2]);
+  world.highlight(1, 2);
+  world.fly_to({ x: 25, y: -50, yaw: -1 });
+
+  for (let i = 0; i < 100 && world.awake; i++) {
+    world.step(20);
+    expect(world.pack().generation).toBe(generation);
+  }
+  expect(world.awake).toBe(false);
+  expect([nodes, edges]).toEqual(snapshot);
+
+  world.target(2, 20, 32);
+  expect(world.pack().generation).toBe(generation);
+  world.step(50);
+  const animated = world.pack();
+  expect(animated.generation).not.toBe(generation);
+  expect(animated.edges[0]).toBeGreaterThan(-20);
+  world.remove_node(1);
+  expect(world.hovered).toBe(0);
+  expect(world.selected).toBe(2);
+  world.dispose();
+});
+
+test("soft limits scale with zoom, spring back and stop at the displayed pose on interruption", () => {
+  const world = create_spatial(viewport);
+  const bounds = { min: [-10, -10, -10], max: [10, 10, 10] };
+  world.fly_to({ x: 110, y: -110, zoom: 2 });
+  world.constrain(bounds, 40);
+  world.snap();
+  const [x, y] = world.origin;
+  expect(x).toBeGreaterThan(10);
+  expect(x).toBeLessThan(30);
+  expect(y).toBe(-x);
+
+  world.constrain(bounds);
+  world.step(50);
+  const midway = world.origin;
+  expect(midway[0]).toBeLessThan(x);
+  expect(midway[0]).toBeGreaterThan(10);
+  world.halt();
+  expect(world.awake).toBe(false);
+  expect(world.origin).toEqual(midway);
+  world.constrain(bounds);
+  world.step(2000);
+  expect([...world.origin]).toEqual([10, -10, 0]);
+  expect(world.constrain({ min: bounds.max, max: bounds.min })).toBe(false);
   world.dispose();
 });
 
@@ -119,6 +194,7 @@ test("anchor results are owned by the caller; camera zoom selects the handoff ba
 function atlas_page(recover = false) {
   const doc = { createElement: () => ({ ownerDocument: doc, querySelectorAll: () => [] }) };
   const planes = [], stats = { frames: 0 };
+  const uniforms = {};
   let wants_frame, pending;
 
   scene_for(doc).compose = async (_, options) => {
@@ -137,10 +213,12 @@ function atlas_page(recover = false) {
 
   return {
     canvas: doc.createElement(),
+    uniforms,
     tick(now) {
       if (!wants_frame(now) && !pending) return false;
       for (const plane of planes) {
-        const { data } = plane.read({ size: [viewport.width, viewport.height], opacity: 1 });
+        const { data, set } = plane.read({ size: [viewport.width, viewport.height], opacity: 1 });
+        uniforms[plane.label] = set.plane;
         if (data.byteLength) plane.on_upload(data.byteLength);
       }
       stats.frames++;
@@ -180,6 +258,42 @@ test("the first requested frame advances motion without integrating idle time", 
   expect(atlas.origin[0]).toBe(100);
   expect(page.tick(12_020)).toBe(false);
   atlas.dispose();
+});
+
+test("camera bindings follow relocated worlds and memory; focus uses exact sorted slots", async () => {
+  const page = atlas_page();
+  const doc = page.canvas.ownerDocument;
+  const other = create_spatial({ doc });
+  const atlas = await create_atlas(page.canvas, viewport);
+  const id = 0xffff_ff01;
+  atlas.node({ id, x: 1, y: 2 });
+  atlas.node({ id: 7, x: 0, y: 0 });
+  atlas.highlight(id, 7);
+
+  await Promise.resolve();
+  page.tick(0);
+  await Promise.resolve();
+  const plane = page.uniforms["atlas-nodes"];
+  expect(plane.ids).toEqual([id, 7]);
+  expect(plane.slots).toEqual([2, 1]);
+
+  other.dispose();
+  memory(doc).grow(0);
+  atlas.fly_to({ x: 120, y: -40, z: -5, yaw: 0.4, instant: true });
+  atlas.slice(-5, 50, 16);
+  atlas.highlight(0, id);
+  await Promise.resolve();
+  page.tick(20);
+
+  expect([...plane.origin]).toEqual([120, -40, -5]);
+  expect([...plane.slice]).toEqual([-5, 50, 16]);
+  expect(plane.view_proj).toEqual(atlas.view_proj);
+  expect(plane.ids).toEqual([0, id]);
+  expect(plane.slots).toEqual([0, 2]);
+  expect(atlas.stats.packs).toBe(1);
+  expect(atlas.stats.last_pack_ms).toBe(0);
+  atlas.dispose();
+  expect(atlas.signal.aborted).toBe(true);
 });
 
 test("route disposal cancels deferred frame and upload notifications", async () => {

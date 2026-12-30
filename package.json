@@ -46,6 +46,7 @@
     "./scene": "./src/scene/index.js",
     "./scene/compositor": "./src/scene/compositor.js",
     "./spatial": "./src/spatial/index.js",
+    "./spatial/input": "./src/spatial/input.js",
     "./zones": "./src/zones/index.js",
     "./webgl2": "./src/webgl2/index.js",
     "./webgl2/shader-module": "./src/webgl2/shader_module.js",

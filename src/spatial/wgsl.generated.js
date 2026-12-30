@@ -9,7 +9,7 @@ const freeze = (value) => {
 
 export default /* @__PURE__ */ freeze({
   "version": 2,
-  "wgsl": "// Coordinates and widths are in CSS pixels. Only the antialias band tracks\n// the resolution of the current render target.\nstruct _vgsl_81f4b2d9__Plane {\n  viewport: vec2f,\n  pixel: f32,\n  edges: f32,\n  tint: vec4f, // edge RGB, layer opacity\n};\n@group(0) @binding(0) var<uniform> plane: _vgsl_81f4b2d9__Plane;\n@group(0) @binding(1) var data_tex: texture_2d<f32>;\n\nfn _vgsl_81f4b2d9__texel(index: u32) -> vec4f {\n  return textureLoad(data_tex, vec2i(vec2u(index & 1023u, index >> 10u)), 0);\n}\n\nconst _vgsl_81f4b2d9__QUAD = array<vec2f, 6>(\n  vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1),\n  vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1),\n);\n\nstruct _vgsl_81f4b2d9__Vertex {\n  @builtin(position) position: vec4f,\n  @location(0) local: vec2f,\n  @location(1) @interpolate(flat) shape: vec4f, // radius, half length, glow reach, focus\n  @location(2) @interpolate(flat) color: vec4f,\n};\n\n@vertex fn vs_main(\n  @builtin(vertex_index) vertex: u32,\n  @builtin(instance_index) instance: u32,\n) -> _vgsl_81f4b2d9__Vertex {\n  let corner = _vgsl_81f4b2d9__QUAD[vertex];\n  var out: _vgsl_81f4b2d9__Vertex;\n  var point: vec2f;\n  if (plane.edges > 0.0) {\n    let ends = _vgsl_81f4b2d9__texel(instance * 2u);\n    let stroke = _vgsl_81f4b2d9__texel(instance * 2u + 1u);\n    let delta = ends.zw - ends.xy;\n    let span = length(delta);\n    // A projected segment can collapse to a point. Keep its round cap.\n    var axis = vec2f(1.0, 0.0);\n    if (span > 0.0) { axis = delta / span; }\n    let normal = vec2f(-axis.y, axis.x);\n    let radius = 0.5 * stroke.x;\n    let extent = vec2f(0.5 * span, 0.0) + radius + plane.pixel;\n    out.local = corner * extent;\n    point = 0.5 * (ends.xy + ends.zw) + axis * out.local.x + normal * out.local.y;\n    out.shape = vec4f(radius, 0.5 * span, 0.0, 0.0);\n    out.color = vec4f(1.0, 1.0, 1.0, 0.34 * stroke.y);\n  } else {\n    let center = _vgsl_81f4b2d9__texel(instance * 3u);\n    out.color = _vgsl_81f4b2d9__texel(instance * 3u + 1u);\n    let traits = _vgsl_81f4b2d9__texel(instance * 3u + 2u);\n    let focus = max(traits.z, 2.0 * traits.w);\n    let reach = clamp(center.z + traits.y, 1.5, 8.0) + 4.0 * min(focus, 1.0);\n    out.local = corner * (center.z + reach + plane.pixel);\n    point = center.xy + out.local;\n    out.shape = vec4f(center.z, 0.0, reach, focus);\n  }\n  let clip = point / plane.viewport * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);\n  out.position = vec4f(clip, 0.0, 1.0);\n  return out;\n}\n\n@fragment fn fs_main(in: _vgsl_81f4b2d9__Vertex) -> @location(0) vec4f {\n  // A node is the zero-length case of the same capsule SDF as an edge.\n  let radius = in.shape.x;\n  let end = max(abs(in.local.x) - in.shape.y, 0.0);\n  let distance = length(vec2f(end, in.local.y)) - radius;\n  let pixel = plane.pixel;\n  let core = clamp(min(2.0 * radius, 0.5 * pixel - distance) / pixel, 0.0, 1.0);\n  var coverage = core;\n  var rgb = plane.tint.rgb;\n  if (plane.edges == 0.0) {\n    let focus = in.shape.w;\n    let halo = 1.0 - smoothstep(0.0, in.shape.z, distance);\n    let glow = (0.26 + 0.18 * min(1.0, focus)) * halo * halo;\n    coverage += (1.0 - coverage) * glow;\n    rgb = in.color.rgb;\n    if (focus > 0.0) {\n      let accent = select(vec3f(0.58, 0.95, 1.0), vec3f(1.0, 0.79, 0.38), focus > 1.0);\n      let ring = clamp(0.5 + (0.75 - abs(distance - 2.5)) / pixel, 0.0, 1.0);\n      coverage += (1.0 - coverage) * ring;\n      rgb = mix(rgb, accent, 0.22 + 0.78 * ring);\n    }\n  }\n  // Packed alpha already contains the slice feather. Premultiply once for\n  // the compositor's over blend, including halos and selection rings.\n  let alpha = coverage * in.color.a * plane.tint.a;\n  return vec4f(rgb * alpha, alpha);\n}\n",
+  "wgsl": "// Coordinates and widths are in CSS pixels. Only the antialias band tracks\n// the resolution of the current render target.\nstruct _vgsl_81f4b2d9__Plane {\n  view_proj: mat4x4f,\n  origin: vec3f,\n  dpr: f32,\n  viewport: vec2f,\n  pixel: f32,\n  node_count: u32, // zero on the edge plane\n  slice: vec3f,\n  opacity: f32,\n  ids: vec2u, // hover, selection\n  slots: vec2u, // one-based indices in the packed node plane\n};\n@group(0) @binding(0) var<uniform> plane: _vgsl_81f4b2d9__Plane;\n@group(0) @binding(1) var data_tex: texture_2d<f32>;\n\nfn _vgsl_81f4b2d9__texel(index: u32) -> vec4f {\n  return textureLoad(data_tex, vec2i(vec2u(index & 1023u, index >> 10u)), 0);\n}\n\nconst _vgsl_81f4b2d9__QUAD = array<vec2f, 6>(\n  vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1),\n  vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1),\n);\n\nstruct _vgsl_81f4b2d9__Vertex {\n  @builtin(position) position: vec4f,\n  @location(0) local: vec2f,\n  @location(1) @interpolate(flat) shape: vec4f, // radius, half length, glow reach, focus\n  @location(2) @interpolate(flat) color: vec4f,\n};\n\nfn _vgsl_81f4b2d9__clip_point(p: vec3f) -> vec4f {\n  return plane.view_proj * vec4f(p - plane.origin, 1.0);\n}\n\nfn _vgsl_81f4b2d9__screen(p: vec4f) -> vec2f {\n  return (vec2f(1.0) + p.xy / p.w * vec2f(1.0, -1.0)) * 0.5 * plane.viewport;\n}\n\nfn _vgsl_81f4b2d9__fade(z: f32) -> f32 {\n  let outside = max(plane.slice.x - z, z - plane.slice.y);\n  if (outside <= 0.0) { return 1.0; }\n  if (outside >= plane.slice.z) { return 0.0; }\n  let t = 1.0 - outside / plane.slice.z;\n  return t * t * (3.0 - 2.0 * t);\n}\n\n// Clip a segment in homogeneous space before dividing by w. A chord may\n// cross the entire view with both ends outside or one behind the eye.\nfn _vgsl_81f4b2d9__cut(t: vec2f, a: f32, b: f32) -> vec2f {\n  if (a < 0.0 && b < 0.0) { return vec2f(1.0, 0.0); }\n  if (a < 0.0) { return vec2f(max(t.x, a / (a - b)), t.y); }\n  if (b < 0.0) { return vec2f(t.x, min(t.y, a / (a - b))); }\n  return t;\n}\n\nfn _vgsl_81f4b2d9__segment(a: vec4f, b: vec4f, width: f32) -> vec2f {\n  let margin = 1.0 + width / plane.viewport;\n  let u = a.w * margin;\n  let v = b.w * margin;\n  var t = _vgsl_81f4b2d9__cut(vec2f(0.0, 1.0), a.z, b.z);\n  t = _vgsl_81f4b2d9__cut(t, a.w - a.z, b.w - b.z);\n  t = _vgsl_81f4b2d9__cut(t, u.x + a.x, v.x + b.x);\n  t = _vgsl_81f4b2d9__cut(t, u.x - a.x, v.x - b.x);\n  t = _vgsl_81f4b2d9__cut(t, u.y + a.y, v.y + b.y);\n  return _vgsl_81f4b2d9__cut(t, u.y - a.y, v.y - b.y);\n}\n\n// Keep ordinary stars in stable ID order. Move the two focused records\n// to the end of the same draw without rewriting a texel or blending twice.\nfn _vgsl_81f4b2d9__node_index(i: u32) -> u32 {\n  let h = plane.slots.x;\n  let s = plane.slots.y;\n  let last = plane.node_count - 1u;\n  if (s != 0u && i == last) { return s - 1u; }\n  if (h != 0u && h != s && i == last - u32(s != 0u)) { return h - 1u; }\n  var slot = i + 1u;\n  if (min(h, s) != 0u && h != s && slot >= min(h, s)) { slot++; }\n  if (max(h, s) != 0u && slot >= max(h, s)) { slot++; }\n  return slot - 1u;\n}\n\n@vertex fn vs_main(\n  @builtin(vertex_index) vertex: u32,\n  @builtin(instance_index) instance: u32,\n) -> _vgsl_81f4b2d9__Vertex {\n  let corner = _vgsl_81f4b2d9__QUAD[vertex];\n  var out: _vgsl_81f4b2d9__Vertex;\n  var point: vec2f;\n  // Six identical, clipped vertices produce no fragments.\n  out.position = vec4f(0.0, 0.0, 2.0, 1.0);\n  if (plane.node_count == 0u) {\n    let src = _vgsl_81f4b2d9__texel(instance * 2u);\n    let dst = _vgsl_81f4b2d9__texel(instance * 2u + 1u);\n    let alpha = min(_vgsl_81f4b2d9__fade(src.z), _vgsl_81f4b2d9__fade(dst.z));\n    if (alpha == 0.0) { return out; }\n    let a = _vgsl_81f4b2d9__clip_point(src.xyz);\n    let b = _vgsl_81f4b2d9__clip_point(dst.xyz);\n    let t = _vgsl_81f4b2d9__segment(a, b, src.w);\n    if (t.x > t.y) { return out; }\n    let p = mix(a, b, t.x);\n    let q = mix(a, b, t.y);\n    if (min(p.w, q.w) <= 0.0) { return out; }\n    let start = _vgsl_81f4b2d9__screen(p);\n    let finish = _vgsl_81f4b2d9__screen(q);\n    let delta = finish - start;\n    let span = length(delta);\n    // A projected segment can collapse to a point. Keep its round cap.\n    var axis = vec2f(1.0, 0.0);\n    if (span > 0.0) { axis = delta / span; }\n    let normal = vec2f(-axis.y, axis.x);\n    let radius = 0.5 * src.w;\n    let extent = vec2f(0.5 * span, 0.0) + radius + plane.pixel;\n    out.local = corner * extent;\n    point = 0.5 * (start + finish) + axis * out.local.x + normal * out.local.y;\n    out.shape = vec4f(radius, 0.5 * span, 0.0, 0.0);\n    out.color = vec4f(0.47, 0.66, 0.85, 0.34 * alpha);\n  } else {\n    let base = _vgsl_81f4b2d9__node_index(instance) * 3u;\n    let node = _vgsl_81f4b2d9__texel(base);\n    let alpha = _vgsl_81f4b2d9__fade(node.z);\n    let p = _vgsl_81f4b2d9__clip_point(node.xyz);\n    if (alpha == 0.0 || p.w <= 0.0 || p.z < 0.0 || p.z > p.w) { return out; }\n    let center = _vgsl_81f4b2d9__screen(p);\n    let radius = node.w * plane.viewport.y / p.w;\n    if (any(center + radius < vec2f(0.0)) || any(center - radius > plane.viewport)) { return out; }\n    let traits = _vgsl_81f4b2d9__texel(base + 2u);\n    let id = u32(traits.z) | (u32(traits.w) << 16u);\n    let focus = max(f32(id == plane.ids.x), 2.0 * f32(id == plane.ids.y));\n    let reach = clamp(radius + traits.y, 1.5, 8.0) + 4.0 * min(focus, 1.0);\n    out.local = corner * (radius + reach + plane.pixel);\n    point = center + out.local;\n    out.shape = vec4f(radius, 0.0, reach, focus);\n    out.color = _vgsl_81f4b2d9__texel(base + 1u);\n    out.color.a *= alpha;\n  }\n  let clip = point / plane.viewport * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);\n  out.position = vec4f(clip, 0.0, 1.0);\n  return out;\n}\n\n@fragment fn fs_main(in: _vgsl_81f4b2d9__Vertex) -> @location(0) vec4f {\n  // A node is the zero-length case of the same capsule SDF as an edge.\n  let radius = in.shape.x;\n  let end = max(abs(in.local.x) - in.shape.y, 0.0);\n  let distance = length(vec2f(end, in.local.y)) - radius;\n  let pixel = plane.pixel;\n  let core = clamp(min(2.0 * radius, 0.5 * pixel - distance) / pixel, 0.0, 1.0);\n  var coverage = core;\n  var rgb = in.color.rgb;\n  if (plane.node_count != 0u) {\n    let focus = in.shape.w;\n    let halo = 1.0 - smoothstep(0.0, in.shape.z, distance);\n    let glow = (0.26 + 0.18 * min(1.0, focus)) * halo * halo;\n    coverage += (1.0 - coverage) * glow;\n    if (focus > 0.0) {\n      let accent = select(vec3f(0.58, 0.95, 1.0), vec3f(1.0, 0.79, 0.38), focus > 1.0);\n      let ring = clamp(0.5 + (0.75 - abs(distance - 2.5)) / pixel, 0.0, 1.0);\n      coverage += (1.0 - coverage) * ring;\n      rgb = mix(rgb, accent, 0.22 + 0.78 * ring);\n    }\n  }\n  // Premultiply once, including slice coverage, halos and selection rings.\n  // Use the same 8-bit coverage for the RGB product and the blend factor.\n  let alpha = round(coverage * in.color.a * plane.opacity * 255.0) / 255.0;\n  return vec4f(rgb * alpha, alpha);\n}\n",
   "reflection": {
     "bindings": [
       {
@@ -29,6 +29,36 @@ export default /* @__PURE__ */ freeze({
           "mangledName": "_vgsl_81f4b2d9___vgsl_81f4b2d9__Plane",
           "members": [
             {
+              "name": "view_proj",
+              "type": {
+                "kind": "matrix",
+                "columns": 4,
+                "rows": 4,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              }
+            },
+            {
+              "name": "origin",
+              "type": {
+                "kind": "vector",
+                "width": 3,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              }
+            },
+            {
+              "name": "dpr",
+              "type": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            },
+            {
               "name": "viewport",
               "type": {
                 "kind": "vector",
@@ -47,20 +77,49 @@ export default /* @__PURE__ */ freeze({
               }
             },
             {
-              "name": "edges",
+              "name": "node_count",
+              "type": {
+                "kind": "scalar",
+                "name": "u32"
+              }
+            },
+            {
+              "name": "slice",
+              "type": {
+                "kind": "vector",
+                "width": 3,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              }
+            },
+            {
+              "name": "opacity",
               "type": {
                 "kind": "scalar",
                 "name": "f32"
               }
             },
             {
-              "name": "tint",
+              "name": "ids",
               "type": {
                 "kind": "vector",
-                "width": 4,
+                "width": 2,
                 "element": {
                   "kind": "scalar",
-                  "name": "f32"
+                  "name": "u32"
+                }
+              }
+            },
+            {
+              "name": "slots",
+              "type": {
+                "kind": "vector",
+                "width": 2,
+                "element": {
+                  "kind": "scalar",
+                  "name": "u32"
                 }
               }
             }
@@ -76,11 +135,108 @@ export default /* @__PURE__ */ freeze({
             "mangledName": "_vgsl_81f4b2d9___vgsl_81f4b2d9__Plane"
           },
           "align": 16,
-          "size": 32,
+          "size": 128,
           "members": [
             {
-              "name": "viewport",
+              "name": "view_proj",
               "offset": 0,
+              "align": 16,
+              "size": 64,
+              "type": {
+                "kind": "matrix",
+                "columns": 4,
+                "rows": 4,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              },
+              "layout": {
+                "name": "view_proj",
+                "mangledName": "view_proj",
+                "layoutMode": "wgsl-host-shareable-v1",
+                "type": {
+                  "kind": "matrix",
+                  "columns": 4,
+                  "rows": 4,
+                  "element": {
+                    "kind": "scalar",
+                    "name": "f32"
+                  }
+                },
+                "align": 16,
+                "size": 64,
+                "stride": 16,
+                "element": {
+                  "name": "view_proj[]",
+                  "mangledName": "view_proj[]",
+                  "layoutMode": "wgsl-host-shareable-v1",
+                  "type": {
+                    "kind": "vector",
+                    "width": 4,
+                    "element": {
+                      "kind": "scalar",
+                      "name": "f32"
+                    }
+                  },
+                  "align": 16,
+                  "size": 16
+                }
+              }
+            },
+            {
+              "name": "origin",
+              "offset": 64,
+              "align": 16,
+              "size": 12,
+              "type": {
+                "kind": "vector",
+                "width": 3,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              },
+              "layout": {
+                "name": "origin",
+                "mangledName": "origin",
+                "layoutMode": "wgsl-host-shareable-v1",
+                "type": {
+                  "kind": "vector",
+                  "width": 3,
+                  "element": {
+                    "kind": "scalar",
+                    "name": "f32"
+                  }
+                },
+                "align": 16,
+                "size": 12
+              }
+            },
+            {
+              "name": "dpr",
+              "offset": 76,
+              "align": 4,
+              "size": 4,
+              "type": {
+                "kind": "scalar",
+                "name": "f32"
+              },
+              "layout": {
+                "name": "dpr",
+                "mangledName": "dpr",
+                "layoutMode": "wgsl-host-shareable-v1",
+                "type": {
+                  "kind": "scalar",
+                  "name": "f32"
+                },
+                "align": 4,
+                "size": 4
+              }
+            },
+            {
+              "name": "viewport",
+              "offset": 80,
               "align": 8,
               "size": 8,
               "type": {
@@ -109,7 +265,7 @@ export default /* @__PURE__ */ freeze({
             },
             {
               "name": "pixel",
-              "offset": 8,
+              "offset": 88,
               "align": 4,
               "size": 4,
               "type": {
@@ -129,8 +285,58 @@ export default /* @__PURE__ */ freeze({
               }
             },
             {
-              "name": "edges",
-              "offset": 12,
+              "name": "node_count",
+              "offset": 92,
+              "align": 4,
+              "size": 4,
+              "type": {
+                "kind": "scalar",
+                "name": "u32"
+              },
+              "layout": {
+                "name": "node_count",
+                "mangledName": "node_count",
+                "layoutMode": "wgsl-host-shareable-v1",
+                "type": {
+                  "kind": "scalar",
+                  "name": "u32"
+                },
+                "align": 4,
+                "size": 4
+              }
+            },
+            {
+              "name": "slice",
+              "offset": 96,
+              "align": 16,
+              "size": 12,
+              "type": {
+                "kind": "vector",
+                "width": 3,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              },
+              "layout": {
+                "name": "slice",
+                "mangledName": "slice",
+                "layoutMode": "wgsl-host-shareable-v1",
+                "type": {
+                  "kind": "vector",
+                  "width": 3,
+                  "element": {
+                    "kind": "scalar",
+                    "name": "f32"
+                  }
+                },
+                "align": 16,
+                "size": 12
+              }
+            },
+            {
+              "name": "opacity",
+              "offset": 108,
               "align": 4,
               "size": 4,
               "type": {
@@ -138,8 +344,8 @@ export default /* @__PURE__ */ freeze({
                 "name": "f32"
               },
               "layout": {
-                "name": "edges",
-                "mangledName": "edges",
+                "name": "opacity",
+                "mangledName": "opacity",
                 "layoutMode": "wgsl-host-shareable-v1",
                 "type": {
                   "kind": "scalar",
@@ -150,32 +356,61 @@ export default /* @__PURE__ */ freeze({
               }
             },
             {
-              "name": "tint",
-              "offset": 16,
-              "align": 16,
-              "size": 16,
+              "name": "ids",
+              "offset": 112,
+              "align": 8,
+              "size": 8,
               "type": {
                 "kind": "vector",
-                "width": 4,
+                "width": 2,
                 "element": {
                   "kind": "scalar",
-                  "name": "f32"
+                  "name": "u32"
                 }
               },
               "layout": {
-                "name": "tint",
-                "mangledName": "tint",
+                "name": "ids",
+                "mangledName": "ids",
                 "layoutMode": "wgsl-host-shareable-v1",
                 "type": {
                   "kind": "vector",
-                  "width": 4,
+                  "width": 2,
                   "element": {
                     "kind": "scalar",
-                    "name": "f32"
+                    "name": "u32"
                   }
                 },
-                "align": 16,
-                "size": 16
+                "align": 8,
+                "size": 8
+              }
+            },
+            {
+              "name": "slots",
+              "offset": 120,
+              "align": 8,
+              "size": 8,
+              "type": {
+                "kind": "vector",
+                "width": 2,
+                "element": {
+                  "kind": "scalar",
+                  "name": "u32"
+                }
+              },
+              "layout": {
+                "name": "slots",
+                "mangledName": "slots",
+                "layoutMode": "wgsl-host-shareable-v1",
+                "type": {
+                  "kind": "vector",
+                  "width": 2,
+                  "element": {
+                    "kind": "scalar",
+                    "name": "u32"
+                  }
+                },
+                "align": 8,
+                "size": 8
               }
             }
           ]
@@ -185,7 +420,7 @@ export default /* @__PURE__ */ freeze({
           "buffer": {
             "type": "uniform",
             "hasDynamicOffset": false,
-            "minBindingSize": 32
+            "minBindingSize": 128
           }
         }
       },
@@ -254,6 +489,36 @@ export default /* @__PURE__ */ freeze({
         "mangledName": "_vgsl_81f4b2d9___vgsl_81f4b2d9__Plane",
         "members": [
           {
+            "name": "view_proj",
+            "type": {
+              "kind": "matrix",
+              "columns": 4,
+              "rows": 4,
+              "element": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            }
+          },
+          {
+            "name": "origin",
+            "type": {
+              "kind": "vector",
+              "width": 3,
+              "element": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            }
+          },
+          {
+            "name": "dpr",
+            "type": {
+              "kind": "scalar",
+              "name": "f32"
+            }
+          },
+          {
             "name": "viewport",
             "type": {
               "kind": "vector",
@@ -272,20 +537,49 @@ export default /* @__PURE__ */ freeze({
             }
           },
           {
-            "name": "edges",
+            "name": "node_count",
+            "type": {
+              "kind": "scalar",
+              "name": "u32"
+            }
+          },
+          {
+            "name": "slice",
+            "type": {
+              "kind": "vector",
+              "width": 3,
+              "element": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            }
+          },
+          {
+            "name": "opacity",
             "type": {
               "kind": "scalar",
               "name": "f32"
             }
           },
           {
-            "name": "tint",
+            "name": "ids",
             "type": {
               "kind": "vector",
-              "width": 4,
+              "width": 2,
               "element": {
                 "kind": "scalar",
-                "name": "f32"
+                "name": "u32"
+              }
+            }
+          },
+          {
+            "name": "slots",
+            "type": {
+              "kind": "vector",
+              "width": 2,
+              "element": {
+                "kind": "scalar",
+                "name": "u32"
               }
             }
           }
@@ -353,11 +647,108 @@ export default /* @__PURE__ */ freeze({
           "mangledName": "_vgsl_81f4b2d9___vgsl_81f4b2d9__Plane"
         },
         "align": 16,
-        "size": 32,
+        "size": 128,
         "members": [
           {
-            "name": "viewport",
+            "name": "view_proj",
             "offset": 0,
+            "align": 16,
+            "size": 64,
+            "type": {
+              "kind": "matrix",
+              "columns": 4,
+              "rows": 4,
+              "element": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            },
+            "layout": {
+              "name": "view_proj",
+              "mangledName": "view_proj",
+              "layoutMode": "wgsl-host-shareable-v1",
+              "type": {
+                "kind": "matrix",
+                "columns": 4,
+                "rows": 4,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              },
+              "align": 16,
+              "size": 64,
+              "stride": 16,
+              "element": {
+                "name": "view_proj[]",
+                "mangledName": "view_proj[]",
+                "layoutMode": "wgsl-host-shareable-v1",
+                "type": {
+                  "kind": "vector",
+                  "width": 4,
+                  "element": {
+                    "kind": "scalar",
+                    "name": "f32"
+                  }
+                },
+                "align": 16,
+                "size": 16
+              }
+            }
+          },
+          {
+            "name": "origin",
+            "offset": 64,
+            "align": 16,
+            "size": 12,
+            "type": {
+              "kind": "vector",
+              "width": 3,
+              "element": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            },
+            "layout": {
+              "name": "origin",
+              "mangledName": "origin",
+              "layoutMode": "wgsl-host-shareable-v1",
+              "type": {
+                "kind": "vector",
+                "width": 3,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              },
+              "align": 16,
+              "size": 12
+            }
+          },
+          {
+            "name": "dpr",
+            "offset": 76,
+            "align": 4,
+            "size": 4,
+            "type": {
+              "kind": "scalar",
+              "name": "f32"
+            },
+            "layout": {
+              "name": "dpr",
+              "mangledName": "dpr",
+              "layoutMode": "wgsl-host-shareable-v1",
+              "type": {
+                "kind": "scalar",
+                "name": "f32"
+              },
+              "align": 4,
+              "size": 4
+            }
+          },
+          {
+            "name": "viewport",
+            "offset": 80,
             "align": 8,
             "size": 8,
             "type": {
@@ -386,7 +777,7 @@ export default /* @__PURE__ */ freeze({
           },
           {
             "name": "pixel",
-            "offset": 8,
+            "offset": 88,
             "align": 4,
             "size": 4,
             "type": {
@@ -406,8 +797,58 @@ export default /* @__PURE__ */ freeze({
             }
           },
           {
-            "name": "edges",
-            "offset": 12,
+            "name": "node_count",
+            "offset": 92,
+            "align": 4,
+            "size": 4,
+            "type": {
+              "kind": "scalar",
+              "name": "u32"
+            },
+            "layout": {
+              "name": "node_count",
+              "mangledName": "node_count",
+              "layoutMode": "wgsl-host-shareable-v1",
+              "type": {
+                "kind": "scalar",
+                "name": "u32"
+              },
+              "align": 4,
+              "size": 4
+            }
+          },
+          {
+            "name": "slice",
+            "offset": 96,
+            "align": 16,
+            "size": 12,
+            "type": {
+              "kind": "vector",
+              "width": 3,
+              "element": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            },
+            "layout": {
+              "name": "slice",
+              "mangledName": "slice",
+              "layoutMode": "wgsl-host-shareable-v1",
+              "type": {
+                "kind": "vector",
+                "width": 3,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              },
+              "align": 16,
+              "size": 12
+            }
+          },
+          {
+            "name": "opacity",
+            "offset": 108,
             "align": 4,
             "size": 4,
             "type": {
@@ -415,8 +856,8 @@ export default /* @__PURE__ */ freeze({
               "name": "f32"
             },
             "layout": {
-              "name": "edges",
-              "mangledName": "edges",
+              "name": "opacity",
+              "mangledName": "opacity",
               "layoutMode": "wgsl-host-shareable-v1",
               "type": {
                 "kind": "scalar",
@@ -427,38 +868,67 @@ export default /* @__PURE__ */ freeze({
             }
           },
           {
-            "name": "tint",
-            "offset": 16,
-            "align": 16,
-            "size": 16,
+            "name": "ids",
+            "offset": 112,
+            "align": 8,
+            "size": 8,
             "type": {
               "kind": "vector",
-              "width": 4,
+              "width": 2,
               "element": {
                 "kind": "scalar",
-                "name": "f32"
+                "name": "u32"
               }
             },
             "layout": {
-              "name": "tint",
-              "mangledName": "tint",
+              "name": "ids",
+              "mangledName": "ids",
               "layoutMode": "wgsl-host-shareable-v1",
               "type": {
                 "kind": "vector",
-                "width": 4,
+                "width": 2,
                 "element": {
                   "kind": "scalar",
-                  "name": "f32"
+                  "name": "u32"
                 }
               },
-              "align": 16,
-              "size": 16
+              "align": 8,
+              "size": 8
+            }
+          },
+          {
+            "name": "slots",
+            "offset": 120,
+            "align": 8,
+            "size": 8,
+            "type": {
+              "kind": "vector",
+              "width": 2,
+              "element": {
+                "kind": "scalar",
+                "name": "u32"
+              }
+            },
+            "layout": {
+              "name": "slots",
+              "mangledName": "slots",
+              "layoutMode": "wgsl-host-shareable-v1",
+              "type": {
+                "kind": "vector",
+                "width": 2,
+                "element": {
+                  "kind": "scalar",
+                  "name": "u32"
+                }
+              },
+              "align": 8,
+              "size": 8
             }
           }
         ]
       }
     ]
   },
-  "sourceChecksum": "fnv1a64-utf16le-v1:b67af787ed27699e",
+  "sourceChecksum": "fnv1a64-utf16le-v1:f05206acbab0617f",
   "producer": "@vgpu/wgsl/prepare-v2"
 });

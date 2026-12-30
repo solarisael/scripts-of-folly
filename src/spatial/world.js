@@ -36,6 +36,12 @@ function camera(api, h, change) {
     pan(dx, dy) { return change(api.spatial_pan(h, dx, dy)); },
     orbit(yaw, pitch) { return change(api.spatial_orbit(h, yaw, pitch)); },
     zoom(factor) { return change(api.spatial_zoom(h, factor)); },
+    zoom_at(x, y, factor, instant = false) { return change(api.spatial_zoom_at(h, x, y, factor, instant)); },
+    snap() { return change(api.spatial_snap(h)); },
+    halt() { return change(api.spatial_halt(h)); },
+    constrain({ min, max }, softness = 0) {
+      return change(api.spatial_constrain(h, min[0], min[1], min[2], max[0], max[1], max[2], softness));
+    },
     slice(min = -Infinity, max = Infinity, feather = 0) {
       return change(api.spatial_slice(h, min, max, feather));
     },
@@ -50,7 +56,11 @@ function dimensions(width, height, dpr) {
     throw new RangeError("Expected positive viewport dimensions and pixel ratio.");
 }
 
-export function create_spatial({ doc, width = 1, height = 1, dpr = 1 } = {}, invalidate) {
+export function create_spatial(options) {
+  return open_world(options).world;
+}
+
+export function open_world({ doc, width = 1, height = 1, dpr = 1 } = {}, invalidate) {
   dimensions(width, height, dpr);
   const owner = engine(doc);
   if (owner.stopped) throw owner.failure ?? new Error("Graphics stopped.");
@@ -82,8 +92,40 @@ export function create_spatial({ doc, width = 1, height = 1, dpr = 1 } = {}, inv
     return { nodes, edges, generation, width, height, dpr };
   }
 
-  return {
+  // The World can move even without memory growth (another world was added
+  // or removed). Recheck its inline camera offsets, not just the buffer.
+  function borrow(previous, ptr, length) {
+    return previous?.byteOffset === ptr && previous.buffer === owner.memory.buffer
+      ? previous : new Float32Array(owner.memory.buffer, ptr, length);
+  }
+
+  function read_frame(frame) {
+    const generation = api.spatial_generation(h) >>> 0;
+    if (!generation || generation !== frame.generation || !frame.nodes.buffer.byteLength)
+      Object.assign(frame, pack());
+
+    frame.width = width;
+    frame.height = height;
+    frame.dpr = dpr;
+
+    frame.view_proj = borrow(frame.view_proj, api.spatial_matrix_ptr(h) >>> 0, 16);
+    frame.origin = borrow(frame.origin, api.spatial_origin_ptr(h) >>> 0, 3);
+    frame.slice = borrow(frame.slice, api.spatial_slice_ptr(h) >>> 0, 3);
+
+    frame.ids[0] = api.spatial_hovered(h) >>> 0;
+    frame.ids[1] = api.spatial_selected(h) >>> 0;
+
+    frame.slots[0] = api.spatial_hover_slot(h) >>> 0;
+    frame.slots[1] = api.spatial_selected_slot(h) >>> 0;
+
+    return frame;
+  }
+
+  const world = {
     ...geometry(api, h, change), ...camera(api, h, change), pack,
+    get slice_range() { return snapshot(api.spatial_slice_ptr(h), 3); },
+    get hovered() { return api.spatial_hovered(h) >>> 0; },
+    get selected() { return api.spatial_selected(h) >>> 0; },
     get awake() { return Boolean(api.spatial_is_awake(h)); },
     get disposed() { return disposed || owner.stopped; },
     get lod() { return api.spatial_lod(h); },
@@ -112,5 +154,7 @@ export function create_spatial({ doc, width = 1, height = 1, dpr = 1 } = {}, inv
       api.spatial_dispose(h);
     },
   };
+
+  return { world, read_frame };
 }
 

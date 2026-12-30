@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PNG } from "pngjs";
+import { difference, geometry, precision, round, timings, unchanged } from "./atlas_metrics.js";
 
 export const atlas_html = `<!doctype html>
+<html data-site-fps="display">
 <meta charset="utf-8"><title>Folly · Spatial atlas</title><link rel="icon" href="data:,">
 <style>
   body { margin: 0; background: #080c12; color: #efefef; font: 16px Georgia, serif; }
-  #atlas { display: block; width: 960px; height: 640px; touch-action: none; cursor: grab; }
+  #atlas { display: block; width: 960px; height: 640px; cursor: grab; }
   #atlas:active { cursor: grabbing; }
+  #atlas:focus { outline: 2px solid currentColor; outline-offset: 2px; }
   label, aside { display: block; text-align: center; width: 960px; }
   input { vertical-align: middle; }
   aside { margin-top: 44px; }
@@ -23,10 +26,8 @@ export const atlas_html = `<!doctype html>
 <script type="module" src="./main.js"></script>`;
 
 const full = { x: 0, y: 0, width: 960, height: 640 };
-const median = (values) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
-const round = (value) => Number(value.toFixed(4));
 
-function photographer(page, backend, directory) {
+function photographer(page, backend, directory, shots) {
   return async (name, clip = full) => {
     const file = Buffer.from(await page.screenshot({ clip }));
     if (directory) writeFileSync(join(directory, `${backend}-${name}.png`), file);
@@ -34,6 +35,7 @@ function photographer(page, backend, directory) {
     const png = PNG.sync.read(file);
     if (clip === full) assert.deepEqual([png.width, png.height], [full.width, full.height]);
 
+    shots[name] = png.data;
     return png.data;
   };
 }
@@ -76,123 +78,171 @@ function parallax(data) {
   return round(far / green - near / pink);
 }
 
-function difference(a, b) {
-  assert.equal(a.length, b.length);
-  let changed = 0, sum = 0;
+// A single cumulative baseline catches uploads and repacks even in the
+// middle of a gesture or between two screenshots of identical poses.
+function sequence({ run, photo, backend }, ready) {
+  let baseline = ready, previous = ready;
+  const pixels = {};
 
-  for (let i = 0; i < a.length; i += 4) {
-    const delta = Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+  async function pose(name, from, minimum = 0, steps = 1) {
+    const state = await run("picture");
+    const image = await photo(name);
 
-    if (delta > 60) changed++;
-    sum += delta;
+    unchanged(baseline, state, name);
+    assert(state.stats.frames - previous.stats.frames >= steps, `${name}: missing intermediate draws`);
+
+    const { visible } = difference(from, image);
+    assert(visible > minimum, `${name}: only ${visible} visible pixels changed`);
+
+    pixels[name] = visible;
+    previous = state;
+    return state;
   }
 
-  return { changed, mean: round(sum / (3 * a.length / 4)) };
+  async function transfer(action, nodes, edges) {
+    await run(action);
+    const state = await run("picture");
+    await photo(action);
+
+    geometry(state, backend, nodes, edges);
+    assert.equal(state.transfers - previous.transfers, 2, `${action}: expected both planes`);
+    assert.equal(state.stats.packs - previous.stats.packs, action === "lose" ? 0 : 1);
+
+    previous = baseline = state;
+  }
+
+  return { pose, transfer, pixels };
 }
 
-function geometry(state, backend, nodes, edges) {
-  const { stats, draws, planes } = state;
-  assert.equal(state.backend, backend);
-  assert.equal(state.leases, 1);
-
-  assert.deepEqual([stats.nodes, stats.edges], [nodes, edges]);
-  assert.deepEqual(draws.slice(-2), [edges, nodes]);
-  assert.deepEqual(planes.slice(-2).sort((a, b) => a - b), [edges * 32, nodes * 48]);
-
-  assert.equal(stats.bytes, planes.reduce((sum, bytes) => sum + bytes, 0));
-  assert.equal(stats.uploads, planes.length);
-  assert.equal(state.transfers, planes.length, "Expected one driver transfer per dirty plane");
-
-  assert(state.resources.length > 0 && state.frames > 0 && state.submits > 0 && state.uploads > 0);
-  assert(state.bytes >= stats.bytes, `Only ${state.bytes} bytes for ${stats.bytes} bytes of data`);
-}
-
-async function scrub(page, run, photo, backend, initial) {
-  const base = coverage(initial);
+async function scrub({ page, shots, pose }) {
+  const base = coverage(shots.initial);
   assert(base.warm > 10000 && base.cool > 10000 && base.edge > 150, JSON.stringify(base));
 
   await page.focus("#depth");
   await page.keyboard.press("End");
-  geometry(await run("picture"), backend, 4999, 2499);
+  await pose("slice", shots.initial, 20000);
 
-  const trimmed = await photo("slice");
-  const cut = coverage(trimmed);
+  const cut = coverage(shots.slice);
   assert(cut.warm > 10000 && cut.cool === 0 && cut.edge === 0, JSON.stringify(cut));
 
-  const { changed } = difference(initial, trimmed);
-  assert(changed > 20000, `Only ${changed} pixels changed with depth`);
-
   await page.keyboard.press("Home");
-  geometry(await run("picture"), backend, 10000, 5000);
-  return { ...base, slice_pixels: changed, trimmed };
+  await pose("unslice", shots.slice, 20000);
+
+  assert(shots.initial.equals(shots.unslice), "Clearing the slice did not restore the field");
+  return base;
 }
 
-async function orbit(page, run, photo, backend, initial) {
-  await page.mouse.move(300, 260);
-  const before = await run("begin");
+async function orbit({ page, run, pose, shots }) {
+  await page.mouse.move(356, 268);
 
   await page.mouse.down();
-  await page.mouse.move(412, 276, { steps: 16 });
+  await page.mouse.move(412, 276, { steps: 8 });
   await page.mouse.up();
 
-  const after = await run("finish");
-  geometry(after, backend, 10000, 5000);
+  const after = await pose("orbit", shots.initial, 30000);
   assert.equal(after.hit, undefined, "A drag opened a plaque");
+  assert(Math.abs(parallax(shots.initial)) < 1);
 
-  const moved = await photo("orbit");
-  const { changed } = difference(initial, moved);
-  assert(changed > 30000, `Only ${changed} pixels moved on orbit`);
-
-  assert(Math.abs(parallax(initial)) < 1);
-  const parallax_px = parallax(moved);
+  const parallax_px = parallax(shots.orbit);
   assert(parallax_px > 25 && parallax_px < 40, `Wrong orbit parallax: ${parallax_px}px`);
 
-  return { ...timings(before, after), orbit_pixels: changed, parallax_px, moved };
+  const sweep = await run("sustain");
+  await pose("sweep", shots.orbit, 30000, sweep.frames);
+
+  return { ...timings(sweep), parallax_px };
 }
 
-function timings(before, after) {
-  const { dates, cpu, stats } = after;
-  const packs = stats.packs - before.stats.packs;
-  const frames = stats.frames - before.stats.frames;
+async function travel({ page, run, pose, shots }) {
+  await run("fly");
+  await pose("fly", shots.sweep, 30000, 5);
 
-  const gaps = dates.slice(1).map((time, i) => time - dates[i]);
+  await run("resize");
+  await pose("viewport", shots.fly, 10000);
 
-  assert(packs >= 5 && frames >= 5 && cpu.length >= 5, `Only ${packs} packs, ${frames} frames, ${cpu.length} submissions`);
-  assert.equal(frames, dates.length);
-  assert(gaps.every((gap) => gap > 0));
+  await run("restore");
+  await pose("home", shots.viewport, 30000);
+  assert(shots.home.equals(shots.initial), "Viewport or camera reset failed");
 
-  assert.equal(stats.bytes - before.stats.bytes, 640000 * packs);
-  assert.equal(stats.uploads - before.stats.uploads, 2 * packs);
-  assert(stats.pack_ms > before.stats.pack_ms);
+  await run("pan");
+  const moved = await pose("pan", shots.home, 30000, 5);
+  assert.equal(moved.shifted, 5051, "Pan disagrees with picking");
 
-  return {
-    frames, packs, pack_ms: round((stats.pack_ms - before.stats.pack_ms) / packs),
-    upload_KiB: (stats.bytes - before.stats.bytes) / packs / 1024,
-    driver_KiB: (after.bytes - before.bytes) / packs / 1024,
-    median_frame_gap_ms: round(median(gaps)), median_encode_submit_ms: round(median(cpu)),
-  };
-}
-
-async function approach(page, run) {
   await page.keyboard.down("Shift");
-  for (const offset of [48, 0]) {
-    await page.mouse.down();
-    await page.mouse.move(412 + offset, 276);
-    await page.mouse.up();
 
-    const state = await run("picture");
-    assert.equal(offset ? state.shifted : state.center, 5051, "Pan disagrees with picking");
-  }
+  await page.mouse.down();
+  await page.mouse.move(364, 276);
+  await page.mouse.up();
+
   await page.keyboard.up("Shift");
 
-  await page.mouse.wheel({ deltaY: -800 });
-  const zoomed = await run("picture");
-  assert(zoomed.close && zoomed.center === 5051, "Zoom did not reach the detail band");
+  const back = await pose("drag", shots.pan, 30000);
+
+  assert.equal(back.center, 5051, "Shift-drag did not reverse pan");
+  assert.equal(back.hit, undefined, "Shift-drag opened a plaque");
+  assert(shots.drag.equals(shots.home), "Shift-drag did not restore the field");
+
+  await page.keyboard.press("=");
+  await pose("zoom", shots.drag, 30000, 5);
+
+  await run("restore");
+  await pose("reset", shots.zoom, 30000);
+  assert(shots.reset.equals(shots.home), "Zoom did not reset");
 }
 
-async function inspect(page, run, photo, reduced) {
+async function edits({ run, pose, transfer, shots, pixels }) {
+  await transfer("edit", 10000, 5000);
+  pixels.edit = difference(shots.reset, shots.edit).visible;
+  assert(pixels.edit > 500, "Node and edge edit was not visible");
+
+  await transfer("lose", 10000, 5000);
+  assert(shots.lose.equals(shots.edit), "Device recovery did not restore the edited scene");
+
+  await transfer("precision", 10007, 5002);
+
+  await run("select");
+  await pose("selected", shots.precision, 40);
+  precision(shots.precision, shots.selected);
+
+  await run("restore");
+  await pose("field", shots.selected, 30000);
+  assert(shots.field.equals(shots.edit), "Restoring the camera changed the edited scene");
+}
+
+async function approach({ page, pose, shots }) {
+  await page.mouse.move(480, 320);
+  const hovered = await pose("hover", shots.field, 20);
+  assert.equal(hovered.hover, 5051, "Pointer hover missed the center");
+
+  await page.mouse.wheel({ deltaY: -800 });
+  await pose("wheel", shots.hover, 30000, 5);
+
+  await page.mouse.wheel({ deltaY: -800 });
+  const zoomed = await pose("detail", shots.wheel, 30000, 5);
+  assert(zoomed.close && zoomed.center === 5051, "Zoom did not reach the detail band");
+
+  await page.mouse.move(480, 700);
+  const plain = await pose("close", shots.detail, 50);
+  assert.equal(plain.hover, 0);
+
+  // At exp(1) zoom the white center has a 21.75px radius, not 8px.
+  for (const x of [461, 480, 499]) {
+    const i = (320 * 960 + x) * 4;
+    assert(shots.close[i] > 220 && shots.close[i + 1] > 235 && shots.close[i + 2] > 220, `No core at ${x}`);
+  }
+
+  return plain;
+}
+
+async function inspect({ page, run, photo }, reduced, before, plain) {
   await page.mouse.click(480, 320);
-  const { hit, native, state, leases, samples, rect, stone, letters, early, late } = await run("opened");
+  const opened = await run("opened");
+  const { hit, native, state, leases, samples, rect, stone, letters, early, late } = opened;
+
+  const image = await photo(reduced ? "reduced" : "plaque", rect);
+  const selected = await photo(reduced ? "reduced-selection" : "selection");
+
+  unchanged(before, opened, "selection");
+  assert(difference(plain, selected).visible > 20, "Missing selection highlight");
 
   assert.equal(hit, 5051);
   assert.equal(state, "live");
@@ -211,7 +261,6 @@ async function inspect(page, run, photo, reduced) {
     assert(early > 1000 && late > 1000, `No progressive bloom: ${early}, ${late}, UBO ${samples}`);
   }
 
-  const image = await photo(reduced ? "reduced" : "plaque", rect);
   let relief = 0;
 
   for (let i = 0; i < image.length; i += 4) {
@@ -220,7 +269,7 @@ async function inspect(page, run, photo, reduced) {
   }
 
   assert(relief > 5000, `Only ${relief} textured pixels in the composited plaque`);
-  return { image, bloom_frames: samples.length, early, late, relief };
+  return { bloom_frames: samples.length, early, late, relief };
 }
 
 async function idle(run) {
@@ -229,6 +278,7 @@ async function idle(run) {
   for (const key of ["frames", "submits", "uploads", "transfers", "bytes"])
     assert.equal(after[key] - before[key], 0, `${key} at rest`);
 
+  assert.deepEqual(after.stats, before.stats, "Atlas changed at rest");
   assert.equal(after.raf, 0, "Frame loop survived rest");
   assert.equal(after.timers, 0, "Timer survived rest");
 }
@@ -240,6 +290,8 @@ async function retire(run) {
   assert.equal(left.state, "disposed");
   assert.equal(left.canvases, 0);
 
+  assert.equal(left.controls_restored, true, "Controls left focus or touch policy behind");
+
   assert.equal(left.leases, 0);
   assert.deepEqual(left.resources, []);
   assert.equal(left.timers, 0);
@@ -249,13 +301,14 @@ async function retire(run) {
   const stopped = await run("stop");
   assert.equal(stopped.released, true);
 
-  assert.equal(stopped.timers + stopped.raf, 0);
+  for (const key of ["timers", "raf", "observers", "listeners", "performance_observers", "idle_tasks"])
+    assert.equal(stopped[key], 0, `Leaked ${key}: ${JSON.stringify(stopped.listener_types)}`);
+
   assert.deepEqual(stopped.resources, []);
 }
 
-async function trial(page, backend, url, directory, reduced) {
-  const run = (name) => page.evaluate((method) => window.demo[method](), name);
-  const photo = photographer(page, backend, directory);
+async function trial(context, url, reduced) {
+  const { page, backend, run, photo } = context;
 
   await page.emulateMediaFeatures([
     { name: "prefers-reduced-motion", value: reduced ? "reduce" : "no-preference" },
@@ -269,7 +322,8 @@ async function trial(page, backend, url, directory, reduced) {
   await idle(run);
 
   if (reduced) {
-    await inspect(page, run, photo, true);
+    const initial = await photo("reduced-initial");
+    await inspect(context, true, ready, initial);
     await idle(run);
     await retire(run);
 
@@ -280,23 +334,32 @@ async function trial(page, backend, url, directory, reduced) {
   assert(hits.found > 0 && hits.found < hits.runs && hits.hit_ms < 0.5, JSON.stringify(hits));
   assert(hits.intersections > 0 && hits.intersections < hits.runs && hits.ray_ms < 0.5, JSON.stringify(hits));
 
-  const initial = await photo("initial");
-  const { trimmed, ...coverage } = await scrub(page, run, photo, backend, initial);
+  await photo("initial");
+  const sequence_context = { ...context, ...sequence(context, ready) };
 
-  const { moved, ...motion } = await orbit(page, run, photo, backend, initial);
+  const base = await scrub(sequence_context);
+  const motion = await orbit(sequence_context);
   await idle(run);
 
-  await approach(page, run);
-  const { image: plaque, ...bloom } = await inspect(page, run, photo, false);
+  await travel(sequence_context);
+  const camera = await run("status");
+
+  const deltas = {
+    packs: camera.stats.packs - ready.stats.packs, uploads: camera.stats.uploads - ready.stats.uploads,
+    driver_transfers: camera.transfers - ready.transfers, driver_bytes: camera.bytes - ready.bytes,
+  };
+
+  await edits(sequence_context);
+  const plain = await approach(sequence_context);
+  const bloom = await inspect(context, false, plain, context.shots.close);
 
   await idle(run);
   await retire(run);
 
   console.log(`atlas ${backend} ${ready.adapter}:`, {
     nodes: ready.stats.nodes, edges: ready.stats.edges, hit_ms: round(hits.hit_ms), ray_ms: round(hits.ray_ms),
-    ...motion, ...coverage, ...bloom, idle_frames: 0, idle_uploads: 0, leaked_resources: 0, leaked_timers: 0,
+    ...motion, ...base, ...bloom, camera: deltas, visible_pixels: sequence_context.pixels,
   });
-  return { initial, trimmed, moved, plaque };
 }
 
 export async function check_atlas(browser, url, directory) {
@@ -308,6 +371,7 @@ export async function check_atlas(browser, url, directory) {
   for (const backend of ["webgpu", "webgl2"]) {
     const page = await browser.newPage();
     const errors = [];
+
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (entry) => {
       if (entry.type() === "error") errors.push(entry.text());
@@ -321,8 +385,16 @@ export async function check_atlas(browser, url, directory) {
       const session = await page.createCDPSession();
       await session.send("Emulation.setFocusEmulationEnabled", { enabled: true });
 
-      legs[backend] = await trial(page, backend, url, directory, false);
-      await trial(page, backend, url, directory, true);
+      const shots = {};
+      const run = (name) => page.evaluate((method) => window.demo[method](), name);
+      const photo = photographer(page, backend, directory, shots);
+
+      const context = { page, backend, run, shots, photo };
+
+      await trial(context, url, false);
+      await trial(context, url, true);
+
+      legs[backend] = shots;
       assert.deepEqual(errors, []);
     } catch (error) {
       console.error(backend, errors, await page.evaluate(() => window.demo?.status()));
@@ -332,9 +404,14 @@ export async function check_atlas(browser, url, directory) {
     }
   }
 
+  const mismatches = [];
+
   for (const [name, a] of Object.entries(legs.webgpu)) {
     const delta = difference(a, legs.webgl2[name]);
+
     console.log(`atlas parity ${name}:`, delta);
-    assert(delta.changed < 12000 && delta.mean < 2, `Backends disagree on ${name}`);
+    if (delta.changed) mismatches.push(name);
   }
+
+  assert.deepEqual(mismatches, [], "Expected exact RGBA parity on every atlas and plaque pose");
 }

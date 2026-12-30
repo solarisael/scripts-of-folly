@@ -3,21 +3,23 @@ import { gpu_lifecycle } from "../gpu/admission.js";
 import { claim_output } from "../gpu/snapshot.js";
 import { scene_for } from "../scene/index.js";
 import { add_atlas_planes } from "./planes.js";
-import { create_spatial } from "./world.js";
+import { open_world } from "./world.js";
 import { SPATIAL_LAYOUT } from "../engine/abi.generated.js";
 
-export { create_spatial };
+export { create_spatial } from "./world.js";
+export { attach_atlas_controls } from "./input.js";
 export { SPATIAL_FLAG, SPATIAL_LOD, SPATIAL_LAYOUT } from "../engine/abi.generated.js";
 
-function presentation(world, doc, options, signal) {
+function presentation({ world, read_frame }, doc, options, signal) {
   const clock = doc.defaultView?.performance ?? globalThis.performance;
   const stats = { uploads: 0, bytes: 0, packs: 0, pack_ms: 0, last_pack_ms: 0, nodes: 0, edges: 0 };
 
-  let previous, timestamp, generation, packet;
+  const packet = { ids: [0, 0], slots: [0, 0] };
+  let previous, timestamp, sampled;
 
   function wants_frame(now) {
     timestamp = now;
-    packet = null;
+    sampled = false;
 
     if (!world.awake) {
       previous = undefined;
@@ -42,18 +44,17 @@ function presentation(world, doc, options, signal) {
   }
 
   function read() {
-    if (packet) {
-      // An intervening allocation may have detached both borrowed views.
-      if (!packet.nodes.buffer.byteLength) packet = world.pack();
-      return packet;
-    }
+    if (sampled) return packet.nodes.buffer.byteLength ? packet : read_frame(packet);
 
+    const generation = packet.generation;
     const start = clock.now();
-    packet = world.pack();
+    read_frame(packet);
+
+    sampled = true;
     notify(options.on_frame, timestamp);
 
+    stats.last_pack_ms = 0;
     if (generation === packet.generation) return packet;
-    generation = packet.generation;
 
     stats.packs++;
     stats.last_pack_ms = clock.now() - start;
@@ -130,14 +131,19 @@ export async function create_atlas(canvas, options = {}) {
   }
 }
 
-async function open_atlas(canvas, options, held) {
-  const doc = canvas.ownerDocument;
-  const view = doc.defaultView ?? globalThis;
-  const size = {
+function initial_size(canvas, options) {
+  const view = canvas.ownerDocument.defaultView ?? globalThis;
+
+  return {
     width: options.width ?? (canvas.clientWidth || canvas.width),
     height: options.height ?? (canvas.clientHeight || canvas.height),
     pixel_ratio: options.dpr ?? (view.devicePixelRatio || 1),
   };
+}
+
+async function open_atlas(canvas, options, held) {
+  const doc = canvas.ownerDocument;
+  const size = initial_size(canvas, options);
 
   const controller = new AbortController();
   const signal = gpu_lifecycle(doc).signalFor({
@@ -147,8 +153,10 @@ async function open_atlas(canvas, options, held) {
   signal.throwIfAborted();
 
   const queue = requests(signal, size);
-  const world = create_spatial({ doc, width: size.width, height: size.height, dpr: size.pixel_ratio }, queue.request);
-  const frame = presentation(world, doc, options, signal);
+  const source = open_world({ doc, width: size.width, height: size.height, dpr: size.pixel_ratio }, queue.request);
+
+  const { world } = source;
+  const frame = presentation(source, doc, options, signal);
 
   const scene = scene_for(doc);
   const layer = scene.layer(doc.createElement("div"));
@@ -181,7 +189,7 @@ async function open_atlas(canvas, options, held) {
     add_atlas_planes(output, layer, frame.read, frame.upload);
     queue.attach(output);
 
-    return atlas_controls(world, output, size, frame, queue, dispose);
+    return atlas_controls(world, output, size, frame, queue, dispose, signal);
   } catch (error) {
     // A route abort disposes the compositor while its open is pending.
     // Propagate that cancellation rather than the teardown's rejection.
@@ -193,13 +201,17 @@ async function open_atlas(canvas, options, held) {
   }
 }
 
-function atlas_controls(world, output, size, frame, queue, dispose) {
+function atlas_controls(world, output, size, frame, queue, dispose, signal) {
   return {
     node: world.node, edge: world.edge, territory: world.territory, anchor: world.anchor,
     remove_node: world.remove_node, remove_edge: world.remove_edge, remove_territory: world.remove_territory,
     target: world.target, highlight: world.highlight, slice: world.slice,
     orbit: world.orbit, pan: world.pan, zoom: world.zoom, fly_to: world.fly_to,
+    zoom_at: world.zoom_at, snap: world.snap, halt: world.halt, constrain: world.constrain, signal,
     hit: world.hit, ray: world.ray, render: queue.request, dispose,
+    get hovered() { return world.hovered; },
+    get selected() { return world.selected; },
+    get slice_range() { return world.slice_range; },
     get stats() { return { ...frame.stats, frames: output.stats.frames }; },
     get disposed() { return world.disposed; },
     get backend() { return output.backend; },

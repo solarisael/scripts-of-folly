@@ -1,5 +1,5 @@
 use super::{Edge, LIMIT, Motion, Node, SPATIAL_FLAG_HIDDEN, Territory, World};
-use crate::{math::decay, order::sort_by};
+use crate::math::decay;
 use alloc::vec::Vec;
 
 fn mix(mut x: u32) -> u32 {
@@ -17,16 +17,19 @@ impl Slots {
     fn bucket(&self, id: u32) -> usize {
         let mask = self.0.len() - 1;
         let mut i = mix(id) as usize & mask;
+
         while self.0[i].0 != 0 && self.0[i].0 != id {
             i = (i + 1) & mask;
         }
+
         i
     }
 
-    fn get(&self, id: u32) -> Option<usize> {
+    pub(super) fn get(&self, id: u32) -> Option<usize> {
         if id == 0 || self.0.is_empty() {
             return None;
         }
+
         let (key, slot) = self.0[self.bucket(id)];
         (key == id).then_some(slot)
     }
@@ -41,28 +44,34 @@ impl Slots {
         if slot * 4 >= self.0.len() * 3 {
             let size = (self.0.len() * 2).max(8);
             let old = core::mem::replace(&mut self.0, alloc::vec![(0, 0); size]);
+
             for (key, index) in old {
                 if key != 0 {
                     self.put(key, index);
                 }
             }
         }
+
         self.put(id, slot);
     }
 
     fn remove(&mut self, id: u32, moved: Option<u32>) {
         let mut i = self.bucket(id);
         let (_, slot) = core::mem::take(&mut self.0[i]);
+
         // Repair the probe chain across the hole before remapping the
         // record that swap_remove moved into this dense slot.
         loop {
             i = (i + 1) & (self.0.len() - 1);
             let (key, index) = core::mem::take(&mut self.0[i]);
+
             if key == 0 {
                 break;
             }
+
             self.put(key, index);
         }
+
         if let Some(key) = moved {
             self.put(key, slot);
         }
@@ -150,10 +159,12 @@ impl World {
             if *old == territory {
                 return false;
             }
+
             *old = territory;
         } else {
             self.territories.push((id, territory));
         }
+
         true
     }
 
@@ -161,6 +172,7 @@ impl World {
         let Some(i) = self.territories.iter().position(|(key, _)| *key == id) else {
             return false;
         };
+
         self.territories.swap_remove(i);
         true
     }
@@ -189,24 +201,27 @@ impl World {
 
         match self.node_slots.get(node.id) {
             Some(i) => {
-                let old = &self.nodes[i];
+                let old = &mut self.nodes[i];
+                let canceled = old.target.take().is_some();
+                self.moving -= usize::from(canceled);
 
                 if *old == node {
-                    return false;
+                    return canceled;
                 }
 
                 self.index_dirty |= old.position != node.position || old.radius != node.radius;
-                self.moving -= usize::from(old.target.is_some());
-                self.nodes[i] = node;
+                self.order_dirty |= old.visible() != node.visible();
+                *old = node;
             }
             None => {
                 self.node_slots.append(node.id, self.nodes.len());
                 self.nodes.push(node);
                 self.index_dirty = true;
+                self.order_dirty = true;
             }
         }
 
-        self.dirty = true;
+        self.data_dirty = true;
         true
     }
 
@@ -214,16 +229,19 @@ impl World {
         let Some(i) = self.node_slots.get(id) else {
             return false;
         };
+
         let old = self.nodes.swap_remove(i);
         self.node_slots.remove(id, self.nodes.get(i).map(|n| n.id));
-
         self.moving -= usize::from(old.target.is_some());
+
         for j in (0..self.edges.len()).rev() {
             let edge = &self.edges[j];
+
             if edge.src == id || edge.dst == id {
                 self.remove_edge_at(j);
             }
         }
+
         self.endpoints.clear();
 
         if self.hover == id {
@@ -235,7 +253,8 @@ impl World {
         }
 
         self.index_dirty = true;
-        self.dirty = true;
+        self.order_dirty = true;
+        self.data_dirty = true;
         true
     }
 
@@ -243,6 +262,7 @@ impl World {
         let Some(i) = self.node_slots.get(id) else {
             return false;
         };
+
         let node = &mut self.nodes[i];
         let goal = node
             .target
@@ -263,6 +283,7 @@ impl World {
         self.moving -= usize::from(node.target.is_some());
         node.target = next;
         self.moving += usize::from(node.target.is_some());
+
         true
     }
 
@@ -284,6 +305,7 @@ impl World {
         }
 
         self.index_dirty |= changed;
+        self.data_dirty |= changed;
         changed
     }
 
@@ -298,7 +320,6 @@ impl World {
             changed |= self.move_nodes(dt_ms);
         }
 
-        self.dirty |= changed;
         changed
     }
 
@@ -315,9 +336,11 @@ impl World {
             Some(i) if self.edges[i] == edge => return false,
             Some(i) => {
                 let old = &self.edges[i];
+
                 if (old.src, old.dst) != (edge.src, edge.dst) {
                     self.endpoints.clear();
                 }
+
                 self.edges[i] = edge;
             }
             None => {
@@ -326,7 +349,8 @@ impl World {
                 self.endpoints.clear();
             }
         }
-        self.dirty = true;
+
+        self.data_dirty = true;
         true
     }
 
@@ -343,29 +367,9 @@ impl World {
 
         self.remove_edge_at(i);
         self.endpoints.clear();
-        self.dirty = true;
+        self.data_dirty = true;
 
         true
-    }
-
-    pub(super) fn resolve_endpoints(&mut self) {
-        if !self.endpoints.is_empty() {
-            return;
-        }
-
-        // Both IDs were checked on insertion. Removal always cascades.
-        self.endpoints.reserve(self.edges.len());
-        for (i, edge) in self.edges.iter().enumerate() {
-            let src = self.node_slots.get(edge.src).unwrap();
-            let dst = self.node_slots.get(edge.dst).unwrap();
-            self.endpoints.push([i, src, dst]);
-        }
-
-        if !self.edges.is_sorted_by_key(|e| e.id) {
-            sort_by(&mut self.endpoints, |a, b| {
-                self.edges[a[0]].id.cmp(&self.edges[b[0]].id)
-            });
-        }
     }
 
     pub(super) fn highlight(&mut self, hover: u32, selected: u32) -> bool {
@@ -378,7 +382,6 @@ impl World {
 
         self.hover = hover;
         self.selected = selected;
-        self.dirty = true;
 
         true
     }

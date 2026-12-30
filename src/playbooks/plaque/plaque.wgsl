@@ -238,7 +238,9 @@ fn gleam(normal: vec3f, toward: vec3f, tightness: f32) -> f32 {
 
 @fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
   let size = win.resolution / win.pixel_ratio;
-  let point = uv * size;
+  // Interpolated UVs can straddle a grain cell at the same pixel on the
+  // two backends. Evaluate the stone at the physical texel center.
+  let point = (floor(uv * win.resolution) + 0.5) / win.pixel_ratio;
   var slab: Slab;
   slab.center = size * 0.5;
   slab.half_size = size * 0.5 - win.frame_inset;
@@ -274,7 +276,9 @@ fn gleam(normal: vec3f, toward: vec3f, tightness: f32) -> f32 {
   ) / step_px;
   let normal = normalize(vec3f(-slope, 1.0));
 
-  let drift = win.time * win.motion * 0.11 + win.seed * 6.0;
+  // The last frame can land a display period past the end of the bloom.
+  // Settle the sun at the same angle regardless of the display clock.
+  let drift = (bloom - 1.0) * win.motion * 0.035 + win.seed * 6.0;
   let morning = normalize(vec3f(-0.62 + sin(drift) * 0.22, -0.7, 0.62));
   let to_pointer = vec3f(win.light.xy - point, 64.0);
   let reach = length(to_pointer);

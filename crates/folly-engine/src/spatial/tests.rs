@@ -16,15 +16,23 @@ fn buffers(e: &mut DocumentEngine, h: u32) -> (&[f32], &[f32]) {
     let ep = e.spatial_edges_ptr(h);
     let mp = e.spatial_matrix_ptr(h);
     let op = e.spatial_origin_ptr(h);
+    let sp = e.spatial_slice_ptr(h);
     let nl = e.spatial_nodes_len(h);
     let el = e.spatial_edges_len(h);
     let world = e.spatial.get(h).unwrap();
     assert_eq!(mp, world.camera.matrix().as_ptr() as usize);
     assert_eq!(op, world.camera.origin().as_ptr() as usize);
+    assert_eq!(sp, world.camera.slice_params().as_ptr() as usize);
     let (nodes, node_padding) = world.packed_nodes.split_at(nl as usize);
     let (edges, edge_padding) = world.packed_edges.split_at(el as usize);
-    for tail in [node_padding, edge_padding] {
-        assert!(tail.len() < super::SPATIAL_LAYOUT_ROW_FLOATS as usize);
+    let row = super::SPATIAL_LAYOUT_ROW_FLOATS as usize;
+    for (len, tail) in [(nodes.len(), node_padding), (edges.len(), edge_padding)] {
+        let padding = if len > row {
+            len.next_multiple_of(row) - len
+        } else {
+            0
+        };
+        assert_eq!(tail.len(), padding);
         assert!(tail.iter().all(|&value| value == 0.0));
     }
     assert_eq!(nl as usize, nodes.len());
@@ -37,6 +45,20 @@ fn buffers(e: &mut DocumentEngine, h: u32) -> (&[f32], &[f32]) {
 fn exact<const N: usize>(row: &[f32], expected: [f32; N]) {
     let actual: &[f32; N] = row.try_into().unwrap();
     assert_eq!(actual.map(f32::to_le_bytes), expected.map(f32::to_le_bytes));
+}
+
+#[test]
+fn interrupt_a_bounded_pan_without_republishing_geometry() {
+    let (mut e, h) = atlas();
+    let data = e.spatial_pack(h);
+    assert!(e.spatial_pan(h, -200.0, 0.0));
+    assert!(e.spatial_constrain(h, -50.0, -50.0, -50.0, 50.0, 50.0, 50.0, 0.0));
+    assert!(e.spatial_step(h, 100.0));
+    assert!(e.spatial_halt(h));
+    let x = e.spatial.get(h).unwrap().camera.origin()[0];
+    assert!((31.0..32.0).contains(&x));
+    assert!(!e.spatial_step(h, 1000.0));
+    assert_eq!(e.spatial_generation(h), data);
 }
 
 #[test]
@@ -56,10 +78,9 @@ fn zoom_at_world_limit_keeps_center_disc_and_crossing_edge() {
         assert_eq!(*camera.origin(), [0.0, 0.0, z]);
         assert_eq!(camera.matrix()[15], 20.0);
         let (nodes, edges) = buffers(&mut e, h);
-        assert_eq!(nodes.len(), 12);
-        assert_eq!(&nodes[..3], &[400.0, 200.0, 20.0]);
-        assert!((edges[0] + 1.0).abs() < 0.001 && (edges[2] - 801.0).abs() < 0.001);
-        assert_eq!((edges[1], edges[3]), (200.0, 200.0));
+        assert_eq!(nodes.len(), 36);
+        exact(&nodes[..4], [0.0, 0.0, z, 1.0]);
+        exact(edges, [-40.0, 0.0, z, 2.0, 40.0, 0.0, z, 1.0]);
     }
 }
 
@@ -77,51 +98,107 @@ fn coincident_nodes_draw_and_pick_by_id_across_branches() {
 }
 
 #[test]
-fn texels_preserve_rgba_order_slice_highlight_and_edge_direction() {
+fn texels_preserve_world_geometry_straight_rgba_ids_and_edge_direction() {
     let (mut e, h) = atlas();
+    let id = 0xf123_4567;
+    e.spatial_node(h, id, 100.0, 20.0, -10.0, 4.0, 0xff00_8040, 7, 1.5, 0);
     e.spatial_node(h, 1, 0.0, 0.0, 0.0, 3.0, 0x2040_80ff, 13, 2.5, 0);
-    e.spatial_node(h, 2, 100.0, 20.0, -10.0, 4.0, 0xff00_8040, 7, 1.5, 0);
-    e.spatial_edge(h, 1, 1, 2, 1.25, 9, 2);
-    e.spatial_highlight(h, 1, 2);
+    e.spatial_edge(h, 1, 1, id, 1.25, 9, 2);
+    e.spatial_highlight(h, 1, id);
     e.spatial_slice(h, -5.0, 5.0, 10.0);
+
     let generation = e.spatial_pack(h);
     assert_eq!(e.spatial_generation(h), generation);
     let camera = &e.spatial.get(h).unwrap().camera;
-    let [x, y, r, far] = camera.project([100.0, 20.0, -10.0], 4.0).unwrap();
-    let near = camera.project([0.0; 3], 3.0).unwrap()[3];
+    let [x, y, _, _] = camera.project([100.0, 20.0, -10.0], 4.0).unwrap();
+    assert_eq!(camera.alpha(-10.0), 0.5);
+    assert_eq!(*camera.slice_params(), [-5.0, 5.0, 10.0]);
+
     let (nodes, edges) = buffers(&mut e, h);
-    let (back, front) = nodes.split_at(12);
+    let (first, second) = nodes.split_at(12);
     let b = 128.0 / 255.0;
     let g = 64.0 / 255.0;
-    let a = 32.0 / 255.0;
+    let r = 32.0 / 255.0;
     exact(
-        back,
-        [x, y, r, far, 1.0, 0.0, b, g * 0.5, 7.0, 1.5, 0.0, 1.0],
+        first,
+        [0.0, 0.0, 0.0, 3.0, r, g, b, 1.0, 13.0, 2.5, 1.0, 0.0],
     );
     exact(
-        front,
-        [512.0, 384.0, 3.0, near, a, g, b, 1.0, 13.0, 2.5, 1.0, 0.0],
+        second,
+        [
+            100.0, 20.0, -10.0, 4.0, 1.0, 0.0, b, g, 7.0, 1.5, 17767.0, 61731.0,
+        ],
     );
-    exact(edges, [512.0, 384.0, x, y, 1.25, 0.5, 9.0, 2.0]);
+    exact(edges, [0.0, 0.0, 0.0, 1.25, 100.0, 20.0, -10.0, 9.0]);
+
+    assert_eq!(e.spatial_hover_slot(h), 1);
+    assert_eq!(e.spatial_selected_slot(h), 2);
+    e.spatial_highlight(h, 0, 0);
+    assert_eq!(e.spatial_hover_slot(h), 0);
+    assert_eq!(e.spatial_selected_slot(h), 0);
     assert_eq!(e.spatial_pack(h), generation);
 
-    e.spatial_highlight(h, 0, 0);
-    let cleared = e.spatial_pack(h);
-    assert_ne!(cleared, generation);
-    let (nodes, _) = buffers(&mut e, h);
-    assert_eq!(&nodes[10..12], &[0.0, 0.0]);
-    assert_eq!(&nodes[22..24], &[0.0, 0.0]);
     e.spatial_slice(h, -5.0, 5.0, 0.0);
-    assert_ne!(e.spatial_pack(h), cleared);
-    assert_eq!(e.spatial_nodes_len(h), 12);
-    assert_eq!(e.spatial_edges_len(h), 0);
+    assert_eq!(e.spatial_pack(h), generation);
+    assert_eq!(e.spatial_nodes_len(h), 24);
+    assert_eq!(e.spatial_edges_len(h), 8);
     assert_eq!(e.spatial_hit(h, x, y, 0.0), 0);
     assert_eq!(e.spatial_ray(h, 100.0, 20.0, 10.0, 0.0, 0.0, -1.0), 0);
+
     for (lo, hi) in [(0.0, 0.0), (5.0, -5.0), (-5.0, f32::INFINITY)] {
         e.spatial_slice(h, lo, hi, 0.0);
-        assert_eq!(e.spatial_hit(h, x, y, 0.0), 2);
-        assert_eq!(e.spatial_ray(h, 100.0, 20.0, 10.0, 0.0, 0.0, -1.0), 2);
+        assert_eq!(e.spatial_hit(h, x, y, 0.0), id);
+        assert_eq!(e.spatial_ray(h, 100.0, 20.0, 10.0, 0.0, 0.0, -1.0), id);
+        assert_eq!(e.spatial_generation(h), generation);
     }
+}
+
+#[test]
+fn camera_motion_and_highlights_never_dirty_the_world_buffers() {
+    let (mut e, h) = atlas();
+    e.spatial_node(h, 1, 50.0, 40.0, 0.0, 2.0, u32::MAX, 0, 1.0, 0);
+    e.spatial_node(h, 2, 1.0, 2.0, 3.0, 4.0, u32::MAX, 0, 1.0, 0);
+    e.spatial_edge(h, 1, 1, 2, 1.0, 0, 0);
+    assert_eq!(e.spatial_generation(h), 0);
+    let generation = e.spatial_pack(h);
+    assert_ne!(generation, 0);
+    let np = e.spatial_nodes_ptr(h);
+    let ep = e.spatial_edges_ptr(h);
+    let clean = |e: &mut DocumentEngine| {
+        assert_eq!(e.spatial_generation(h), generation);
+        assert_eq!(e.spatial_pack(h), generation);
+        assert_eq!(e.spatial_nodes_ptr(h), np);
+        assert_eq!(e.spatial_edges_ptr(h), ep);
+    };
+
+    assert!(e.spatial_zoom_at(h, 562.0, 344.0, 2.0, true));
+    assert_eq!(e.spatial_hit(h, 562.0, 344.0, 0.0), 1);
+    assert!(!e.spatial_is_awake(h));
+    clean(&mut e);
+
+    assert!(e.spatial_pan(h, 40.0, -20.0));
+    assert!(e.spatial_orbit(h, 0.5, -0.2));
+    assert!(e.spatial_zoom(h, 1.5));
+    assert!(e.spatial_viewport(h, 640.0, 480.0, 1.5));
+    assert!(e.spatial_highlight(h, 2, 1));
+    assert!(e.spatial_slice(h, 20.0, 50.0, 2.0));
+    clean(&mut e);
+
+    assert!(e.spatial_step(h, 16.0));
+    clean(&mut e);
+    assert!(e.spatial_snap(h));
+    assert!(!e.spatial_is_awake(h));
+    clean(&mut e);
+
+    assert!(e.spatial_fly_to(h, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, false));
+    for _ in 0..240 {
+        e.spatial_step(h, 16.0);
+        clean(&mut e);
+    }
+    assert!(!e.spatial_is_awake(h));
+    let (nodes, edges) = buffers(&mut e, h);
+    exact(&nodes[..4], [50.0, 40.0, 0.0, 2.0]);
+    exact(edges, [50.0, 40.0, 0.0, 1.0, 1.0, 2.0, 3.0, 0.0]);
 }
 
 #[test]
@@ -148,18 +225,31 @@ fn edits_invalidate_picks_before_the_next_pack() {
 }
 
 #[test]
-fn frustum_keeps_crossing_edges_but_not_offscreen_discs_or_disjoint_edges() {
+fn packing_filters_hidden_edges_and_endpoints_not_offscreen_geometry() {
     let (mut e, h) = atlas();
     for (id, x) in [(1, -900.0), (2, 900.0), (3, 1200.0)] {
         e.spatial_node(h, id, x, 0.0, 0.0, 2.0, u32::MAX, 0, 1.0, 0);
     }
     e.spatial_edge(h, 1, 1, 2, 1.0, 11, 0);
     e.spatial_edge(h, 2, 2, 3, 1.0, 12, 0);
-    e.spatial_pack(h);
+    let generation = e.spatial_pack(h);
     let (nodes, edges) = buffers(&mut e, h);
-    assert!(nodes.is_empty());
-    assert_eq!(edges.len(), 8);
-    assert_eq!(edges[6], 11.0);
+    assert_eq!(nodes.len(), 36);
+    assert_eq!(edges.len(), 16);
+    assert_eq!((edges[7], edges[15]), (11.0, 12.0));
+
+    assert!(e.spatial_edge(h, 1, 1, 2, 1.0, 11, 1));
+    assert_eq!(e.spatial_generation(h), 0);
+    let hidden = e.spatial_pack(h);
+    assert_ne!(hidden, generation);
+    let (_, edges) = buffers(&mut e, h);
+    exact(edges, [900.0, 0.0, 0.0, 1.0, 1200.0, 0.0, 0.0, 12.0]);
+
+    assert!(e.spatial_edge(h, 1, 1, 2, 1.0, 11, 0));
+    assert!(e.spatial_node(h, 2, 900.0, 0.0, 0.0, 2.0, 0xffff_ff00, 0, 1.0, 0));
+    assert_ne!(e.spatial_pack(h), hidden);
+    assert_eq!(e.spatial_nodes_len(h), 24);
+    assert_eq!(e.spatial_edges_len(h), 0);
 }
 
 fn settle(e: &mut DocumentEngine, h: u32) {
@@ -198,9 +288,8 @@ fn camera_and_target_settle_on_the_same_packed_and_pickable_picture() {
     let x = 512.0 * (1.0 + clip(0) / clip(3));
     let y = 384.0 * (1.0 - clip(1) / clip(3));
     let (nodes, _) = buffers(&mut e, h);
-    assert!(x < 470.0 && (x - nodes[0]).abs() < 0.001);
-    assert!((y - nodes[1]).abs() < 0.001);
-    assert!((clip(2) / clip(3) - nodes[3]).abs() < 0.00001);
+    exact(&nodes[..4], [0.0, 0.0, 80.0, 3.0]);
+    assert!(x < 470.0 && (0.0..=1.0).contains(&(clip(2) / clip(3))));
     assert_eq!(e.spatial_hit(h, x, y, 0.0), 1);
     assert_eq!(e.spatial_hit(h, 512.0, 384.0, 0.0), 0);
     e.spatial_fly_to(h, 0.0, 0.0, 80.0, 1.5, 0.7, -0.4, false);
@@ -250,6 +339,19 @@ fn insert(e: &mut DocumentEngine, h: u32, id: u32, rng: &mut Random) -> Ball {
     }
 }
 
+// Nearest disc wins independently of packed order, with larger IDs winning ties.
+fn screen_hit(discs: &[(u32, [f32; 4])], x: f32, y: f32, pad: f32) -> u32 {
+    discs
+        .iter()
+        .filter(|&&(_, [cx, cy, radius, _])| {
+            let dx = f64::from(x) - f64::from(cx);
+            let dy = f64::from(y) - f64::from(cy);
+            dx * dx + dy * dy <= f64::from(radius + pad).powi(2)
+        })
+        .min_by(|a, b| a.1[3].total_cmp(&b.1[3]).then(b.0.cmp(&a.0)))
+        .map_or(0, |row| row.0)
+}
+
 // Linear, double-precision closest-point oracle. Rays start above the cloud.
 fn ray_hit(balls: &[Ball], direction: [f32; 3]) -> u32 {
     let [x, y, z] = direction.map(f64::from);
@@ -275,7 +377,7 @@ fn ray_hit(balls: &[Ball], direction: [f32; 3]) -> u32 {
 }
 
 #[test]
-fn randomized_edits_match_linear_picks_and_packed_draw_order() {
+fn randomized_edits_match_linear_picks_and_world_records() {
     let (mut e, h) = atlas();
     let mut rng = Random(0x53ce_1a29);
     let mut balls: Vec<_> = (1..=192)
@@ -297,23 +399,17 @@ fn randomized_edits_match_linear_picks_and_packed_draw_order() {
         let visible = |b: &Ball| b.visible && (lo..=hi).contains(&b.p[2]);
         let live: Vec<_> = balls.iter().copied().filter(visible).collect();
         let camera = &e.spatial.get(h).unwrap().camera;
-        let projected: Vec<_> = balls
+        let draw: Vec<_> = live
             .iter()
-            .map(|b| camera.project(b.p, b.radius).unwrap())
+            .map(|b| (b.id, camera.project(b.p, b.radius).unwrap()))
             .collect();
-        let project = |b: &Ball| projected[b.id as usize - 1];
-        let mut draw: Vec<_> = live.iter().map(|b| (b.id, project(b))).collect();
-        draw.sort_by(|a, b| b.1[3].total_cmp(&a.1[3]).then(a.0.cmp(&b.0)));
 
         // Query before packing too: a new view or edit may invalidate a previous index.
         for i in 0..32 {
             let [x, y, _, _] = draw[rng.below(draw.len() as u32) as usize].1;
             let (x, y) = (x + rng.signed(12) * 0.97, y + rng.signed(12) * 0.91);
             let pad = rng.below(5) as f32;
-            let screen = draw.iter().rev().find(|(_, [cx, cy, r, _])| {
-                (x - cx).powi(2) + (y - cy).powi(2) <= (r + pad).powi(2)
-            });
-            let expected = screen.map_or(0, |b| b.0);
+            let expected = screen_hit(&draw, x, y, pad);
             assert_eq!(e.spatial_hit(h, x, y, pad), expected, "frame={frame} i={i}");
             let [a, b, c] = live[rng.below(live.len() as u32) as usize].p;
             let d = [a + rng.signed(9), b + rng.signed(9), c - 500.0];
@@ -322,22 +418,28 @@ fn randomized_edits_match_linear_picks_and_packed_draw_order() {
         }
         let generation = e.spatial_pack(h);
         let (nodes, edges) = buffers(&mut e, h);
-        assert_eq!(nodes.len(), draw.len() * 12);
-        for (row, (id, [x, y, r, z])) in nodes.chunks_exact(12).zip(draw) {
+        let mut rows = nodes.chunks_exact(12);
+        for ball in balls.iter().filter(|b| b.visible) {
+            let [x, y, z] = ball.p;
+            let r = ball.radius;
+            let id = ball.id as f32;
             exact(
-                row,
-                [x, y, r, z, 1.0, 1.0, 1.0, 1.0, id as f32, 1.0, 0.0, 0.0],
+                rows.next().unwrap(),
+                [x, y, z, r, 1.0, 1.0, 1.0, 1.0, id, 1.0, id, 0.0],
             );
         }
+        assert!(rows.next().is_none() && rows.remainder().is_empty());
+
         let mut rows = edges.chunks_exact(8);
         for pair in balls
             .chunks_exact(2)
-            .filter(|pair| pair.iter().all(visible))
+            .filter(|p| p[0].visible && p[1].visible)
         {
-            let (a, b) = (project(&pair[0]), project(&pair[1]));
+            let [x, y, z] = pair[0].p;
+            let [a, b, c] = pair[1].p;
             exact(
                 rows.next().unwrap(),
-                [a[0], a[1], b[0], b[1], 2.0, 1.0, pair[0].id as f32, 0.0],
+                [x, y, z, 2.0, a, b, c, pair[0].id as f32],
             );
         }
         assert!(rows.next().is_none() && rows.remainder().is_empty());
@@ -376,28 +478,28 @@ fn atlas_10k_inside_cloud() {
     for (label, slice) in [("inside cloud", 0.0), ("sliced cloud", 60.0)] {
         e.spatial_slice(h, -slice, slice, 10.0);
         e.spatial_pack(h);
-        let (nodes, _) = buffers(&mut e, h);
-        let draw: Vec<_> = nodes
-            .chunks_exact(12)
-            .map(|row| (row[0], row[1], row[2], row[8] as u32))
+        assert_eq!(e.spatial_nodes_len(h), 120_000);
+        let world = e.spatial.get(h).unwrap();
+        let camera = &world.camera;
+        let draw: Vec<_> = world
+            .nodes
+            .iter()
+            .filter(|n| camera.alpha(n.position[2]) > 0.0)
+            .filter_map(|n| Some((n.id, camera.project(n.position, n.radius)?)))
             .collect();
         assert!(!draw.is_empty());
         let mut samples = Vec::with_capacity(n);
         for i in 0..n {
             let (x, y) = if i % 2 == 0 {
-                let (x, y, _, _) = draw[rng.below(draw.len() as u32) as usize];
+                let [x, y, _, _] = draw[rng.below(draw.len() as u32) as usize].1;
                 (x, y)
             } else {
                 (rng.below(1024) as f32, rng.below(768) as f32)
             };
             let pad = rng.below(5) as f32;
-            let expected = draw.iter().rev().find(|&&(cx, cy, radius, _)| {
-                let dx = f64::from(x) - f64::from(cx);
-                let dy = f64::from(y) - f64::from(cy);
-                dx * dx + dy * dy <= f64::from(radius + pad).powi(2)
-            });
+            let expected = screen_hit(&draw, x, y, pad);
             let (id, ms) = time_ms(|| e.spatial_hit(h, x, y, pad));
-            assert_eq!(id, expected.map_or(0, |row| row.3));
+            assert_eq!(id, expected);
             samples.push(ms);
         }
         let p95 = report(label, &mut samples);
@@ -432,11 +534,13 @@ fn atlas_10k() {
 
     // Alternate disc centers and uniform viewport samples, not one repeated cache hit.
     let n = if cfg!(debug_assertions) { 256 } else { 4096 };
+    let world = e.spatial.get(h).unwrap();
     let queries: Vec<_> = (0..n)
         .map(|i| {
             if i % 2 == 0 {
-                let j = rng.below(10_000) as usize * 12;
-                (nodes[j], nodes[j + 1])
+                let node = &world.nodes[rng.below(10_000) as usize];
+                let [x, y, _, _] = world.camera.project(node.position, node.radius).unwrap();
+                (x, y)
             } else {
                 (rng.below(1024) as f32, rng.below(768) as f32)
             }
@@ -466,12 +570,19 @@ fn atlas_10k() {
     let screen_p95 = report("screen", &mut screen);
     let ray_p95 = report("ray", &mut ray);
 
-    // Move the camera each time; a clean generation read is not a packing benchmark.
+    // Measure the camera fast path separately from real dirty packing.
     let frames = if cfg!(debug_assertions) { 3 } else { 100 };
+    let mut clean = Vec::with_capacity(frames);
     let mut packs = Vec::with_capacity(frames);
     for i in 0..frames {
         let x = if i % 2 == 0 { 2.0 } else { -2.0 };
-        e.spatial_fly_to(h, x, 0.0, 0.0, 1.0, 0.0, 0.0, true);
+        assert!(e.spatial_fly_to(h, x, 0.0, 0.0, 1.0, 0.0, 0.0, true));
+        let (current, ms) = time_ms(|| e.spatial_generation(h));
+        assert_eq!(current, generation);
+        clean.push(ms);
+
+        assert!(e.spatial_node(h, 1, x, 0.0, 0.0, 4.0, u32::MAX, 0, 1.0, 0));
+        assert_eq!(e.spatial_generation(h), 0);
         let (next, ms) = time_ms(|| e.spatial_pack(h));
         assert_ne!(next, generation);
         generation = next;
@@ -479,6 +590,7 @@ fn atlas_10k() {
         assert_eq!(e.spatial_edges_len(h), 40_000);
         packs.push(ms);
     }
+    report("camera generation", &mut clean);
     report("dirty pack", &mut packs);
     if !cfg!(debug_assertions) {
         assert!(screen_p95 < 0.5, "screen p95={screen_p95} ms");

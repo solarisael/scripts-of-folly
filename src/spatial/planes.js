@@ -7,11 +7,9 @@ const shader = shader_module(atlas, { frag: FRAG, vert: VERT });
 
 export function add_atlas_planes(compositor, layer, read_frame, on_upload) {
   function add(key, floats) {
-    const plane = {
-      viewport: [0, 0], pixel: 1, edges: Number(key === "edges"),
-      tint: [0.47, 0.66, 0.85, 1],
-    };
+    const plane = { viewport: [0, 0] };
     const set = { plane };
+    let records, data;
 
     return compositor.instanced(layer, {
       shader, label: `atlas-${key}`, vertices: 6,
@@ -25,24 +23,36 @@ export function add_atlas_planes(compositor, layer, read_frame, on_upload) {
 
         plane.viewport[0] = frame.width;
         plane.viewport[1] = frame.height;
-        plane.tint[3] = opacity;
+
+        plane.view_proj = frame.view_proj;
+        plane.origin = frame.origin;
+        plane.dpr = frame.dpr;
+
+        plane.slice = frame.slice;
+        plane.opacity = opacity;
+
+        plane.ids = frame.ids;
+        plane.slots = frame.slots;
 
         // The budget can reduce the actual target below the requested DPR.
         plane.pixel = Math.max(frame.width / size[0], frame.height / size[1]);
 
-        const records = frame[key];
-        const row = SPATIAL_LAYOUT.ROW_FLOATS;
+        if (records !== frame[key]) {
+          records = frame[key];
+          const row = SPATIAL_LAYOUT.ROW_FLOATS;
+          const length = records.length > row ? Math.ceil(records.length / row) * row : records.length;
+          data = length === records.length ? records
+            : new Float32Array(records.buffer, records.byteOffset, length);
+        }
 
-        const length = records.length > row ? Math.ceil(records.length / row) * row : records.length;
-        const data = length === records.length ? records
-          : new Float32Array(records.buffer, records.byteOffset, length);
-
-        return { data, instances: records.length / floats, generation: frame.generation, set };
+        const instances = records.length / floats;
+        plane.node_count = key === "nodes" ? instances : 0;
+        return { data, instances, generation: frame.generation, set };
       },
     });
   }
 
-  // Equal-order planes draw in insertion order. Nodes arrive far to near.
+  // Edges go under nodes. The vertex shader draws the focused slots last.
   const edges = add("edges", SPATIAL_LAYOUT.EDGE_FLOATS);
   let nodes;
 
