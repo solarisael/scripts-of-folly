@@ -210,12 +210,17 @@ if (import.meta.main) {
   // Allocator assertions can retain their source paths even in a stripped
   // build. Keep the generated module identical across CI and local homes.
   const cargo = resolve(process.env.CARGO_HOME || join(homedir(), ".cargo"));
+  const sysroot = execFileSync("rustc", ["--print", "sysroot"], { cwd: root, encoding: "utf8" }).trim();
+  const commit = execFileSync("rustc", ["-vV"], { cwd: root, encoding: "utf8" })
+    .match(/^commit-hash:\s*(\S+)/m)?.[1];
+  if (!commit) throw new Error("Missing rustc commit-hash");
   const flags = [
     // The final module is stripped. Encode resolved LEB offsets at their
     // actual width instead of retaining linker relocation padding.
     "-Clink-arg=--compress-relocations",
     `--remap-path-prefix=${root}=/folly`,
     `--remap-path-prefix=${cargo}=/cargo`,
+    `--remap-path-prefix=${join(sysroot, "lib", "rustlib", "src", "rust")}=/rustc/${commit}`,
   ];
 
   const binary = await build_engine("engine", {
