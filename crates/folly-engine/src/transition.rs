@@ -15,6 +15,7 @@ pub const TRANSITION_MODE_COVER: u32 = 0;
 pub const TRANSITION_MODE_REVEAL: u32 = 1;
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 pub(crate) struct State {
     serial: u32,
     contour_token: u32,
@@ -36,6 +37,11 @@ pub(crate) struct State {
 const MAX_STEP_MS: f64 = 100.0;
 const STALL_MS: f64 = 1000.0;
 
+#[inline(never)]
+fn valid_clock(now: f64) -> bool {
+    (0.0..f64::INFINITY).contains(&now)
+}
+
 fn coordinate(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
@@ -49,40 +55,51 @@ impl State {
         self.phase != TRANSITION_PHASE_IDLE && self.serial == token
     }
 
+    fn retire(&mut self) -> u32 {
+        self.phase = TRANSITION_PHASE_IDLE;
+        TRANSITION_ACTION_HIDE
+    }
+
+    #[inline(never)]
     pub(crate) fn on_event(&mut self, event: Event) {
-        match event {
-            Event::Stop | Event::Lost | Event::Hide(false) => self.phase = TRANSITION_PHASE_IDLE,
-            Event::Visibility(true) if self.phase == TRANSITION_PHASE_REVEALING => {
-                self.progress = 1.0;
-                self.phase = TRANSITION_PHASE_IDLE;
-            }
-            _ => {}
+        if matches!(event, Event::Stop | Event::Lost | Event::Hide(_) | Event::Visibility(true)) {
+            self.retire();
         }
     }
 
-    fn beat(&mut self, duration: f64, now: f64) {
-        self.duration = duration;
+    #[inline(never)]
+    fn step(&mut self, now: f64) -> f64 {
+        if !valid_clock(now) {
+            self.duration = 0.0;
+            return 0.0;
+        }
+        if now <= self.last { return 0.0; }
+
+        let dt = now - self.last;
         self.last = now;
-        self.elapsed = 0.0;
+        dt
     }
 
-    fn hold(&mut self) {
-        self.phase = TRANSITION_PHASE_HOLDING;
-        self.mode = TRANSITION_MODE_COVER;
-        self.progress = 1.0;
+    fn beat(&mut self, duration: f64, now: f64) {
+        self.elapsed = 0.0;
+        self.duration = duration;
+        self.step(now);
+    }
 
-        // Full paper hides the change of contour.
+    // Only switch contours before drawing or under full paper.
+    #[inline(never)]
+    fn contour(&mut self, phase: u32, progress: f32) {
+        self.phase = phase;
+        self.mode = TRANSITION_MODE_COVER;
+        self.progress = progress;
+
         self.origin = self.next_origin;
         self.contour_token = self.serial;
     }
 
     fn cover(&mut self, cover_ms: f64, now: f64) {
-        self.phase = TRANSITION_PHASE_COVERING;
-        self.mode = TRANSITION_MODE_COVER;
-        self.progress = 0.0;
-
-        self.origin = self.next_origin;
-        self.contour_token = self.serial;
+        self.contour(TRANSITION_PHASE_COVERING, 0.0);
+        self.last = 0.0;
         self.beat(cover_ms, now);
     }
 
@@ -101,9 +118,11 @@ impl State {
         self.reveal_ms = reveal_ms;
 
         match self.phase {
-            // Continue the current beat, including its clock.
-            TRANSITION_PHASE_COVERING => {}
-            TRANSITION_PHASE_HOLDING | TRANSITION_PHASE_SWAP_READY => self.hold(),
+            // Keep the current clock unless the new owner has no usable time.
+            TRANSITION_PHASE_COVERING => {
+                if !valid_clock(now) { self.duration = 0.0; }
+            }
+            TRANSITION_PHASE_HOLDING | TRANSITION_PHASE_SWAP_READY => self.contour(TRANSITION_PHASE_HOLDING, 1.0),
 
             TRANSITION_PHASE_REVEALING => self.close(cover_ms, now),
             _ => self.cover(cover_ms, now),
@@ -114,17 +133,13 @@ impl State {
 
     // Returns false when the beat is complete.
     fn advance(&mut self, now: f64) -> bool {
-        let dt = now - self.last;
-        let timed = now.is_finite() && self.last.is_finite() && dt <= STALL_MS;
-        self.last = now;
+        let dt = self.step(now);
 
-        if !timed || !self.duration.is_finite() {
-            return false;
-        }
+        if dt > STALL_MS { return false; }
 
-        self.elapsed += dt.clamp(0.0, MAX_STEP_MS);
+        self.elapsed += if dt > MAX_STEP_MS { MAX_STEP_MS } else { dt };
 
-        if self.elapsed >= self.duration {
+        if !valid_clock(self.duration) || self.elapsed >= self.duration {
             return false;
         }
 
@@ -150,12 +165,10 @@ impl State {
         }
         if phase == TRANSITION_PHASE_REVEALING {
             self.progress = 1.0;
-            self.phase = TRANSITION_PHASE_IDLE;
-
-            return TRANSITION_ACTION_HIDE;
+            return self.retire();
         }
 
-        self.hold();
+        self.contour(TRANSITION_PHASE_HOLDING, 1.0);
 
         if !self.ready {
             return TRANSITION_ACTION_DRAW;
@@ -168,7 +181,8 @@ impl State {
 
 engine_api! {
     fn transition_start(&mut self, origin_x: f32, origin_y: f32, cover_ms: f64, reveal_ms: f64, now_ms: f64) -> u32 {
-        if self.stopped { return 0; }
+        if self.stopped || self.hidden { return 0; }
+
         self.transition.start((coordinate(origin_x), coordinate(origin_y)), cover_ms, reveal_ms, now_ms)
     }
     fn transition_mark_ready(&mut self, token: u32) -> u32 {
@@ -186,8 +200,13 @@ engine_api! {
         self.transition.tick(now_ms)
     }
     fn transition_commit_swap(&mut self, token: u32, now_ms: f64) -> u32 {
+        // Hiding already retired the token, even if the swap was in flight.
+        if self.hidden { return TRANSITION_ACTION_HIDE; }
+
         let state = &mut self.transition;
+
         if !state.owns(token) || state.phase != TRANSITION_PHASE_SWAP_READY { return TRANSITION_ACTION_NONE; }
+
         state.phase = TRANSITION_PHASE_REVEALING;
         state.mode = TRANSITION_MODE_REVEAL;
         state.progress = 0.0;
@@ -199,8 +218,7 @@ engine_api! {
         if state.phase == TRANSITION_PHASE_IDLE || (token != 0 && token != state.serial) {
             return TRANSITION_ACTION_NONE;
         }
-        state.phase = TRANSITION_PHASE_IDLE;
-        TRANSITION_ACTION_HIDE
+        state.retire()
     }
     fn transition_phase(&mut self) -> u32 { self.transition.phase }
     fn transition_progress(&mut self) -> f32 { self.transition.progress }
@@ -241,7 +259,7 @@ mod tests {
         assert_eq!(e.transition_token(), 0);
         assert_eq!(e.transition_tick(old, 10.0), NONE);
         assert_eq!(e.transition_mark_ready(old), NONE);
-        assert_eq!(e.transition_commit_swap(old, 10.0), NONE);
+        assert_eq!(e.transition_commit_swap(old, 10.0), if e.hidden { HIDE } else { NONE });
         assert_eq!(e.transition_cancel(old), NONE);
     }
 
@@ -354,16 +372,17 @@ mod tests {
     #[test]
     fn clamp_hitches_but_finish_after_a_stall() {
         let mut e = DocumentEngine::new();
-        let t = e.transition_start(0.0, 0.0, 400.0, 400.0, 10.0);
-        for (now, expected) in [(0.0, 0.0), (101.0, 0.15625), (1101.0, 0.5)] {
+        let t = e.transition_start(0.0, 0.0, 400.0, 400.0, 2010.0);
+
+        for (now, expected) in [(0.0, 0.0), (2110.0, 0.15625), (3110.0, 0.5)] {
             assert_eq!(e.transition_tick(t, now), DRAW);
             assert_eq!(e.transition_progress(), expected);
         }
-        assert_eq!(e.transition_tick(t, 2102.0), DRAW);
+        assert_eq!(e.transition_tick(t, 4111.0), DRAW);
         assert_eq!(e.transition_phase(), HOLDING);
         assert_eq!(e.transition_mark_ready(t), SWAP);
-        assert_eq!(e.transition_commit_swap(t, 2102.0), DRAW);
-        assert_eq!(e.transition_tick(t, 3103.0), HIDE);
+        assert_eq!(e.transition_commit_swap(t, 4111.0), DRAW);
+        assert_eq!(e.transition_tick(t, 5112.0), HIDE);
         idle(&mut e, t);
     }
 
@@ -380,48 +399,279 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lifecycle_invalidates_tokens_except_for_persisted_hides() {
-        for event in [Event::Lost, Event::Hide(false), Event::Stop, Event::Visibility(true)] {
+    fn stages() -> impl Iterator<Item = DocumentEngine> {
+        [(COVERING, COVER), (HOLDING, COVER), (SWAP_READY, COVER),
+         (REVEALING, REVEAL), (COVERING, REVEAL)].into_iter().map(|(phase, mode)| {
             let mut e = DocumentEngine::new();
-            let t = reveal(&mut e);
-            let before = frame(&mut e);
-            e.page_hide(true);
-            assert_eq!(e.transition_token(), t);
-            assert_eq!(frame(&mut e), before);
-            e.page_show();
-            match event {
-                Event::Lost => { e.on_device_lost(); }
-                Event::Stop => e.engine_stop(),
-                Event::Hide(false) => e.page_hide(false),
-                Event::Visibility(true) => e.visibility_changed(true),
-                _ => unreachable!(),
+
+            if mode == REVEAL {
+                reveal(&mut e);
+                if phase == COVERING { e.transition_start(3.0, 4.0, 200.0, 200.0, 600.0); }
+            } else {
+                let t = e.transition_start(1.0, 2.0, 200.0, 200.0, 0.0);
+                e.transition_tick(t, 100.0);
+
+                if phase != COVERING { e.transition_tick(t, 200.0); }
+                if phase == SWAP_READY { e.transition_mark_ready(t); }
             }
-            idle(&mut e, t);
-            let next = e.transition_start(0.0, 0.0, 100.0, 100.0, 700.0);
-            assert_eq!(next == 0, event == Event::Stop);
-            assert_ne!(next, t);
+
+            assert_eq!((e.transition_phase(), e.transition_mode()), (phase, mode));
+            e
+        })
+    }
+
+    #[test]
+    fn interruptions_retire_the_owner_in_every_phase() {
+        for event in [Event::Lost, Event::Stop, Event::Hide(true), Event::Hide(false), Event::Visibility(true)] {
+            for mut e in stages() {
+                let t = e.transition_token();
+
+                match event {
+                    Event::Lost => { e.on_device_lost(); }
+                    Event::Stop => e.engine_stop(),
+                    Event::Hide(persisted) => e.page_hide(persisted),
+                    Event::Visibility(hidden) => e.visibility_changed(hidden),
+                    _ => unreachable!(),
+                }
+
+                idle(&mut e, t);
+                let next = e.transition_start(0.0, 0.0, 100.0, 100.0, 700.0);
+                assert_eq!(next == 0, !matches!(event, Event::Lost | Event::Hide(false)));
+                assert_ne!(next, t);
+            }
         }
     }
 
     #[test]
-    fn invalid_inputs_cannot_strand_a_beat() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
-            for (duration, start, tick) in [(bad, 0.0, 0.0), (100.0, bad, 0.0), (100.0, 0.0, bad)] {
-                if bad.is_finite() && duration != bad { continue; }
+    fn visibility_before_or_after_commit_never_resumes_the_reveal() {
+        for committed in [false, true] {
+            let mut e = DocumentEngine::new();
+            let t = e.transition_start(1.0, 2.0, 100.0, 200.0, 0.0);
+            e.transition_tick(t, 100.0);
+            assert_eq!(e.transition_mark_ready(t), SWAP);
+
+            if committed { assert_eq!(e.transition_commit_swap(t, 200.0), DRAW); }
+
+            e.visibility_changed(true);
+            assert_eq!(e.transition_commit_swap(t, 300.0), HIDE);
+            e.visibility_changed(false);
+            idle(&mut e, t);
+        }
+    }
+
+    #[test]
+    fn persisted_page_needs_both_show_and_visible_before_a_fresh_start() {
+        for mut e in stages() {
+            let old = e.transition_token();
+            e.page_hide(true);
+            e.visibility_changed(true);
+            idle(&mut e, old);
+            e.page_show();
+            assert_eq!(e.transition_start(1.0, 2.0, 100.0, 200.0, 700.0), 0);
+            e.visibility_changed(false);
+            let t = e.transition_start(1.0, 2.0, 100.0, 200.0, 800.0);
+            assert_ne!(t, old);
+            assert_eq!(e.transition_tick(t, 900.0), DRAW);
+            assert_eq!(e.transition_phase(), HOLDING);
+        }
+    }
+
+    #[test]
+    fn route_swaps_preserve_every_active_beat() {
+        for mut e in stages() {
+            let before = e.transition.clone();
+
+            e.route_swap();
+            assert_eq!(e.transition, before);
+            assert!(e.route_swapped());
+            assert_eq!(e.transition, before);
+        }
+    }
+
+    const BAD_CLOCKS: [f64; 4] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0];
+
+    #[test]
+    fn invalid_start_clock_ends_a_new_cover_an_inherited_cover_or_a_close() {
+        for bad in BAD_CLOCKS {
+            for mut e in stages().chain([DocumentEngine::new()]) {
+                let t = e.transition_start(3.0, 4.0, 200.0, 100.0, bad);
+
+                e.transition_tick(t, 0.0);
+                assert_eq!(e.transition_phase(), HOLDING);
+                assert_eq!(frame(&mut e), (COVER, 1.0, 3.0, 4.0, e.transition_seed()));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_tick_clock_ends_each_moving_beat() {
+        for bad in BAD_CLOCKS {
+            for mut e in stages() {
+                let t = e.transition_token();
+                let phase = e.transition_phase();
+
+                if phase == COVERING {
+                    assert_eq!(e.transition_tick(t, bad), DRAW);
+                    assert_eq!(e.transition_phase(), HOLDING);
+                } else if phase == REVEALING {
+                    assert_eq!(e.transition_tick(t, bad), HIDE);
+                    idle(&mut e, t);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_commit_clock_ends_the_reveal_on_the_next_tick() {
+        for bad in BAD_CLOCKS {
+            let mut e = DocumentEngine::new();
+            let t = e.transition_start(1.0, 2.0, 0.0, 200.0, 0.0);
+
+            e.transition_tick(t, 0.0);
+            e.transition_mark_ready(t);
+            assert_eq!(e.transition_commit_swap(t, bad), DRAW);
+            assert_eq!(e.transition_tick(t, 0.0), HIDE);
+            idle(&mut e, t);
+        }
+    }
+
+    #[test]
+    fn closing_and_committing_cannot_rewind_the_clock() {
+        let mut e = DocumentEngine::new();
+        reveal(&mut e);
+        let t = e.transition_start(5.0, 6.0, 200.0, 200.0, 0.0);
+
+        assert_eq!(e.transition_tick(t, 650.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.25);
+        assert_eq!(e.transition_tick(t, 700.0), DRAW);
+        assert_eq!(e.transition_mark_ready(t), SWAP);
+        assert_eq!(e.transition_commit_swap(t, 0.0), DRAW);
+        assert_eq!(e.transition_tick(t, 750.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.15625);
+    }
+
+    #[test]
+    fn unusable_durations_skip_cover_close_and_reveal() {
+        for duration in BAD_CLOCKS.into_iter().chain([0.0]) {
+            for closing in [false, true] {
                 let mut e = DocumentEngine::new();
-                let t = e.transition_start(bad as f32, bad as f32, duration, duration, start);
-                let xy = if bad.is_finite() { bad as f32 } else { 0.0 };
-                assert_eq!(frame(&mut e), (COVER, 0.0, xy, xy, e.transition_seed()));
-                assert_eq!(e.transition_tick(t, tick), DRAW);
-                assert_eq!(e.transition_progress(), 1.0);
+
+                if closing { reveal(&mut e); }
+
+                let t = e.transition_start(3.0, 4.0, duration, duration, 600.0);
+                assert_eq!(e.transition_tick(t, 600.0), DRAW);
+                assert_eq!(frame(&mut e), (COVER, 1.0, 3.0, 4.0, e.transition_seed()));
                 assert_eq!(e.transition_mark_ready(t), SWAP);
-                assert_eq!(e.transition_commit_swap(t, start), DRAW);
-                assert_eq!(e.transition_tick(t, tick), HIDE);
-                assert_eq!(e.transition_progress(), 1.0);
+                assert_eq!(e.transition_commit_swap(t, 600.0), DRAW);
+                assert_eq!(e.transition_tick(t, 600.0), HIDE);
                 idle(&mut e, t);
             }
         }
+    }
+
+    #[test]
+    fn nonfinite_coordinates_never_reach_the_initial_or_retargeted_contour() {
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut e = DocumentEngine::new();
+            let t = e.transition_start(bad, -7.0, 0.0, 200.0, 0.0);
+
+            assert_eq!((e.transition_origin_x(), e.transition_origin_y()), (0.0, -7.0));
+            e.transition_tick(t, 0.0);
+            e.transition_mark_ready(t);
+            e.transition_commit_swap(t, 0.0);
+            e.transition_tick(t, 100.0);
+            let next = e.transition_start(7.0, bad, 200.0, 200.0, 100.0);
+            assert_eq!((e.transition_origin_x(), e.transition_origin_y()), (0.0, -7.0));
+            e.transition_tick(next, 200.0);
+            assert_eq!((e.transition_origin_x(), e.transition_origin_y()), (7.0, 0.0));
+        }
+    }
+
+    fn random_event(e: &mut DocumentEngine, roll: u32) {
+        match roll % 32 {
+            0 if roll % 1024 == 0 => e.engine_stop(),
+            0 => e.page_hide(true),
+            1 => e.page_hide(false),
+            2 => e.page_show(),
+            3 => e.visibility_changed(true),
+            4..=5 => e.visibility_changed(false),
+            6 => { e.on_device_lost(); }
+            _ => { e.route_swap(); e.route_swapped(); }
+        }
+    }
+
+    fn random_step(e: &mut DocumentEngine, roll: u32, now: f64) {
+        let t = e.transition_token();
+        let origin = roll as f32;
+
+        match roll % 32 {
+            0..=7 => random_event(e, roll),
+            8 => { e.transition_cancel(t); }
+            9..=14 => { e.transition_start(origin, -origin, 200.0, 300.0, now); }
+            15..=18 => { e.transition_mark_ready(t); }
+            19..=22 => { e.transition_commit_swap(t, now); }
+            _ => { e.transition_tick(t, now); }
+        }
+    }
+
+    fn check_owner_and_deadline(e: &mut DocumentEngine, now: f64) {
+        let original = e.transition.clone();
+        let stale = if original.serial <= 1 { u32::MAX } else { original.serial - 1 };
+
+        assert_eq!(e.transition_mark_ready(stale), NONE);
+        assert_eq!(e.transition_tick(stale, f64::NAN), NONE);
+        assert_eq!(e.transition_commit_swap(stale, now), if e.hidden { HIDE } else { NONE });
+        assert_eq!(e.transition_cancel(stale), NONE);
+        assert_eq!(e.transition, original);
+
+        let owner = e.transition_token();
+        let expected = match original.phase {
+            COVERING if original.ready => SWAP_READY,
+            COVERING => HOLDING,
+            REVEALING => IDLE,
+            phase => phase,
+        };
+
+        for i in 1..=3 { e.transition_tick(owner, now + i as f64 * 100.0); }
+
+        assert_eq!(e.transition_phase(), expected);
+        e.transition = original;
+    }
+
+    #[test]
+    fn random_interleavings_preserve_ownership_coverage_and_beat_deadlines() {
+        let mut e = DocumentEngine::new();
+        let mut seed = 0x7a1c_ade5_u32;
+        let mut now = 0.0;
+        let mut saw_closing = false;
+
+        for _ in 0..20_000 {
+            if e.stopped { e = DocumentEngine::new(); }
+
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            now += (seed % 101) as f64;
+            let phase = e.transition_phase();
+            let (mode, p, x, y, contour) = frame(&mut e);
+
+            random_step(&mut e, seed >> 8, now);
+            let next = e.transition_phase();
+            let (m, q, a, b, seed_after) = frame(&mut e);
+
+            if e.hidden || e.stopped { assert_eq!(next, IDLE); }
+            if phase != IDLE && next == COVERING {
+                saw_closing |= m == REVEAL;
+                assert_eq!(m, mode);
+                assert!(if mode == COVER { q >= p } else { q <= p });
+            }
+            if phase != IDLE && (x, y, contour) != (a, b, seed_after) {
+                assert!(matches!(next, HOLDING | SWAP_READY));
+                assert_eq!((m, q), (COVER, 1.0));
+            }
+
+            check_owner_and_deadline(&mut e, now);
+        }
+
+        assert!(saw_closing);
     }
 
     #[test]

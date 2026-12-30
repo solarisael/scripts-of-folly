@@ -93,6 +93,25 @@ function connect(options, e, doc, active) {
   }
 
   function swap(page, previous, frozen, restored, url) {
+    function publish() {
+      try {
+        options.before_swap?.({
+          id: page.id, url, previous_root: previous.root, root: page.root, prepared: page.prepared, restored,
+        });
+      } catch (error) {
+        const pictures = page.frozen;
+        page.frozen = undefined;
+        release(pictures);
+        throw error;
+      } finally {
+        // History already changed. Leave readable HTML unless the host left.
+        if (!lifetime.signal.aborted) {
+          previous.root.replaceWith(page.root);
+          doc.title = page.title;
+        }
+      }
+    }
+
     urls.get(previous.id).scroll = frozen.scroll;
     active = page;
     pages.set(page.id, page);
@@ -104,17 +123,7 @@ function connect(options, e, doc, active) {
       if (lifetime.signal.aborted) return;
 
       try {
-        // History and Rust already committed. Publish readable HTML even
-        // if the host cannot prepare the swap. Do not mount on failure.
-        try {
-          options.before_swap?.({
-            id: page.id, url, previous_root: previous.root, root: page.root, prepared: page.prepared, restored,
-          });
-        } finally {
-          previous.root.replaceWith(page.root);
-          doc.title = page.title;
-        }
-
+        publish();
         if (!lifetime.signal.aborted) mount(page, options, router, restored);
       } finally {
         if (!lifetime.signal.aborted) browser.after_paint(page.root);

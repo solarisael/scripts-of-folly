@@ -1,14 +1,16 @@
 import { engine } from "../engine/index.js";
 import { gpu_lifecycle } from "../gpu/admission.js";
 import { create_burn } from "./burn.js";
+import { colors_of } from "./colors.js";
 
 // One controller for every mode. "burn" covers the live page with paper and
 // burns through it to the new page: the document engine drives it, and it
 // needs no View Transition. The ring controller keeps "ink", "fade" and
 // "off". Reduced motion always means "off". So does a burn without an engine:
 // the change then runs at once.
-export function page_transition(create_ring, colors_of, options = {}) {
-  const { document: doc = globalThis.document, mode = () => "ink" } = options;
+export function page_transition(create_ring, options = {}) {
+  const { open_burn_painter, ...ring_options } = options;
+  const { document: doc = globalThis.document, mode = () => "ink" } = ring_options;
   const view = doc.defaultView;
 
   const visit = gpu_lifecycle(doc).signalFor({ persistent: true });
@@ -16,12 +18,12 @@ export function page_transition(create_ring, colors_of, options = {}) {
   let burn, disposed = false;
 
   // The ring never sees "burn". It stays idle while the paper burns.
-  const ring_mode = () => {
+  ring_options.mode = () => {
     const asked = mode();
 
     return asked === "burn" ? "off" : asked;
   };
-  const ring = create_ring({ ...options, document: doc, mode: ring_mode });
+  const ring = create_ring(ring_options);
 
   const burns = () => !disposed && !visit.aborted && !motion.matches && mode() === "burn";
 
@@ -37,7 +39,7 @@ export function page_transition(create_ring, colors_of, options = {}) {
     document: doc, frames: gpu_lifecycle(doc), emit,
     colors: options.colors ?? (() => colors_of(doc.body ?? doc.documentElement)),
     cover_ms: options.cover_ms ?? 220, reveal_ms: options.reveal_ms ?? 340,
-    z_index: options.z_index ?? 50, open_painter: options.open_painter,
+    z_index: options.z_index ?? 50, open_burn_painter,
   });
 
   function dispose() {

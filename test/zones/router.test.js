@@ -3,6 +3,7 @@ import { create_zone_router, ZONE_RING } from "../../src/zones/index.js";
 import { engine } from "../../src/engine/index.js";
 import { TRANSITION_PHASE } from "../../src/engine/abi.generated.js";
 import { load } from "../../src/zones/residency.js";
+import { painted } from "../../src/gpu/snapshot.js";
 
 const absolute = path => new URL(path, "https://book.test/a").href;
 
@@ -574,6 +575,70 @@ test("prepare can read the incoming document but a resident retains only its roo
   expect(page.title).toBe("/b");
 });
 
+for (const outcome of ["aborted", "rejected"]) {
+  test(`${outcome} preparation leaves the root in the parsed document`, async () => {
+    const controller = new AbortController();
+    const failure = new Error(outcome);
+    let incoming;
+
+    const page = load(browser(new Book()), {
+      fetch: html,
+      async prepare(zone) {
+        incoming = zone;
+        if (outcome === "rejected") throw failure;
+
+        controller.abort(failure);
+      },
+    }, 2, absolute("/b"), controller.signal);
+
+    await expect(page).rejects.toBe(failure);
+    expect(incoming.root.ownerDocument).toBe(incoming.document);
+  });
+}
+
+test("the old mount stops, then before_swap, replacement and mount run in order", async () => {
+  const order = [];
+  let parsed, owner;
+  const { router, doc } = open_book({
+    prepare({ document }) { parsed = document; },
+    before_swap({ root }) {
+      owner = root.ownerDocument;
+      order.push("before_swap");
+    },
+    mount({ id }) {
+      if (id === 1) return { dispose: () => order.push("dispose") };
+
+      order.push("mount");
+    },
+  });
+  const previous = doc.root;
+  const replace = previous.replaceWith;
+  previous.replaceWith = next => {
+    replace.call(previous, next);
+    order.push("swap");
+  };
+
+  expect(await router.navigate("/b")).toBe(true);
+  expect(order).toEqual(["dispose", "before_swap", "swap", "mount"]);
+  expect(owner).not.toBe(parsed);
+  expect(owner).not.toBe(doc);
+  router.dispose();
+});
+
+test("dispose inside before_swap leaves the old root and title in place", async () => {
+  const mounts = [];
+  const { router, doc } = open_book({
+    before_swap: () => router.dispose(),
+    mount({ url }) { mounts.push(url); },
+  });
+  const first = doc.root;
+
+  expect(await router.navigate("/b")).toBe(false);
+  expect(doc.root).toBe(first);
+  expect(doc.title).toBe("/a");
+  expect(mounts).toEqual([absolute("/a")]);
+});
+
 test("before_swap sees the live previous root; on_change sees the same prepared resource after recall", async () => {
   const calls = [];
   const prepared = { bytes: 42 };
@@ -614,14 +679,20 @@ test("a throwing before_swap publishes readable HTML and reports the failure", a
 });
 
 function burn_book(options) {
-  const draws = [], clears = [];
+  const draws = [], clears = [], errors = [];
   const started = Promise.withResolvers(), warmed = Promise.withResolvers();
   const book = open_book({
     ...options,
+    on_error(error, url) {
+      expect(doc.canvas.style.display).toBe("none");
+      expect(engine(doc).api.transition_phase()).toBe(TRANSITION_PHASE.IDLE);
+      options?.on_error?.(error, url);
+      errors.push([error, url]);
+    },
     transition: {
       mode: () => "burn", cover_ms: 80, reveal_ms: 60, z_index: 91,
       colors: () => ({ ink: [0, 0, 0, 1], paper: [1, 1, 1, 1] }),
-      open_painter(canvas) {
+      async open_burn_painter(canvas) {
         return {
           draw: frame => draws.push(frame),
           clear() {
@@ -639,7 +710,17 @@ function burn_book(options) {
   doc.createElement = () => ({ style: {}, setAttribute() {}, remove() { this.isConnected = false; } });
   doc.body = { append(canvas) { doc.canvas = canvas; canvas.isConnected = true; } };
   doc.addEventListener("folly:transition-started", started.resolve);
-  return { ...book, draws, clears, warmed: warmed.promise, started: started.promise, api: engine(doc).api };
+  return { ...book, draws, clears, errors, warmed: warmed.promise, started: started.promise, api: engine(doc).api };
+}
+
+function click_link(doc, href) {
+  const anchor = { closest: () => null, matches: () => false, getAttribute: key => key === "href" ? href : null };
+  const click = Object.assign(new Event("click", { cancelable: true }), {
+    button: 0, detail: 1, clientX: 200, clientY: 300,
+  });
+  doc.closest = selector => selector === "a[href]" ? anchor : null;
+  doc.dispatchEvent(click);
+  expect(click.defaultPrevented).toBe(true);
 }
 
 test("idle warms burn, a click covers during fetch and cached Back clears the reveal synchronously", async () => {
@@ -651,13 +732,7 @@ test("idle warms burn, a click covers during fetch and cached Back clears the re
   await b.warmed;
   expect(b.draws.map(draw => draw.progress)).toEqual([0]);
   const first = doc.root;
-  const anchor = { closest: () => null, matches: () => false, getAttribute: key => key === "href" ? "/b" : null };
-  const click = Object.assign(new Event("click", { cancelable: true }), {
-    button: 0, detail: 1, clientX: 200, clientY: 300,
-  });
-  doc.closest = selector => selector === "a[href]" ? anchor : null;
-  doc.dispatchEvent(click);
-  expect(click.defaultPrevented).toBe(true);
+  click_link(doc, "/b");
   expect(b.requests).toEqual([absolute("/b")]);
   expect(doc.canvas.style.zIndex).toBe("91");
   expect(b.draws.at(-1)).toMatchObject({ origin_x: 200, origin_y: 300, progress: 0 });
@@ -697,8 +772,7 @@ test("a replacing navigation inherits the partially drawn veil", async () => {
 
 for (const event of ["lost", "hide"]) {
   test(`${event} retires a burn awaiting swap; only device loss reports a navigation failure`, async () => {
-    const errors = [];
-    const b = burn_book({ on_error: (error, url) => errors.push([error, url]) });
+    const b = burn_book();
     await b.router.warm_transition();
     const move = b.router.navigate("/b");
     await b.started;
@@ -706,7 +780,7 @@ for (const event of ["lost", "hide"]) {
     else engine(b.doc).page({ type: "pagehide", persisted: false });
     expect(await move).toBe(false);
     // A leaving document must not start a native navigation of its own.
-    expect(errors.map(([, url]) => url)).toEqual(event === "lost" ? [absolute("/b")] : []);
+    expect(b.errors.map(([, url]) => url)).toEqual(event === "lost" ? [absolute("/b")] : []);
     expect(b.doc.canvas.style.display).toBe("none");
     expect(b.clears).toEqual(["none", "block"]);
     expect(b.pushes).toEqual([]);
@@ -714,15 +788,219 @@ for (const event of ["lost", "hide"]) {
   });
 }
 
-test("a failed fetch with no successor clears the burn before navigation settles", async () => {
-  const errors = [];
-  const b = burn_book({ fetch: () => new Response(null, { status: 503 }), on_error: error => errors.push(error) });
+for (const stage of ["fetch", "reject prepare", "abort prepare", "start", "before_swap", "mount"]) {
+  test(`${stage} failure hides the burn before on_error`, async () => {
+    const failure = stage === "abort prepare" ? new DOMException("Stopped", "AbortError") : new Error(stage);
+    const fail = () => { throw failure; };
+    const b = burn_book({
+      fetch: stage === "fetch" ? () => Promise.reject(failure) : html,
+      prepare: () => {
+        if (stage === "reject prepare") return Promise.reject(failure);
+        if (stage === "abort prepare") AbortSignal.abort(failure).throwIfAborted();
+      },
+      before_swap: stage === "before_swap" ? fail : undefined,
+      mount({ id }) { if (id !== 1 && stage === "mount") fail(); },
+    });
+    await b.router.warm_transition();
+    if (stage === "start") b.view.CustomEvent = class { constructor() { fail(); } };
+
+    const move = b.router.navigate("/broken");
+    b.view.tick(80);
+    expect(b.doc.canvas.style.display).toBe("block");
+    expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.HOLDING);
+
+    expect(await move).toBe(false);
+    expect(b.errors).toEqual([[failure, absolute("/broken")]]);
+    expect(b.doc.canvas.style.display).toBe("none");
+    expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.IDLE);
+    b.router.dispose();
+  });
+}
+
+async function revealing(options) {
+  const b = burn_book(options);
   await b.router.warm_transition();
-  const move = b.router.navigate("/broken");
+  const move = b.router.navigate("/b");
+  b.view.tick(80);
+  expect(await move).toBe(true);
+  await Promise.resolve();
+  expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.REVEALING);
+  return b;
+}
+
+test("a failed before_swap on cached Back releases frozen pixels before reporting", async () => {
+  const failure = new Error("cannot restore");
+  let clears = 0;
+  const canvas = {
+    width: 20, height: 10, matches: () => false, hasAttribute: () => false,
+    getContext: kind => kind === "2d" ? { clearRect() { clears++; } } : null,
+  };
+  const b = await revealing({
+    mount({ id, root }) {
+      if (id !== 1) return;
+
+      painted.add(canvas);
+      root.querySelectorAll = selector => selector === "canvas" ? [canvas] : [];
+      return { dispose: () => painted.delete(canvas) };
+    },
+    before_swap({ restored }) { if (restored) throw failure; },
+    on_error() { expect(clears).toBe(1); },
+  });
+  expect(clears).toBe(0);
+
+  b.pop("/a");
+  expect(b.errors).toEqual([[failure, absolute("/a")]]);
+  expect(b.doc.title).toBe("/a");
+  expect(clears).toBe(1);
+  expect([canvas.width, canvas.height]).toEqual([0, 0]);
+  b.router.dispose();
+  expect(clears).toBe(1);
+});
+
+test("an abort handler can promote a prefetch without covering the failure report", async () => {
+  const response = Promise.withResolvers();
+  let successor;
+  const b = burn_book({
+    fetch(url, { signal }) {
+      if (url === absolute("/next")) return response.promise;
+
+      signal.addEventListener("abort", () => { successor = b.router.navigate("/next"); });
+      return new Response(null, { status: 503 });
+    },
+  });
+  b.router.hint("/next");
+  b.idle();
+  await b.warmed;
+  expect(b.router.ring("/next")).toBe(ZONE_RING.PREFETCHING);
+
+  expect(await b.router.navigate("/broken")).toBe(false);
+  expect(b.errors.map(([, url]) => url)).toEqual([absolute("/broken")]);
   expect(b.doc.canvas.style.display).toBe("block");
+  expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.COVERING);
+
+  b.view.tick(112);
+  response.resolve(html(absolute("/next")));
+  expect(await successor).toBe(true);
+  expect(b.doc.root.textContent).toBe("/next");
+  b.router.dispose();
+});
+
+test("device loss during fetch reports once even if the request finishes late", async () => {
+  const response = Promise.withResolvers();
+  let signal;
+  const b = burn_book({ fetch(_, init) { signal = init.signal; return response.promise; } });
+  await b.router.warm_transition();
+  const move = b.router.navigate("/b");
+  b.view.tick(40);
+  expect(b.doc.canvas.style.display).toBe("block");
+
+  engine(b.doc).lost();
+  expect(signal.aborted).toBe(true);
+  expect(b.errors.map(([, url]) => url)).toEqual([absolute("/b")]);
+  response.reject(signal.reason);
   expect(await move).toBe(false);
-  expect(errors).toHaveLength(1);
+  await Promise.resolve();
+  expect(b.errors).toHaveLength(1);
+  expect(b.pushes).toEqual([]);
+  b.router.dispose();
+});
+
+test("device loss reports a queued navigation that has not taken the veil", async () => {
+  let queued;
+  const b = burn_book({
+    mount({ id, router }) {
+      if (id !== 2) return;
+
+      queued = router.navigate("/queued");
+      engine(b.doc).lost();
+    },
+  });
+  await b.router.warm_transition();
+  const move = b.router.navigate("/b");
+  b.view.tick(80);
+
+  expect(await move).toBe(true);
+  expect(await queued).toBe(false);
+  expect(b.requests).toEqual([absolute("/b")]);
+  expect(b.errors.map(([, url]) => url)).toEqual([absolute("/queued")]);
+  b.router.dispose();
+});
+
+test("device loss during reveal keeps the commit without reporting an error", async () => {
+  const b = await revealing();
+  engine(b.doc).lost();
   expect(b.doc.canvas.style.display).toBe("none");
   expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.IDLE);
+  expect(b.doc.root.textContent).toBe("/b");
+  expect(b.errors).toEqual([]);
+  b.router.dispose();
+});
+
+test("a click during reveal closes the same hole and commits the next page", async () => {
+  const changed = Promise.withResolvers();
+  const b = await revealing({ on_change({ id }) { if (id === 3) changed.resolve(); } });
+  b.view.tick(110);
+  const frame = b.draws.at(-1);
+  expect(frame.progress).toBe(0.5);
+
+  click_link(b.doc, "/c");
+  expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.COVERING);
+  expect(b.draws.at(-1)).toMatchObject(frame);
+  b.view.tick(130);
+  expect(b.draws.at(-1).progress).toBe(0.25);
+  b.view.tick(150);
+  await changed.promise;
+
+  expect(b.clears).toEqual(["none"]);
+  expect(b.doc.root.textContent).toBe("/c");
+  expect(b.pushes.map(([url]) => url)).toEqual([absolute("/b"), absolute("/c")]);
+  expect(b.errors).toEqual([]);
+  b.router.dispose();
+});
+
+test("a promoted prefetch takes the cover from a burning navigation without a flash", async () => {
+  const response = Promise.withResolvers();
+  const b = burn_book({ fetch: url => url === absolute("/c") ? response.promise : html(url) });
+  b.router.hint("/c");
+  b.idle();
+  await b.warmed;
+  expect(b.router.ring("/c")).toBe(ZONE_RING.PREFETCHING);
+
+  const first = b.router.navigate("/b");
+  b.view.tick(72);
+  const second = b.router.navigate("/c");
+  expect(await first).toBe(false);
+  expect(b.doc.canvas.style.display).toBe("block");
+  expect(b.draws.at(-1).progress).toBe(0.5);
+  expect(b.clears).toEqual(["none"]);
+
+  b.view.tick(112);
+  response.resolve(html(absolute("/c")));
+  expect(await second).toBe(true);
+  expect(b.requests).toEqual([absolute("/c"), absolute("/b")]);
+  expect(b.doc.root.textContent).toBe("/c");
+  expect(b.errors).toEqual([]);
+  b.router.dispose();
+});
+
+test("hiding the document during fetch removes the burn but still commits", async () => {
+  const response = Promise.withResolvers();
+  const b = burn_book({ fetch: () => response.promise });
+  await b.router.warm_transition();
+  const move = b.router.navigate("/b");
+  b.view.tick(40);
+  expect(b.doc.canvas.style.display).toBe("block");
+
+  b.doc.visibilityState = "hidden";
+  b.doc.dispatchEvent(new Event("visibilitychange"));
+  expect(b.doc.canvas.style.display).toBe("none");
+  expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.IDLE);
+
+  response.resolve(html(absolute("/b")));
+  expect(await move).toBe(true);
+  expect(b.doc.root.textContent).toBe("/b");
+  expect(b.doc.canvas.style.display).toBe("none");
+  expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.IDLE);
+  expect(b.errors).toEqual([]);
   b.router.dispose();
 });

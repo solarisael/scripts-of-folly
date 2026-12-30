@@ -252,7 +252,9 @@ The shader uses CSS pixels for travel so words of different sizes share a front.
 
 [Paper burn](../src/transitions/paper_burn.wgsl) draws a veil from the click in CSS pixels.
 The cover passes the farthest corner. On reveal, the low parts of a fixed PCG stain break first.
-Both backends write premultiplied colour at half resolution. The two beats meet at opaque paper.
+Both backends write premultiplied colour at half resolution. The two beats meet at opaque paper,
+regardless of the palette alpha. The painter uses at least one CSS pixel per viewport axis.
+WebGPU transfers the offscreen frame to a `bitmaprenderer`. WebGL2 copies its rows from a shared bitmap.
 
 Run this check in a hardware browser on the RX 9070 XT. On both backends it tests the live page controller
 from a cold 2D start through a GPU hold, swap and interrupted reveal. It checks every pixel for opaque paper
@@ -285,14 +287,16 @@ bun run glsl:check
 - Naga translates `fs_main` and, if present, `vs_main` to GLSL ES 3.00 for WebGL2. Programs without a vertex stage use a full-screen triangle.
 - `glsl:check` compares fresh output with the repository files. It reports missing or stale files without updating them.
 
-[The generator](../scripts/build_glsl.js) also processes Scene, Vision, Terminal, the spatial atlas and playbooks.
+[The generator](../scripts/build_glsl.js) also processes Scene, Vision, Terminal, the spatial atlas, paper burn and playbooks.
 For each affected family below, run the [validation script](../scripts/check_shader.js) on a WebGPU device.
 It runs `vgpu check --require-validation` on the resolved WGSL.
+On Linux, the validator needs `libvulkan.so.1` on the library search path and a Vulkan driver for the GPU.
 
 | Source | Command |
 | --- | --- |
 | [Text programs](../src/gpu/wgsl.js) | `bun run check:text-shader` |
 | [Atlas](../src/spatial/atlas.wgsl) | `bun run check:atlas-shader` |
+| [Paper burn](../src/transitions/paper_burn.wgsl) | `bun run check:burn-shader` |
 | Playbooks, including [Plaque](../src/playbooks/plaque/plaque.wgsl) | `bun run check:playbook-shaders` |
 | [Terminal](../src/terminal/terminal.wgsl) | `bun run check:terminal-shader` |
 

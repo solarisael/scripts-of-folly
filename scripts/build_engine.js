@@ -103,6 +103,7 @@ export function abi_module(files) {
   for (const group of [
     "PAGE_ACTION", "FRAME_ACTION", "WINDOW_STATE", "WINDOW_ACTION", "BUDGET_SOURCE",
     "SPATIAL_FLAG", "SPATIAL_LOD", "SPATIAL_LAYOUT", ...Object.keys(zone_constants),
+    "TRANSITION_ACTION", "TRANSITION_MODE", "TRANSITION_PHASE",
   ]) {
     if (!groups.has(group)) throw new Error(`Missing engine constants: ${group}`);
   }
@@ -159,12 +160,18 @@ async function bundle(paths = entries, held = deferred_files) {
       plugins: [{
         name: "engine-boundary",
         setup(build) {
-          build.onResolve({ filter: /.*/ }, ({ path, importer }) => {
+          build.onResolve({ filter: /.*/ }, ({ path, importer, kind }) => {
             if (!importer) return;
 
             const file = resolve(dirname(importer), path);
 
-            if (held.includes(file)) return { path, external: true };
+            if (held.includes(file)) {
+              if (kind !== "dynamic-import") {
+                throw new Error(`Deferred module ${file} requires a dynamic import, got ${kind} in ${importer}`);
+              }
+
+              return { path, external: true };
+            }
             if (entries.includes(file) || shell_dirs.some(dir => file.startsWith(dir))) return;
 
             return { path, external: true };

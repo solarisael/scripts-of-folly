@@ -69,16 +69,20 @@ A second click continues the burn. If device loss cancels a pending burn navigat
 - On Back or Forward, the router mounts a cached root **before the `popstate` handler returns**. It skips the fetch and animation. A cold destination needs a request.
   A fragment takes precedence over the saved scroll position for that URL. A missing target goes to the top.
 - `before_swap({ id, url, previous_root, root, prepared, restored })` runs synchronously after the old mount stops and before the new root replaces the old root.
-  If it throws, the router still publishes the new root and title. It skips the mount and reports the error.
+  If it throws, the router releases any frozen pictures for the incoming root. It still publishes the new root and title, skips the mount and reports the error.
+  If you call `router.dispose()` inside `before_swap`, the router leaves the old root and title in place and does not mount the new page. History has already changed.
 - `on_change({ id, url, root, prepared, restored })` runs after a root change and scroll. `on_error(error, url)` replaces the default full page load on navigation failure.
-  A failed prefetch does not navigate. A custom `fetch(url, init)` must honor `init.signal` and return same-origin HTML without a redirect. Keep the document base compatible.
+  The router removes the burn veil before it calls `on_error`. A failed prefetch does not navigate.
+  A custom `fetch(url, init)` must honor `init.signal` and return same-origin HTML without a redirect. Keep the document base compatible.
 - `router.visited(url)` checks committed visits, including the initial page. Use `router.set_fact(id, boolean)` and `router.fact(id)` with unsigned 32-bit IDs.
   The router remembers up to 1,024 distinct visits and 1,024 true facts independently of eviction. A prefetch grants neither.
 
 ## Prepare and mount
 
 `prepare({ id, url, root, document, signal })` runs on a detached root after a fetch. Read the parsed HTML document here.
-The router keeps the root, not the source document. Do not retain the document in the resource.
+After `prepare` succeeds, the router moves the root to an empty, inert document (`about:blank`).
+This document is the root's `ownerDocument` during `before_swap` on first entry. A parked root already belongs to the live document.
+Do not retain the parsed document in the resource.
 You can return a promise for a resource with `bytes` and `dispose()`.
 The router owns the resource through parking and recall. The initial page needs no fetch, so `prepared` can be absent.
 

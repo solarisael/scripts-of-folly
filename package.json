@@ -5,6 +5,7 @@
   "repository": "https://github.com/solarisael/scripts-of-folly",
   "scripts": {
     "check:atlas-shader": "bun scripts/check_shader.js atlas",
+    "check:burn-shader": "bun scripts/check_shader.js burn",
     "check:playbook-shaders": "bun scripts/check_shader.js playbooks",
     "check:terminal-shader": "bun scripts/check_shader.js terminal",
     "check:text-shader": "bun scripts/check_shader.js text",

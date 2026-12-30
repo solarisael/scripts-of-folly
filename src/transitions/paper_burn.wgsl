@@ -30,18 +30,19 @@ fn stain_at(point: vec2f) -> f32 {
 @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let reveal = burn.mode == 1u;
   let p = burn.progress;
-  if (p <= 0.0) { return select(vec4f(0), burn.paper, reveal); }
-  if (p >= 1.0) { return select(burn.paper, vec4f(0), reveal); }
+  let paper = vec4f(burn.paper.rgb, 1.0);
+  if (p <= 0.0) { return select(vec4f(0), paper, reveal); }
+  if (p >= 1.0) { return select(paper, vec4f(0), reveal); }
 
   let point = position.xy * burn.pixel;
   let stain = stain_at(point * 0.045 + vec2f(9, 3));
-  let reach = length(max(burn.origin, burn.viewport - burn.origin));
+  let reach = max(length(max(burn.origin, burn.viewport - burn.origin)), 1e-4);
   let distance = length(point - burn.origin) + (stain - 0.5) * burn.ragged;
-  let rim = burn.rim;
+  let rim = max(burn.rim, 1e-4);
   let margin = 0.5 * burn.ragged + rim;
   let radius = mix(-margin, reach + margin, p);
   let edge = radius - distance;
-  let aa = max(burn.pixel.x, burn.pixel.y);
+  let aa = max(max(burn.pixel.x, burn.pixel.y), 1e-4);
   var alpha = smoothstep(-aa, aa, edge);
   var heat = 1.0 - smoothstep(0.0, rim, edge);
   if (reveal) {

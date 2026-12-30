@@ -2,76 +2,97 @@ import { expect, test } from "bun:test";
 import { engine } from "../src/engine/index.js";
 import { gpu_lifecycle } from "../src/gpu/admission.js";
 import { TRANSITION_MODE as mode, TRANSITION_PHASE as phase } from "../src/engine/abi.generated.js";
-import { create_page_transition, TRANSITION_MODES } from "../src/transitions/index.js";
+import { colors_of, create_page_transition, TRANSITION_MODES } from "../src/transitions/index.js";
 
-function book({ reduced = false, reject = false, stopped = false } = {}) {
+function element(children, fills, writes) {
+  const trace = [];
+  const node = {
+    trace,
+    style: new Proxy({}, {
+      set(object, key, value) {
+        if (key === "display") trace.push(value);
+
+        writes.push([key, value]);
+        object[key] = value;
+        return true;
+      },
+    }),
+    setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
+    append(child) { child.parent = this; },
+    get isConnected() { return children.has(this) || this.parent?.isConnected === true; },
+    remove() { children.delete(this); this.parent = null; },
+    clear() { trace.push("clear"); node.blank = true; },
+    getContext: kind => kind !== "2d" ? null : {
+      clearRect: () => node.clear(),
+      fillRect(...rect) { node.blank = false; fills.push(rect); },
+      save() {}, scale() {}, beginPath() {}, rect() {}, moveTo(x, y) { node.edge = [x, y]; }, lineTo() {},
+      closePath() {}, fill() { node.blank = false; }, stroke() {}, restore() {},
+    },
+  };
+
+  return node;
+}
+
+function book({ reduced, reject, stopped, hidden, builtin, ...options } = {}) {
   const frames = new Map(), children = new Set();
   const draws = [], clears = [], events = [], fills = [], writes = [];
-  let clock = 0, next = 0, host, fail = false, releases = 0;
-
-  function canvas(tag) {
-    const node = {
-      style: new Proxy({}, {
-        set(object, key, value) {
-          writes.push([key, value]);
-          object[key] = value;
-          return true;
-        },
-      }),
-      setAttribute(name, value) { this[name] = value; },
-      get isConnected() { return children.has(this); },
-      remove() { children.delete(this); },
-      getContext: () => ({
-        clearRect() { node.blank = true; },
-        fillRect(...rect) { node.blank = false; fills.push(rect); },
-        save() {}, scale() {}, beginPath() {}, rect() {}, moveTo() {}, lineTo() {},
-        closePath() {}, fill() { node.blank = false; }, stroke() {}, restore() {},
-      }),
-    };
-    if (tag !== "canvas") writes.push([tag]);
-    return node;
-  }
+  let clock = 0, next = 0, host, fail = false, releases = 0, signal;
 
   const doc = Object.assign(new EventTarget(), {
-    body: { append: child => children.add(child) }, createElement: canvas,
-    defaultView: {
+    visibilityState: hidden ? "hidden" : "visible",
+    body: { append: child => children.add(child) }, createElement: () => element(children, fills, writes),
+    documentElement: { classList: { add() {}, toggle() {} }, style: { removeProperty() {} }, animate() {} },
+    head: { append() {} }, getElementById: () => null,
+    defaultView: Object.assign(new EventTarget(), {
       CustomEvent, innerWidth: 800, innerHeight: 600,
       matchMedia: () => ({ matches: reduced }), performance: { now: () => clock },
       requestAnimationFrame(callback) { frames.set(++next, callback); return next; },
       cancelAnimationFrame: id => frames.delete(id),
-    },
+    }),
   });
+
   for (const name of ["started", "finished"])
     doc.addEventListener(`folly:transition-${name}`, ({ detail }) => events.push([name, detail]));
 
   if (stopped) gpu_lifecycle(doc).stop();
+
+  async function open_burn_painter(canvas, request) {
+    host = canvas;
+    signal = request.signal;
+
+    if (reject) throw new Error("no GPU");
+
+    return {
+      draw(frame) {
+        draws.push(frame);
+        canvas.blank = false;
+
+        if (fail) throw new Error("draw failed");
+      },
+      clear() { clears.push(canvas.style.display); canvas.clear(); },
+      dispose() { releases++; },
+    };
+  }
+
   const transition = create_page_transition({
     document: doc, mode: () => "burn", cover_ms: 100, reveal_ms: 100,
     colors: () => ({ paper: [1, 1, 1, 1], ink: [0, 0, 0, 1] }),
-    async open_painter(canvas) {
-      host = canvas;
-      if (reject) throw new Error("no GPU");
-      return {
-        draw(frame) {
-          draws.push(frame);
-          canvas.blank = false;
-          if (fail) throw new Error("draw failed");
-        },
-        clear() { clears.push(canvas.style.display); canvas.blank = true; },
-        dispose() { releases++; },
-      };
-    },
+    ...(!builtin && { open_burn_painter }), ...options,
   });
 
   async function tick(time) {
     clock = time;
+
     for (const [id, fn] of [...frames]) if (frames.delete(id)) fn(time);
+
     await Promise.resolve();
   }
 
   return {
     doc, transition, tick, frames, draws, clears, events, children, fills, writes, api: engine(doc).api,
     fail() { fail = true; }, get host() { return host; }, get releases() { return releases; },
+    get signal() { return signal; },
   };
 }
 
@@ -163,29 +184,215 @@ for (const reveal of [false, true]) {
   });
 }
 
-for (const reason of ["cancel", "end_lead", "dispose", "lost", "lost during reveal", "hide", "stop"]) {
-  test(`${reason} releases the waiting update and clears the live canvas`, async () => {
-    const b = book();
-    const { transition, doc, api, tick } = b;
-    let changes = 0;
-    await transition.warm();
-    const done = transition.run(() => changes++);
-    if (reason === "lost during reveal") {
-      await tick(100);
-      expect(api.transition_phase()).toBe(phase.REVEALING);
-    }
-    if (reason.startsWith("lost")) engine(doc).lost();
-    else if (reason === "hide") engine(doc).page({ type: "pagehide", persisted: false });
-    else if (reason === "stop") gpu_lifecycle(doc).stop();
-    else transition[reason]();
-    expect(b.host.style.display).toBe("none");
-    expect(b.clears).toEqual(["none", "block"]);
-    expect(b.frames.size).toBe(0);
-    await done;
-    expect(changes).toBe(1);
-    transition.dispose();
+function visibility(doc, state) {
+  doc.visibilityState = state;
+  doc.dispatchEvent(new Event("visibilitychange"));
+}
+
+const pagehide = (doc, persisted) =>
+  doc.defaultView.dispatchEvent(Object.assign(new Event("pagehide"), { persisted }));
+
+const interruptions = {
+  "pagehide persisted": b => pagehide(b.doc, true),
+  "pagehide unloaded": b => pagehide(b.doc, false),
+  "visibilitychange hidden": b => visibility(b.doc, "hidden"),
+  lost: b => engine(b.doc).lost(),
+  dispose(b) {
+    b.transition.dispose();
+
     expect(b.releases).toBe(1);
     expect(b.children.size).toBe(0);
+    expect(b.signal.aborted).toBe(true);
+  },
+  stop: b => gpu_lifecycle(b.doc).stop(),
+  cancel: b => b.transition.cancel(),
+  end_lead: b => b.transition.end_lead(),
+};
+
+function expect_hidden(b) {
+  expect(b.api.transition_phase()).toBe(phase.IDLE);
+  expect(b.frames.size).toBe(0);
+  expect(b.host.trace.slice(-2)).toEqual(["clear", "none"]);
+
+  expect(b.host.blank).toBe(true);
+  expect(b.host.style.display).toBe("none");
+  expect(b.clears).toEqual(["none", "block"]);
+}
+
+async function interrupt_run(name, interrupt) {
+  const b = book();
+  const gate = Promise.withResolvers();
+  let changes = 0;
+
+  await b.transition.warm();
+  const done = b.transition.run(() => {
+    changes++;
+    if (name === "SWAP_READY" || name === "HOLDING") return gate.promise;
+  });
+
+  await b.tick(name === "COVERING" ? 50 : 100);
+  // Only a lead can hold. Take the cover while the old update is pending.
+  if (name === "HOLDING") b.transition.lead();
+
+  expect(b.api.transition_phase()).toBe(phase[name]);
+  expect(b.host.style.display).toBe("block");
+  expect(b.events.map(([event]) => event)).toEqual(["started"]);
+
+  expect(changes).toBe(name === "COVERING" ? 0 : 1);
+  interrupt(b);
+  expect_hidden(b);
+
+  gate.resolve();
+
+  await done;
+  expect(changes).toBe(1);
+  expect(b.events.map(([event]) => event)).toEqual(["started", "finished"]);
+
+  expect_hidden(b);
+  b.transition.dispose();
+  expect(b.releases).toBe(1);
+
+  expect(b.children.size).toBe(0);
+}
+
+for (const [reason, interrupt] of Object.entries(interruptions)) {
+  for (const name of ["COVERING", "HOLDING", "SWAP_READY", "REVEALING"]) {
+    test(`${reason} in ${name} clears before hiding and finishes one update`, () => interrupt_run(name, interrupt));
+  }
+
+  test(`${reason} releases a held lead without emitting run events`, async () => {
+    const b = book();
+
+    await b.transition.warm();
+    b.transition.lead();
+    await b.tick(100);
+
+    expect(b.api.transition_phase()).toBe(phase.HOLDING);
+    interrupt(b);
+    expect_hidden(b);
+
+    expect(b.events).toEqual([]);
+    b.transition.dispose();
+  });
+}
+
+test("device loss after idle leaves the finished burn alone", async () => {
+  const b = book();
+  let changes = 0;
+
+  await b.transition.warm();
+  const done = b.transition.run(() => changes++);
+
+  await b.tick(100);
+  await b.tick(200);
+  await done;
+
+  expect_hidden(b);
+  engine(b.doc).lost();
+  expect_hidden(b);
+
+  expect(changes).toBe(1);
+  expect(b.events.map(([event]) => event)).toEqual(["started", "finished"]);
+  b.transition.dispose();
+});
+
+for (const reason of ["initially hidden", "visibilitychange hidden", "pagehide persisted", "pagehide unloaded"]) {
+  test(`${reason} skips the burn until the page is visible again`, async () => {
+    const b = book({ hidden: reason === "initially hidden" });
+    let changes = 0;
+
+    if (reason !== "initially hidden") interruptions[reason](b);
+    if (reason === "pagehide unloaded") visibility(b.doc, "hidden");
+
+    const skipped = b.transition.run(() => changes++);
+    expect(changes).toBe(1);
+    await skipped;
+
+    expect(b.api.transition_phase()).toBe(phase.IDLE);
+    expect(b.frames.size).toBe(0);
+    expect(b.events).toEqual([]);
+
+    expect(b.host).toBeUndefined();
+    expect(b.children.size).toBe(0);
+    expect(b.draws).toEqual([]);
+
+    if (reason.startsWith("pagehide")) b.doc.defaultView.dispatchEvent(new Event("pageshow"));
+    if (b.doc.visibilityState === "hidden") visibility(b.doc, "visible");
+
+    await b.transition.warm();
+    const done = b.transition.run(() => changes++);
+    expect(b.api.transition_phase()).toBe(phase.COVERING);
+
+    await b.tick(100);
+    expect(b.api.transition_phase()).toBe(phase.REVEALING);
+    await b.tick(200);
+
+    await done;
+    expect(changes).toBe(2);
+    expect_hidden(b);
+
+    b.transition.dispose();
+  });
+}
+
+test("a failing partial draw paints the same frame in 2D and clears before hiding", async () => {
+  const b = book();
+  let changes = 0;
+
+  await b.transition.warm();
+  const done = b.transition.run(() => changes++);
+
+  await b.tick(25);
+  expect(b.host.style.display).toBe("block");
+  b.fail();
+
+  await b.tick(50);
+  const [soft] = b.children;
+  expect(b.draws.at(-1)).toMatchObject({ mode: mode.COVER, progress: 0.5 });
+
+  expect(b.host.isConnected).toBe(false);
+  expect(b.host.trace.slice(-2)).toEqual(["clear", "none"]);
+  expect(b.releases).toBe(1);
+
+  expect(soft.blank).toBe(false);
+  expect(soft.style.display).toBe("block");
+  expect(b.fills).toEqual([]);
+
+  // The half cover reaches beyond x=600. The earlier quarter-time edge does not.
+  expect(soft.edge[0]).toBeGreaterThan(600);
+  expect(soft.edge[1]).toBe(b.draws.at(-1).origin_y);
+
+  await b.tick(100);
+  await b.tick(200);
+  await done;
+
+  expect(changes).toBe(1);
+  expect(soft.trace.slice(-2)).toEqual(["clear", "none"]);
+  expect(soft.blank).toBe(true);
+
+  b.transition.dispose();
+});
+
+for (const painter of ["primary", "2D"]) {
+  test(`the ${painter} painter picks up a resize on the next frame`, async () => {
+    const b = book();
+
+    if (painter === "primary") await b.transition.warm();
+
+    b.transition.lead();
+    const [canvas] = b.children;
+
+    if (painter === "2D") expect([canvas.width, canvas.height]).toEqual([400, 300]);
+    else expect(b.draws.at(-1)).toMatchObject({ view_width: 800, view_height: 600 });
+
+    Object.assign(b.doc.defaultView, { innerWidth: 640, innerHeight: 960 });
+    await b.tick(50);
+
+    if (painter === "2D") expect([canvas.width, canvas.height]).toEqual([320, 480]);
+    else expect(b.draws.at(-1)).toMatchObject({ view_width: 640, view_height: 960, progress: 0.5 });
+
+    expect(canvas.style.display).toBe("block");
+    b.transition.dispose();
   });
 }
 
@@ -299,6 +506,117 @@ test("a late update failure cannot clear a newer run", async () => {
   await second;
   expect(b.clears).toEqual(["none", "block"]);
   b.transition.dispose();
+});
+
+test("ink to burn to ink keeps each painter on its own frames", async () => {
+  let selected = "ink";
+  const rings = [];
+  const b = book({
+    mode: () => selected,
+    async open_painter() {
+      return { draw: frame => rings.push(frame), dispose() {} };
+    },
+  });
+
+  b.doc.startViewTransition = change => ({ ready: Promise.resolve(), finished: Promise.resolve(change()) });
+  await b.transition.warm();
+  await b.transition.run(() => {}, { origin: [0.25, 0.5] });
+
+  expect(rings.at(-1)).toMatchObject({ x: 200, y: 300, radius: 0 });
+  expect(b.host).toBeUndefined();
+  const count = rings.length;
+
+  selected = "burn";
+  await b.transition.warm();
+  const done = b.transition.run(() => {});
+
+  await b.tick(100);
+  await b.tick(200);
+  await done;
+
+  expect(rings).toHaveLength(count);
+  expect(b.draws.at(-1)).toMatchObject({ mode: mode.REVEAL, progress: 0 });
+  const burns = b.draws.length;
+
+  selected = "ink";
+  await b.transition.run(() => {}, { origin: [0.75, 0.5] });
+
+  expect(rings.at(-1)).toMatchObject({ x: 600, y: 300, radius: 0 });
+  expect(b.draws).toHaveLength(burns);
+  expect(b.signal.aborted).toBe(false);
+
+  b.transition.dispose();
+  expect(b.signal.aborted).toBe(true);
+});
+
+test("a ring opener alone leaves burn on the default GPU path", async () => {
+  let rings = 0, adapters = 0;
+  const b = book({
+    builtin: true,
+    async open_painter() { rings++; return { draw() {}, dispose() {} }; },
+  });
+
+  b.doc.defaultView.navigator = { gpu: { async requestAdapter() { adapters++; return null; } } };
+  await b.transition.warm();
+
+  expect(rings).toBe(0);
+  expect(adapters).toBe(1);
+  b.transition.lead();
+
+  await b.tick(50);
+  expect([...b.children][0].blank).toBe(false);
+  b.transition.dispose();
+});
+
+function palette(body, root, color, colorScheme = "normal", prefers_dark = false) {
+  const pixels = {
+    transparent: [0, 0, 0, 0], black: [0, 0, 0, 255], white: [255, 255, 255, 255],
+    ivory: [255, 255, 240, 255], navy: [0, 0, 128, 255], slate: [119, 119, 119, 255],
+  };
+  const context = {
+    data: pixels.transparent,
+    fillRect() {
+      const data = pixels[this.fillStyle];
+
+      if (data[3] || this.globalCompositeOperation === "copy") this.data = data;
+    },
+    getImageData() { return { data: this.data }; },
+  };
+  const doc = {
+    documentElement: { backgroundColor: root, colorScheme },
+    defaultView: {
+      getComputedStyle: element => element,
+      matchMedia: query => ({ matches: query === "(prefers-color-scheme: dark)" && prefers_dark }),
+    },
+    createElement: () => ({ getContext: () => context }),
+  };
+
+  return colors_of({ ownerDocument: doc, backgroundColor: body, color });
+}
+
+test("transparent body uses root paper without losing the text color", () => {
+  const ink = [0, 0, 128 / 255, 1];
+
+  expect(palette("transparent", "ivory", "navy")).toEqual({ paper: [1, 1, 240 / 255, 1], ink });
+  expect(palette("white", "ivory", "navy")).toEqual({ paper: [1, 1, 1, 1], ink });
+});
+
+test("transparent root follows the canvas scheme and preserves author ink", () => {
+  const light = [1, 1, 1, 1], dark = [18 / 255, 18 / 255, 18 / 255, 1];
+  const canvas = (scheme, preference, ink) => palette("transparent", "transparent", ink, scheme, preference);
+
+  expect(canvas("normal", true, "white")).toEqual({ paper: light, ink: light });
+  expect(canvas("light", true, "white")).toEqual({ paper: light, ink: light });
+  expect(canvas("dark", false, "black")).toEqual({ paper: dark, ink: [0, 0, 0, 1] });
+  expect(canvas("light dark", false, "navy").paper).toEqual(light);
+  expect(canvas("light dark", true, "navy").paper).toEqual(dark);
+});
+
+test("fully transparent ink contrasts with the sampled paper", () => {
+  expect(palette("transparent", "transparent", "transparent").ink).toEqual([0, 0, 0, 1]);
+  expect(palette("transparent", "transparent", "transparent", "dark").ink).toEqual([1, 1, 1, 1]);
+  expect(palette("transparent", "slate", "transparent").ink).toEqual([1, 1, 1, 1]);
+  expect(palette("ivory", "slate", "transparent").ink).toEqual([0, 0, 0, 1]);
 });
 
 test("join skips the native animation and removes a waiting cover", async () => {

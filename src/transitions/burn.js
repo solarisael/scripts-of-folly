@@ -10,12 +10,12 @@ const clamp01 = (value) => Math.min(1, Math.max(0, value));
 //
 // A beat is one token: { token, palette, swap, done, frame, released }.
 // Only the active beat can draw, hide the canvas or commit the swap.
-export function create_burn({ document, frames, emit, colors, cover_ms, reveal_ms, z_index, open_painter }) {
+export function create_burn({ document, frames, emit, colors, cover_ms, reveal_ms, z_index, open_burn_painter }) {
   const view = document.defaultView;
   const e = engine(document);
   const { api } = e;
 
-  const surfaces = burn_surfaces(document, z_index, open_painter);
+  const surfaces = burn_surfaces(document, z_index, open_burn_painter);
   const now = () => view.performance.now();
   let active;
 
@@ -50,7 +50,7 @@ export function create_burn({ document, frames, emit, colors, cover_ms, reveal_m
   }
 
   // The engine can retire a token without a call from here: device loss,
-  // a page hide, an engine stop, or a document hidden during the reveal.
+  // a page hide, an engine stop or a hidden document.
   function owns(beat) {
     if (beat !== active) return false;
     if (api.transition_phase() !== TRANSITION_PHASE.IDLE && api.transition_token() === beat.token) return true;

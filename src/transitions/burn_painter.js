@@ -1,6 +1,6 @@
 import { open_gpu } from "../gpu/open_gpu.js";
 import { shader_module } from "../webgl2/shader_module.js";
-import { dark, output, RAGGED, RIM } from "./burn_soft.js";
+import { canvas_fit, dark, output, RAGGED, RIM } from "./burn_soft.js";
 import { FRAG } from "./glsl.generated.js";
 import paper_burn from "./wgsl.generated.js";
 
@@ -9,18 +9,15 @@ import paper_burn from "./wgsl.generated.js";
 const shader = shader_module(paper_burn, { frag: FRAG });
 
 // The uniform block of paper_burn.wgsl.
-const uniforms = () => ({
-  viewport: [1, 1], origin: [0, 0], progress: 0, mode: 0, seed: 0, dark: 0,
+const uniforms = (viewport) => ({
+  viewport, origin: [0, 0], progress: 0, mode: 0, seed: 0, dark: 0,
   pixel: [1, 1], ragged: RAGGED, rim: RIM, paper: [1, 1, 1, 1], ink: [0, 0, 0, 1],
 });
 
 // `size` is the backing store. The shader works in CSS pixels.
 function write(burn, frame, size) {
-  burn.viewport[0] = frame.view_width;
-  burn.viewport[1] = frame.view_height;
-
-  burn.pixel[0] = frame.view_width / size[0];
-  burn.pixel[1] = frame.view_height / size[1];
+  burn.pixel[0] = burn.viewport[0] / size[0];
+  burn.pixel[1] = burn.viewport[1] / size[1];
 
   burn.origin[0] = frame.origin_x;
   burn.origin[1] = frame.origin_y;
@@ -35,7 +32,7 @@ function write(burn, frame, size) {
 }
 
 // Throws after the device fails, so the controller changes to the 2D painter.
-function watch(gpu) {
+function watch(gpu, signal) {
   let failure;
   const fail = (error) => { failure = error; };
 
@@ -43,65 +40,114 @@ function watch(gpu) {
   gpu.onError(fail);
 
   return () => {
+    signal?.throwIfAborted();
+
     if (failure) throw failure;
     if (gpu.disposed || gpu.gl?.isContextLost()) throw new Error("The burn GPU is unavailable.");
   };
 }
 
-async function build({ api, gpu, kind }, document, show) {
-  const drawing = document.createElement("canvas");
-  const set = { burn: uniforms() };
+// A 2D copy from a hidden GPU canvas can fault the driver. Transfer ownership
+// of the frame instead, so the visible canvas can hold it across the swap.
+function bitmap_output(canvas, { OffscreenCanvas }) {
+  if (!OffscreenCanvas) throw new Error("The burn needs an OffscreenCanvas for WebGPU.");
 
-  const surface = api.surface(gpu, drawing, {
-    size: [1, 1], autoResize: false, dpr: 1, alphaMode: "premultiplied",
-    clearColor: [0, 0, 0, 0], ...(kind === "webgl2" && { present: show }),
-  });
-  const effect = api.effect(gpu, shader, { set, label: "paper-burn" });
+  const drawing = new OffscreenCanvas(1, 1);
+  const bitmap = canvas.getContext("bitmaprenderer");
 
-  await effect.compile(surface);
-  await gpu.settled();
+  if (!bitmap) throw new Error("The burn needs a bitmaprenderer for WebGPU.");
 
-  return { drawing, set, surface, effect };
+  function transfer() {
+    const image = drawing.transferToImageBitmap();
+
+    try { bitmap.transferFromImageBitmap(image); }
+    catch (error) {
+      image.close();
+      throw error;
+    }
+  }
+
+  return { drawing, transfer, clear: () => bitmap.transferFromImageBitmap(null) };
 }
 
-export async function open_burn_painter(canvas, { document = canvas.ownerDocument, backend = "auto" } = {}) {
-  const { context, fit, clear } = output(canvas, document.defaultView);
-  const leg = await open_gpu(backend, { document, persistent: true });
-  const { api, gpu, kind } = leg;
+// WebGL2 supplies the rows of this surface in a shared frame bitmap.
+function gl_output(canvas, document) {
+  const { context, clear } = output(canvas);
 
-  const check = watch(gpu);
-
-  // The GPU draws on its own canvas. A copy on the 2D canvas keeps the last
-  // frame while the page waits under the paper, and lets `clear` act at once.
-  const show = (image, x, y, width, height) => {
+  function present(image, x, y, width, height) {
     context.globalCompositeOperation = "copy";
     context.drawImage(image, x, y, width, height, 0, 0, width, height);
     context.globalCompositeOperation = "source-over";
+  }
+
+  return { drawing: document.createElement("canvas"), present, clear };
+}
+
+async function build({ api, gpu, kind }, canvas, document, check) {
+  const { drawing, transfer, present, clear } = kind === "webgpu"
+    ? bitmap_output(canvas, document.defaultView) : gl_output(canvas, document);
+
+  const { fit, viewport } = canvas_fit(canvas, document.defaultView);
+  const set = { burn: uniforms(viewport) };
+  const options = {
+    size: [1, 1], autoResize: false, dpr: 1, alphaMode: "premultiplied", clearColor: [0, 0, 0, 0],
   };
 
+  if (present) options.present = present;
+
+  const surface = api.surface(gpu, drawing, options);
+  const effect = api.effect(gpu, shader, { set, label: "paper-burn" });
+  const render = (current) => current.pass(surface, effect);
+
+  await effect.compile(surface);
+  check();
+  await gpu.settled();
+
+  function draw(frame) {
+    check();
+
+    const size = fit(frame);
+    const current = surface.size;
+
+    if (current[0] !== size[0] || current[1] !== size[1]) surface.resize(size);
+
+    write(set.burn, frame, size);
+    effect.set(set);
+    api.frame(gpu, render);
+
+    check();
+    transfer?.();
+  }
+
+  return { draw, clear };
+}
+
+export async function open_burn_painter(canvas, { document = canvas.ownerDocument, backend = "auto", signal } = {}) {
+  const leg = await open_gpu(backend, { document, persistent: true, signal });
+  const { gpu, kind } = leg;
+  let released = false;
+
+  function dispose() {
+    if (released) return;
+
+    released = true;
+    signal?.removeEventListener("abort", dispose);
+    gpu.dispose();
+  }
+
   try {
-    const { drawing, set, surface, effect } = await build(leg, document, show);
-    const render = (current) => current.pass(surface, effect);
+    signal?.throwIfAborted();
+    signal?.addEventListener("abort", dispose, { once: true });
+
+    const check = watch(gpu, signal);
+    const { draw, clear } = await build(leg, canvas, document, check);
 
     check();
 
-    function draw(frame) {
-      check();
-      const size = fit(frame);
-
-      if (surface.size[0] !== size[0] || surface.size[1] !== size[1]) surface.resize(size);
-
-      write(set.burn, frame, size);
-      effect.set(set);
-      api.frame(gpu, render);
-
-      check();
-      if (kind === "webgpu") show(drawing, 0, 0, size[0], size[1]);
-    }
-
-    return { kind, draw, clear, dispose: () => gpu.dispose() };
+    return { kind, draw, clear, dispose };
   } catch (error) {
-    gpu.dispose();
+    dispose();
+    signal?.throwIfAborted();
 
     throw error;
   }

@@ -34,14 +34,14 @@ The page remains clickable during the ring. Give a fixed element its own `view-t
 ### Cover the live page
 
 Set `mode: () => "burn"` to use the document engine and a fixed canvas. Set `z_index` to change its stack level (default 50).
-The canvas ignores pointer input. If the engine is unavailable, the controller applies the change directly.
+The canvas ignores pointer input. If the engine is unavailable or the document is hidden, the controller applies the change directly.
 
 Call `lead(origin)` when a request starts. The paper covers the page and waits without drawing more frames.
 Call `run(change, { origin })` when the content is ready. You can also call `run` without a lead.
 The controller waits for full cover, calls `change` once and waits for its result before it reveals the new page.
 A new request continues the cover or closes the hole in the paper. Only the new request can remove the cover.
 
-Call `end_lead()` or `cancel()` to clear and hide the canvas. Cancellation, replacement and engine loss release a waiting update.
+Call `end_lead()` or `cancel()` to clear and hide the canvas. Cancellation, replacement, device loss and a hidden page release a waiting update.
 The update still runs. Check that the request is current before you change the DOM. A failed update rejects `run`.
 Call `dispose()` to release the painters and remove the canvas.
 
@@ -49,9 +49,13 @@ The controller opens a shared GPU painter in the background. It uses a 2D painte
 The GPU painter and its shader load on the first burn or the first `warm()`. They are not part of the first page load.
 A burn that starts on the 2D painter changes to the GPU painter only when the paper covers the whole page.
 Call `warm()` at idle to draw and clear a transparent frame. Supply `colors: () => colors_of(element)` to change the paper and ink.
-To replace the GPU painter, supply `open_painter(canvas)`. Return a promise for `{ kind, draw, clear, dispose }`.
-Size the backing store in `draw(frame)`. Use `origin_x`, `origin_y`, `view_width` and `view_height` in CSS pixels.
-The frame includes an integer `seed` and `paper` and `ink` RGBA arrays with values from 0 to 1.
+
+To replace the burn painter, supply `open_burn_painter(canvas, { signal })`. The controller aborts the signal when you call `dispose()`.
+Return a promise for `{ draw(frame), clear(), dispose() }`. The `kind` property is optional.
+You can supply both painters. Only `burn` uses `open_burn_painter`. Only `ink` uses `open_painter`.
+
+Size the backing store in `draw(frame)`. The frame gives the origin (`origin_x`, `origin_y`) and current viewport size (`view_width`, `view_height`) in CSS pixels.
+The frame includes an unsigned integer `seed` and `paper` and `ink` RGBA arrays with values from 0 to 1.
 For `mode` 0, draw transparent pixels at `progress` 0 and opaque paper at 1. For `mode` 1, reverse these endpoints.
 `clear()` must set all pixels to transparent black immediately. The controller calls it before it hides the canvas.
 Both transition events report `detail.mode` as `burn` and `detail.painter` as `gpu`, `soft` or `host`.
@@ -77,7 +81,9 @@ Until it opens, or after a failure, a 2D canvas draws a soft band.
 
 `frame` contains `x`, `y`, `radius`, `width`, `view_width` and `view_height` in CSS pixels. It also contains `progress` and `seconds`.
 `ring_width(view_width, view_height)` returns half the band width. Cover the clip line with opaque ink. Stay within `width * 2` of the line.
-The fallback uses the body colors. Import `colors_of` from `scripts-of-folly/transitions` to supply `colors: () => colors_of(element)` for another reading surface.
+Both modes use the body colors by default. Import `colors_of` from `scripts-of-folly/transitions` to supply `colors: () => colors_of(element)` for another reading surface.
+If the element is transparent, `colors_of` uses the root background. If both are transparent, it approximates the browser canvas with white or near-black for a dark color scheme.
+It keeps the text color unless it is fully transparent. Then it uses white ink on dark paper or black ink on light paper.
 
 Listen for `folly:transition-started` and `folly:transition-finished` on the document. For the ring, `detail.painter` on the start event identifies `host` or `soft`.
 

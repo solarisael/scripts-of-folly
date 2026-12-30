@@ -8,10 +8,13 @@ const STYLE = Object.freeze({
 // The burn canvases of one document. A canvas context cannot change type,
 // so the 2D painter and the primary painter each own a canvas. Only one is
 // attached and shown. Each canvas is cleared before it is hidden.
-export function burn_surfaces(doc, z_index, open_painter) {
+export function burn_surfaces(doc, z_index, open_burn_painter) {
   const view = doc.defaultView;
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+
   let soft, primary, visible, opening;
-  let disposed = false, warmed = false;
+  let warmed = false;
 
   function surface() {
     const canvas = doc.createElement("canvas");
@@ -22,48 +25,50 @@ export function burn_surfaces(doc, z_index, open_painter) {
     return canvas;
   }
 
-  function clear(target) {
-    try { target.painter.clear(); }
-    catch (error) {
-      // Do not reuse pixels from a failed device or host.
-      target.canvas.width = 0;
-      console.warn("[folly] burn clear failed", error);
-    }
-  }
-
-  function hide() {
-    if (!visible) return;
-
-    clear(visible);
-    visible.canvas.style.display = "none";
-    visible = null;
-  }
-
   function release(target) {
+    if (target === primary) primary = null;
+    if (target === soft) soft = null;
+
     target.canvas.remove();
 
     try { target.painter.dispose(); }
     catch (error) { console.warn("[folly] burn disposal failed", error); }
   }
 
+  function clear(target, retire = false) {
+    const { canvas, painter } = target;
+
+    if (target === visible) visible = null;
+
+    try { painter.clear(); }
+    catch (error) {
+      // Any context can retain stale pixels. Never show or reuse this canvas.
+      retire = true;
+      console.warn("[folly] burn clear failed", error);
+    }
+
+    canvas.style.display = "none";
+
+    if (retire) release(target);
+  }
+
+  function hide() {
+    if (visible) clear(visible);
+  }
+
   function fail(error) {
     console.warn("[folly] burn painter failed", error);
-    if (!primary) return;
 
-    if (visible === primary) hide();
-    else clear(primary);
-
-    release(primary);
-    primary = null;
+    if (primary) clear(primary, true);
   }
 
   async function load(canvas) {
-    if (open_painter) return open_painter(canvas);
+    if (open_burn_painter) return open_burn_painter(canvas, { signal });
 
     // The shader of the default painter is not part of the first load.
-    const { open_burn_painter } = await import("./burn_painter.js");
+    const module = await import("./burn_painter.js");
 
-    return open_burn_painter(canvas, { document: doc });
+    return module.open_burn_painter(canvas, { document: doc, signal });
   }
 
   async function open() {
@@ -71,10 +76,10 @@ export function burn_surfaces(doc, z_index, open_painter) {
       const canvas = surface();
       const painter = await load(canvas);
 
-      if (disposed) release({ canvas, painter });
-      else primary = { canvas, painter, name: open_painter ? "host" : "gpu" };
+      if (signal.aborted) release({ canvas, painter });
+      else primary = { canvas, painter, name: open_burn_painter ? "host" : "gpu" };
     } catch (error) {
-      if (!disposed) fail(error);
+      if (!signal.aborted) fail(error);
     }
   }
 
@@ -87,19 +92,15 @@ export function burn_surfaces(doc, z_index, open_painter) {
   }
 
   function draw_primary(frame) {
-    if (!primary || !can_change(frame)) return null;
-
-    const target = primary;
+    if (!primary || !can_change(frame)) return;
 
     try {
-      target.painter.draw(frame);
+      primary.painter.draw(frame);
       warmed = true;
 
-      return target;
+      return primary;
     } catch (error) {
       fail(error);
-
-      return null;
     }
   }
 
@@ -112,7 +113,7 @@ export function burn_surfaces(doc, z_index, open_painter) {
 
     try { soft.painter.draw(frame); }
     catch (error) {
-      if (visible !== soft) clear(soft);
+      clear(soft, true);
 
       throw error;
     }
@@ -122,10 +123,9 @@ export function burn_surfaces(doc, z_index, open_painter) {
 
   function show(target) {
     hide();
-    const spare = target === soft ? primary : soft;
 
-    spare?.canvas.remove();
-    if (!target.canvas.isConnected) doc.body.append(target.canvas);
+    if (target === primary) soft?.canvas.remove();
+    if (!target.canvas.isConnected) (doc.body ?? doc.documentElement).append(target.canvas);
 
     target.canvas.style.display = "block";
     visible = target;
@@ -134,10 +134,13 @@ export function burn_surfaces(doc, z_index, open_painter) {
   // `beat.released` can change during a draw: a painter can report device
   // loss synchronously, and the engine then releases the beat.
   function draw(frame, beat) {
-    opening ??= open();
-    if (beat.released) return;
+    if (signal.aborted) return;
 
-    const target = draw_primary(frame) ?? (beat.released ? null : draw_soft(frame));
+    opening ??= open();
+
+    if (beat.released || signal.aborted) return;
+
+    const target = draw_primary(frame) ?? (beat.released || signal.aborted ? null : draw_soft(frame));
     if (!target || visible === target) return;
 
     if (beat.released) clear(target);
@@ -145,13 +148,16 @@ export function burn_surfaces(doc, z_index, open_painter) {
   }
 
   async function warm(make_frame) {
+    if (signal.aborted) return;
+
     await (opening ??= open());
-    if (disposed || warmed || visible || !primary) return;
+    if (warmed || visible || !primary) return;
 
     try {
       primary.painter.draw(make_frame());
-      clear(primary);
+      if (signal.aborted) return;
 
+      clear(primary);
       warmed = true;
     } catch (error) {
       fail(error);
@@ -159,12 +165,11 @@ export function burn_surfaces(doc, z_index, open_painter) {
   }
 
   function dispose() {
-    disposed = true;
+    hide();
+    lifetime.abort();
 
     if (primary) release(primary);
     if (soft) release(soft);
-
-    primary = soft = null;
   }
 
   return { draw, warm, hide, dispose, get name() { return visible?.name; } };

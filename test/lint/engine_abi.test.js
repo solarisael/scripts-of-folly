@@ -33,6 +33,9 @@ beforeEach(async () => {
     pub const ZONE_ACTION_CANCEL: u32 = 2;
     pub const ZONE_ACTION_READY: u32 = 3;
     pub const ZONE_ACTION_EVICT: u32 = 4;
+    pub const TRANSITION_ACTION_NONE: u32 = 0;
+    pub const TRANSITION_MODE_COVER: u32 = 0;
+    pub const TRANSITION_PHASE_IDLE: u32 = 0;
   `);
   await Bun.write(budget, `
     pub const BUDGET_SOURCE_GAPS: u32 = 0;
@@ -76,6 +79,7 @@ test.each([
 
 test.each([
   "SPATIAL_FLAG", "SPATIAL_LOD", "SPATIAL_LAYOUT", "ZONE_RING", "ZONE_ACTION",
+  "TRANSITION_ACTION", "TRANSITION_MODE", "TRANSITION_PHASE",
 ])("reject an incomplete ABI missing %s", async (group) => {
   const source = await Bun.file(actions).text();
   await Bun.write(actions, source.replaceAll(group, "OTHER_GROUP"));

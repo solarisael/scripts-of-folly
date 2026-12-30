@@ -1,4 +1,5 @@
 import { gpu_lifecycle } from "../gpu/admission.js";
+import { colors_of } from "./colors.js";
 import { page_transition } from "./page.js";
 
 // Page transitions: one ring of ink grows from the link the reader clicked,
@@ -73,33 +74,6 @@ const ease_in_out = (value) => 0.5 - Math.cos(Math.PI * value) / 2;
 const clamp01 = (value) => Math.min(1, Math.max(0, value));
 const clip_at = (x, y, radius) =>
   `circle(${radius.toFixed(1)}px at ${x.toFixed(1)}px ${y.toFixed(1)}px)`;
-
-const read_rgb = (document_value, css_color) => {
-  const canvas = document_value.createElement("canvas");
-  canvas.width = 1;
-  canvas.height = 1;
-  const context = canvas.getContext("2d", { willReadFrequently: true });
-
-  if (!context) return [0, 0, 0, 1];
-
-  context.fillStyle = css_color;
-  context.fillRect(0, 0, 1, 1);
-  const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
-
-  return [red / 255, green / 255, blue / 255, 1];
-};
-
-// The paper and ink of `element`: its background and text colour. Pass the
-// element that holds the reading text when the body colours differ.
-export const colors_of = (element) => {
-  const document_value = element.ownerDocument;
-  const style = document_value.defaultView.getComputedStyle(element);
-
-  return {
-    paper: read_rgb(document_value, style.backgroundColor),
-    ink: read_rgb(document_value, style.color),
-  };
-};
 
 // The 2D ring: a soft band of ink, opaque at the line. It needs no GPU, so
 // it draws the first click and the clicks after a painter fails.
@@ -603,5 +577,5 @@ function create_page_transition({
   return controller;
 }
 
-const with_burn = (options) => page_transition(create_page_transition, colors_of, options);
-export { with_burn as create_page_transition };
+const with_burn = (options) => page_transition(create_page_transition, options);
+export { colors_of, with_burn as create_page_transition };

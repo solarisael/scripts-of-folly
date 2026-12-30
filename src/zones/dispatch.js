@@ -6,7 +6,7 @@ import { load, discard } from "./residency.js";
 export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   const jobs = new Map();
   let draining = false, stopped = false;
-  let owner = 0;
+  let owner = 0, promotion;
 
   function cancel(job) {
     if (owner !== job.token) return;
@@ -15,13 +15,13 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     transition.cancel();
   }
 
-  function retire(job, committed) {
+  function retire(job, committed, defer = false) {
     if (!jobs.delete(job.token)) return;
 
     if (!committed) {
       // A successor can take the same cover in this drain or promote a
       // flight just after it. Never cancel the new owner's transition.
-      if (owner === job.token && job.burn && !job.interruption)
+      if (defer && job.burn && owner === job.token)
         queueMicrotask(() => cancel(job));
       else cancel(job);
       job.controller?.abort();
@@ -35,9 +35,17 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   function failed(job, error) {
     if (!api.zone_failed(job.id, job.token)) return;
 
-    retire(job, false);
-    drain();
-    if (job.resolve && !stopped) hooks.error(error, job.url, job.pop);
+    // Abort handlers can navigate. Keep the next cover off until the report.
+    const outer = draining;
+    draining = true;
+
+    try {
+      retire(job, false);
+      if (job.resolve && !stopped) hooks.error(error, job.url, job.pop);
+    } finally {
+      draining = outer;
+      drain();
+    }
   }
 
   async function fetch_zone(job) {
@@ -94,7 +102,7 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
       else {
         retire(job, false);
 
-        if (!stopped) hooks.error(error, job.url, job.pop);
+        if (!stopped && !job.interruption) hooks.error(error, job.url, job.pop);
       }
     } finally {
       draining = outer;
@@ -128,7 +136,7 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
       }
 
       case ZONE_ACTION.CANCEL:
-        if (job) retire(job, false);
+        if (job) retire(job, false, !stopped && !job.interruption);
         break;
 
       case ZONE_ACTION.READY:
@@ -154,11 +162,17 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
       // Rust has no physical CANCEL to send for an unissued navigation.
       for (const job of jobs.values()) {
-        if (job.resolve && !api.zone_pending(job.token)) retire(job, false);
+        if (job.resolve && !api.zone_pending(job.token)) retire(job, false, !job.interruption);
       }
     } finally {
       draining = false;
     }
+
+    // A promoted flight has no new FETCH to start its cover.
+    const job = promotion;
+    promotion = undefined;
+
+    if (job && api.zone_pending(job.token)) lead(job);
   }
 
   function navigate(id, url, origin, pop) {
@@ -171,17 +185,18 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
     // Promotion preserves the request object captured by fetch_zone.
     const job = Object.assign(flight ?? { token, id }, { url, origin, pop, resolve });
-    jobs.set(token, job);
+
+    if (flight) promotion = job;
+    else jobs.set(token, job);
 
     drain();
-
-    if (flight && api.zone_pending(token)) lead(job);
 
     return promise;
   }
 
   function stop() {
     stopped = true;
+    promotion = undefined;
     api.zone_stop();
 
     // Stop can run inside a fetch, mount or cleanup callback. Pull the
@@ -193,12 +208,14 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   }
 
   function interrupt(name) {
-    const job = jobs.get(owner);
+    // A navigation queued during a swap may never get to claim the veil.
+    for (const job of jobs.values()) {
+      if (!job.resolve || api.zone_pending(job.token)) continue;
+      if (!(job.burn ?? transition.mode() === "burn")) continue;
 
-    // Rust revoked the navigation. Report it through the same path as
-    // a failed fetch, not as a click that the reader superseded.
-    if (job?.burn && !api.zone_pending(owner))
       job.interruption = new Error(`Zone transition interrupted: ${name}`);
+      cancel(job);
+    }
   }
 
   return { drain, navigate, interrupt, stop };

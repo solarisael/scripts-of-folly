@@ -31,6 +31,8 @@
 //   --shared <directory> Check a mixed page, its quality levels and device loss.
 //   --windows <directory> Check the window host on both backends: what it shows,
 //                        when it rests, and how each failure ends.
+//   --burn <directory>   Check paper burn pixels, swaps, resize and device loss
+//                        on both hardware backends. Save PNGs and metrics.
 //   --routes <rounds>    Check animated swaps, history, BFCache and recovery
 //                        under CSP on both backends. Requires BFCache enabled.
 //   --atlas [directory]  Exercise 10,000 nodes, 5,000 edges and a live plaque
@@ -67,6 +69,11 @@ const shared_directory = option("shared", null);
 const window_directory = option("windows", null);
 const routes = flag("routes");
 const burn = flag("burn");
+const burn_directory = option("burn");
+if (burn && (!burn_directory?.trim() || burn_directory.startsWith("-"))) {
+  console.error("Usage: gpu:compare --burn <directory> requires an output directory.");
+  process.exit(2);
+}
 const atlas = flag("atlas");
 const zones = flag("zones");
 // A standalone check has its own page and runs on both backends.
@@ -78,7 +85,7 @@ const standalone = Object.keys(standalone_pages).find(flag);
 const rounds = Number(option("routes", "0"));
 if (routes && (!Number.isSafeInteger(rounds) || rounds < 1))
   throw new Error("--routes takes a positive number of rounds.");
-if (!before && !shared_directory && !window_directory && !standalone) {
+if (![before, shared_directory, window_directory, standalone].some(Boolean)) {
   console.error("gpu:compare needs --before <revision or directory>.");
   process.exit(2);
 }
@@ -407,7 +414,7 @@ try {
   }
 
   if (burn) {
-    await check_burn(browser, `http://127.0.0.1:${server.port}/after/`, option("burn"), adapter);
+    await check_burn(browser, `http://127.0.0.1:${server.port}/after/`, burn_directory, adapter);
   } else if (zones) {
     const url = `http://127.0.0.1:${server.port}/after/`;
     await check_zones(browser, url, zone_pages);

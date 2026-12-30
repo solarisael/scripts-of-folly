@@ -79,8 +79,11 @@ The engine waits for both full cover and the incoming page. If a tick requests b
 After the DOM swap, commit the token to start the reveal. Remove the cover on `HIDE`.
 
 A new request during the reveal closes the opening before the next swap.
-Device loss, a permanent page hide or an engine stop cancels the transition.
-If the document becomes hidden during the reveal, the reveal ends at once.
+Device loss, page hide or an engine stop cancels the transition.
+Hiding the document cancels it in every phase, even if a swap is in progress.
+While the document is hidden or the page is in the back-forward cache, a start returns `0` and a commit returns `HIDE`.
+Run the change without drawing when the token is `0`.
+A stopped engine refuses new starts. Device loss alone does not prevent a new start.
 
 ## Change the engine
 

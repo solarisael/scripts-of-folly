@@ -42,16 +42,15 @@ export async function load(view, options, id, url, signal) {
   let prepared;
 
   try {
-    try {
-      prepared = await options.prepare?.({ id, url, root: page.root, document, signal });
-    } finally {
-      // Keep the root inert without retaining the parsed head and siblings.
-      if (page.root.ownerDocument === document)
-        document.implementation.createHTMLDocument().adoptNode(page.root);
-    }
-
+    prepared = await options.prepare?.({ id, url, root: page.root, document, signal });
     signal.throwIfAborted();
+
     page.prepared_bytes = cost(prepared?.bytes);
+
+    // Keep the root inert without retaining the parsed head and siblings.
+    if (page.root.ownerDocument === document)
+      document.implementation.createHTMLDocument().adoptNode(page.root);
+
     page.bytes += page.prepared_bytes;
     page.prepared = prepared;
 

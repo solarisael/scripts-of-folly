@@ -4,18 +4,19 @@
 //   bun scripts/check_shader.js terminal  the terminal
 //   bun scripts/check_shader.js playbooks each playbook
 //   bun scripts/check_shader.js atlas     instanced nodes and edges
+//   bun scripts/check_shader.js burn      paper burn
 import { fileURLToPath } from "node:url";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ATLAS_SHADER, PLAYBOOK_SHADERS, TERMINAL_SHADER, TEXT_SHADERS, shader_wgsl } from "./build_glsl.js";
+import { ATLAS_SHADER, BURN_SHADER, PLAYBOOK_SHADERS, TERMINAL_SHADER, TEXT_SHADERS, shader_wgsl } from "./build_glsl.js";
 
 const shaders = {
   text: TEXT_SHADERS, terminal: [TERMINAL_SHADER], playbooks: PLAYBOOK_SHADERS,
-  atlas: [ATLAS_SHADER],
+  atlas: [ATLAS_SHADER], burn: [BURN_SHADER],
 }[process.argv[2]];
 
-if (!shaders) throw new Error("Usage: bun scripts/check_shader.js text|terminal|playbooks|atlas");
+if (!shaders) throw new Error("Usage: bun scripts/check_shader.js text|terminal|playbooks|atlas|burn");
 
 const repository_root = fileURLToPath(new URL("../", import.meta.url));
 const scratch = await mkdtemp(join(tmpdir(), "folly-shader-"));
