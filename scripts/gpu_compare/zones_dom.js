@@ -9,8 +9,12 @@ function event_listeners() {
   let listeners = 0;
 
   function registration(type, callbacks, ref, signal) {
+    let retired = false;
+
     function retire() {
-      if (!callbacks.delete(ref.deref())) return;
+      if (retired) return;
+      retired = true;
+      callbacks.delete(ref.deref());
 
       if (signal) remove.call(signal, "abort", retire);
       if (!--types[type]) delete types[type];

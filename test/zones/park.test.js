@@ -196,6 +196,41 @@ test("partial mount retires orphans but keeps an atlas claimed in a mount microt
   gpu_lifecycle(doc).stop();
 });
 
+test("A → B → A → C transfers an unwoken plaque to the second park", () => {
+  const { host, plaque } = page();
+  const first = park(plaque);
+  first.restore();
+
+  const second = freeze_zone(root(plaque));
+  first.dispose();
+
+  expect(plaque.parentElement).toBe(host);
+  expect(plaque.getAttribute(frozen)).toBe("window");
+  expect([plaque.width, plaque.height, plaque.pixels]).toEqual([32, 16, 1]);
+
+  second.restore();
+  expect(plaque.parentElement).toBe(host);
+  expect(plaque.pixels).toBe(1);
+
+  second.dispose();
+  expect(plaque.parentElement).toBeNull();
+  expect(plaque.width).toBe(0);
+});
+
+test("evicting a transferred plaque before recall releases its backing store", () => {
+  const { plaque } = page();
+  const first = park(plaque);
+  first.restore();
+
+  const second = freeze_zone(root(plaque));
+  first.dispose();
+  second.dispose();
+
+  expect(plaque.parentElement).toBeNull();
+  expect(parking.has(plaque)).toBe(false);
+  expect([plaque.width, plaque.height, plaque.pixels]).toEqual([0, 0, 0]);
+});
+
 test("commit rollback and a second park preserve the original atlas until the new copy", async () => {
   const canvas = element(page().doc);
   const first = output(canvas);

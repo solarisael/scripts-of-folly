@@ -17,6 +17,31 @@ fn action(e: &mut DocumentEngine, kind: u32, id: u32) -> u32 {
     token
 }
 
+#[test]
+fn partial_release_drains_compact_without_losing_fifo_or_known_ids() {
+    let mut e = start(1, 128, 128, 0.0);
+    e.zone_mark_first_paint();
+    e.zone_set_idle(true);
+
+    for id in 2..130 {
+        assert!(e.zone_hint(id, 1));
+    }
+    let tokens: Vec<_> = (2..130).map(|id| action(&mut e, ZONE_ACTION_FETCH, id)).collect();
+    e.zone_set_network_policy(true, false);
+
+    for (i, token) in tokens.into_iter().enumerate() {
+        let id = i as u32 + 2;
+        assert!(e.zone_known(id));
+        assert_eq!(action(&mut e, ZONE_ACTION_CANCEL, id), token);
+
+        assert!(!e.zone_known(id));
+        if i == 63 {
+            assert_eq!((e.zones.head, e.zones.releases.len()), (0, 64));
+        }
+    }
+    assert_eq!(e.zone_next(), 0);
+}
+
 fn stale(e: &mut DocumentEngine, id: u32, token: u32) {
     assert!(!e.zone_pending(token));
     assert!(!e.zone_fetched(id, token, 1.0));

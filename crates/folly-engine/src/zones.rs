@@ -164,8 +164,10 @@ impl State {
         if let Some(&action) = self.releases.get(self.head) {
             self.head += 1;
 
-            if self.head == self.releases.len() {
-                self.releases.clear();
+            let remaining = self.releases.len() - self.head;
+            if remaining == 0 || (self.head >= 64 && self.head >= remaining) {
+                self.releases.copy_within(self.head.., 0);
+                self.releases.truncate(remaining);
                 self.head = 0;
             }
 

@@ -172,7 +172,9 @@ function connect(options, e, doc, active) {
     if (name === "lost" || (name === "hide" && !persisted)) {
       const { prepared } = active;
       active.prepared = undefined;
-      active.bytes -= prepared?.bytes ?? 0;
+      // Debit exactly the validated charge, even if the host mutated its handle.
+      active.bytes = Math.max(0, active.bytes - (active.prepared_bytes ?? 0));
+      active.prepared_bytes = 0;
 
       release(prepared);
     }

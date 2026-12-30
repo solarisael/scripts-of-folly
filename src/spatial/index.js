@@ -185,8 +185,10 @@ async function open_atlas(canvas, options, held) {
   } catch (error) {
     // A route abort disposes the compositor while its open is pending.
     // Propagate that cancellation rather than the teardown's rejection.
-    signal.throwIfAborted();
+    const aborted = signal.aborted;
     dispose();
+    if (aborted) signal.throwIfAborted();
+
     throw error;
   }
 }

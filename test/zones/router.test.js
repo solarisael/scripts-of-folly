@@ -196,6 +196,24 @@ test("malformed lookups stay cold and cannot start navigation", async () => {
   router.dispose();
 });
 
+test("a completed prefetch retires as a resident, not an outstanding request", async () => {
+  let signal, releases = 0;
+  const { router, idle } = open_book({
+    prepare(zone) {
+      signal = zone.signal;
+      return { dispose() { releases++; } };
+    },
+  });
+
+  router.hint("/b");
+  await idle();
+  expect(router.ring("/b")).toBe(ZONE_RING.WARM);
+
+  router.dispose();
+  expect(signal.aborted).toBe(false);
+  expect(releases).toBe(1);
+});
+
 test("a click promotes the hover request through prepare and keeps the click fragment", async () => {
   const entered = Promise.withResolvers(),
     prepared = Promise.withResolvers();

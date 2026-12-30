@@ -55,10 +55,18 @@ function documents(directory) {
 
   assert.notEqual(deferred, built, "Missing zone module entry");
 
+  // Exercise installation before the very first paint deterministically.
+  // Only this stress leg uses the browser's render barrier. The parser leg
+  // keeps the original unblocked module; neither delays import via JS.
+  const early = built.match(module)[0].replace("<script", '<script blocking="render"');
+  const normal = baseline.replace(/<title>/i, tag => early + tag);
+
   return (query, zone) => {
     let html = deferred;
+
     if (query.has("baseline")) html = baseline;
-    if (query.has("normal")) html = built;
+    if (query.has("normal")) html = normal;
+    if (query.has("parser")) html = built;
 
     const next = Number(zone) < 26 ? `<a id="next" href="/after/${Number(zone) + 1}/">Next</a>` : "";
     const type = zone === "nonhtml" ? "text/plain" : "text/html";
@@ -142,7 +150,9 @@ function timing() {
   const module = document.querySelector('script[type="module"][src]')?.src;
   const visible = document.querySelector("#ink").offsetHeight > 0;
 
-  return { fp, fcp, lcp: window.lcp, router, hints: window.end_wire(),
+  const response = performance.getEntriesByType("navigation")[0].responseStart;
+
+  return { fp, fcp, response, lcp: window.lcp, router, hints: window.end_wire(),
     scripts: document.scripts.length, module, visible, isolated: crossOriginIsolated,
     save_data: navigator.connection.saveData };
 }
@@ -196,6 +206,8 @@ export async function begin_wire(page, cdp, server, kind) {
   };
 }
 
+const parser_module = kind => kind === "normal" || kind === "parser";
+
 function check_module(kind, clock, wire) {
   const { fp, fcp, lcp, router, scripts, module, visible, isolated, save_data } = clock;
   const script = wire.find((entry) => new URL(entry.url).pathname.endsWith(".js"));
@@ -209,7 +221,7 @@ function check_module(kind, clock, wire) {
   if (!script) return;
   assert(router >= script.cdp_ms, JSON.stringify({ router, script }));
 
-  if (kind !== "normal") {
+  if (!parser_module(kind)) {
     assert(script.cdp_ms >= fcp, JSON.stringify({ script, fcp }));
     return script.cdp_ms;
   }
@@ -217,6 +229,8 @@ function check_module(kind, clock, wire) {
   assert.equal(module, script.url, "Expected a normal type=module script");
   assert.equal(script.via, "parser");
   assert(script.cdp_ms <= fcp, JSON.stringify({ script, fcp }));
+
+  if (kind === "normal") assert(clock.router < clock.fcp, JSON.stringify({ router, fcp }));
 
   return script.cdp_ms;
 }
@@ -237,8 +251,12 @@ function check_hints(kind, clock, wire, requests) {
     return row;
   });
 
-  const early = hints.filter(({ idle_ms, fetch_ms, cdp_ms }) =>
-    !(idle_ms >= clock.fcp && idle_ms >= clock.router && fetch_ms >= idle_ms && cdp_ms >= idle_ms));
+  // The server saw the HTML request before the browser saw its first byte.
+  // This bounds elapsed time across independent clocks without assuming sync.
+  const script = wire.find(row => row.type === "Script");
+  const early = hints.filter(({ idle_ms, fetch_ms, cdp_ms, server_ms }) =>
+    !(idle_ms >= clock.fcp && idle_ms >= clock.router && fetch_ms >= idle_ms && cdp_ms >= idle_ms &&
+      server_ms > script.server_ms && server_ms >= fetch_ms - clock.response));
 
   assert.equal(early.length, 0, JSON.stringify({ clock, early }));
   return { hints, before_paint_or_idle: early.length };
@@ -282,7 +300,7 @@ export async function cold(page, kind, server, finish_wire, baseline) {
 
   const early = bytes(native), late = total - early - speculative;
   assert(early > 0, JSON.stringify(wire));
-  if (clock.scripts && kind !== "normal") assert(late > 0, JSON.stringify(wire));
+  if (clock.scripts && !parser_module(kind)) assert(late > 0, JSON.stringify(wire));
 
   return { ...report, requested_before_FCP_KB: early / 1000, after_FCP_KB: late / 1000,
     speculative_KB: speculative / 1000, total_KB: total / 1000, idle_ms: hints[0]?.idle_ms,

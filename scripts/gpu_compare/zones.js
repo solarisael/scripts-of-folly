@@ -101,7 +101,7 @@ async function exercise(context, control) {
 export async function check_zones(browser, url, server) {
   for (const backend of ["webgpu", "webgl2"]) {
     const control = {};
-    for (const kind of ["baseline", "mobile", "normal", "loss", "walk", "race", "mid", "saver"]) {
+    for (const kind of ["baseline", "mobile", "normal", "parser", "loss", "walk", "race", "mid", "saver"]) {
       const page = await browser.newPage();
       const cdp = await page.createCDPSession();
 

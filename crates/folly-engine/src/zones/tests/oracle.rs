@@ -485,7 +485,13 @@ impl Host {
         for (i, ring) in rings.into_iter().enumerate().skip(1) {
             let id = i as u32;
             assert_eq!(e.zone_ring(id), ring, "zone {id}");
-            assert_eq!(e.zone_visited(id), self.visited & (1 << id) != 0);
+            let visited = self.visited & (1 << id) != 0;
+            let known = visited || ring != ZONE_RING_COLD
+                || self.hints.iter().any(|h| h.0 == id)
+                || self.releases.iter().any(|action| action.1 == id);
+
+            assert_eq!(e.zone_known(id), known, "known zone {id}");
+            assert_eq!(e.zone_visited(id), visited);
             assert_eq!(e.zone_fact(id), self.facts & (1 << id) != 0);
 
             // Page leases outlive logical eviction until EVICT is delivered.

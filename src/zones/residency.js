@@ -43,7 +43,8 @@ export async function load(view, options, id, url, signal) {
 
   try {
     signal.throwIfAborted();
-    page.bytes += cost(prepared?.bytes);
+    page.prepared_bytes = cost(prepared?.bytes);
+    page.bytes += page.prepared_bytes;
     page.prepared = prepared;
 
     return page;
@@ -91,8 +92,8 @@ export function park(page, view) {
       page.title = view.document.title;
       page.frozen = frozen;
 
-      unmount(page);
-      release(previous);
+      try { unmount(page); }
+      finally { release(previous); }
     },
   };
 }

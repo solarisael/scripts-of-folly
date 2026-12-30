@@ -100,6 +100,8 @@ function attach(frame, frames) {
     if (kind === "text") drop_text(host);
     else owners.delete(host);
 
+    // A second freeze owns the still-visible frame before its producer wakes.
+    if (!replacement && parking.has(canvas)) return;
     canvas.removeAttribute("data-zone-frozen");
 
     if (kind !== "atlas") {
@@ -116,6 +118,20 @@ function attach(frame, frames) {
 function unpark(frame, held) {
   const { canvas } = frame;
   parking.delete(canvas);
+
+  // A transferred frame can be evicted before its next restore. A rollback
+  // still has a live owner, so it must leave that owner's picture intact.
+  if (!held && canvas.hasAttribute("data-zone-frozen")) {
+    canvas.removeAttribute("data-zone-frozen");
+    if (frame.kind !== "atlas") {
+      surfaces.delete(canvas);
+      canvas.remove();
+    }
+
+    release_host(frame);
+    clear(frame, true);
+    return;
+  }
 
   // A failed commit rolls back before the live mount has let go.
   if (!surfaces.has(canvas) && !painted.has(canvas) && !held) clear(frame, true);
