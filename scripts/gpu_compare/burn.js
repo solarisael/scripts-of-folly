@@ -205,7 +205,6 @@ async function check_backend(page, origin, backend, directory, reference) {
 export async function check_burn(browser, origin, directory, adapter) {
   check_metric();
   mkdirSync(directory, { recursive: true });
-  assert.match(adapter, /RX 9070 XT/i);
 
   const metrics = { adapter };
   const reference = new Map();

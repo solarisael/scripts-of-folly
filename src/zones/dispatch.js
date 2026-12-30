@@ -6,7 +6,9 @@ import { load, discard } from "./residency.js";
 export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   const jobs = new Map();
   let draining = false, stopped = false;
+
   let owner = 0, promotion;
+  let pending = 0, applying = 0;
 
   function cancel(job) {
     if (owner !== job.token) return;
@@ -17,6 +19,7 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
   function retire(job, committed, defer = false) {
     if (!jobs.delete(job.token)) return;
+    if (pending === job.token) pending = 0;
 
     if (!committed) {
       // A successor can take the same cover in this drain or promote a
@@ -93,7 +96,10 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     // A View Transition can call us outside drain. Hold nested dispatch
     // until mount, history and the result all refer to the same commit.
     const outer = draining;
+    const current = applying;
+
     draining = true;
+    applying = job.token;
 
     try {
       retire(job, hooks.change(job));
@@ -102,9 +108,10 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
       else {
         retire(job, false);
 
-        if (!stopped && !job.interruption) hooks.error(error, job.url, job.pop);
+        if (!stopped) hooks.error(error, job.url, job.pop);
       }
     } finally {
+      applying = current;
       draining = outer;
       drain();
     }
@@ -180,6 +187,7 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
     if (!token) return Promise.resolve(false);
 
+    pending = token;
     const { promise, resolve } = Promise.withResolvers();
     const flight = jobs.get(token);
 
@@ -196,7 +204,9 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
   function stop() {
     stopped = true;
+    pending = 0;
     promotion = undefined;
+
     api.zone_stop();
 
     // Stop can run inside a fetch, mount or cleanup callback. Pull the
@@ -209,13 +219,14 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
   function interrupt(name) {
     // A navigation queued during a swap may never get to claim the veil.
-    for (const job of jobs.values()) {
-      if (!job.resolve || api.zone_pending(job.token)) continue;
-      if (!(job.burn ?? transition.mode() === "burn")) continue;
+    const job = jobs.get(pending);
 
-      job.interruption = new Error(`Zone transition interrupted: ${name}`);
-      cancel(job);
-    }
+    if (!job?.resolve || job.token === applying || api.zone_pending(job.token)) return;
+    if (!(job.burn ?? transition.mode() === "burn")) return;
+
+    pending = 0;
+    job.interruption = new Error(`Zone transition interrupted: ${name}`);
+    cancel(job);
   }
 
   return { drain, navigate, interrupt, stop };

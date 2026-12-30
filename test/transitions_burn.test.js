@@ -297,7 +297,9 @@ test("device loss after idle leaves the finished burn alone", async () => {
 });
 
 for (const reason of ["initially hidden", "visibilitychange hidden", "pagehide persisted", "pagehide unloaded"]) {
-  test(`${reason} skips the burn until the page is visible again`, async () => {
+  const title = reason === "pagehide unloaded" ? "pagehide unloaded while hidden" : reason;
+
+  test(`${title} skips the burn until the page is visible again`, async () => {
     const b = book({ hidden: reason === "initially hidden" });
     let changes = 0;
 
@@ -568,31 +570,93 @@ test("a ring opener alone leaves burn on the default GPU path", async () => {
   b.transition.dispose();
 });
 
-function palette(body, root, color, colorScheme = "normal", prefers_dark = false) {
+function palette_context() {
   const pixels = {
-    transparent: [0, 0, 0, 0], black: [0, 0, 0, 255], white: [255, 255, 255, 255],
-    ivory: [255, 255, 240, 255], navy: [0, 0, 128, 255], slate: [119, 119, 119, 255],
+    transparent: [0, 0, 0, 0], black: [0, 0, 0, 1], white: [255, 255, 255, 1],
+    ivory: [255, 255, 240, 1], navy: [0, 0, 128, 1], slate: [119, 119, 119, 1],
+    "#fff": [255, 255, 255, 1], "#121212": [18, 18, 18, 1], "#0000": [0, 0, 0, 0],
+    "rgba(0, 0, 0, 0.05)": [0, 0, 0, 0.05], "rgba(200, 0, 0, 0.5)": [200, 0, 0, 0.5],
   };
-  const context = {
-    data: pixels.transparent,
-    fillRect() {
-      const data = pixels[this.fillStyle];
+  const data = new Uint8ClampedArray(this.width * 4);
+  let fill = pixels.black;
 
-      if (data[3] || this.globalCompositeOperation === "copy") this.data = data;
+  return {
+    set fillStyle(color) {
+      if (pixels[color]) fill = pixels[color];
     },
-    getImageData() { return { data: this.data }; },
-  };
-  const doc = {
-    documentElement: { backgroundColor: root, colorScheme },
-    defaultView: {
-      getComputedStyle: element => element,
-      matchMedia: query => ({ matches: query === "(prefers-color-scheme: dark)" && prefers_dark }),
-    },
-    createElement: () => ({ getContext: () => context }),
-  };
+    fillRect(x, y, width) {
+      const alpha = fill[3];
 
-  return colors_of({ ownerDocument: doc, backgroundColor: body, color });
+      for (let i = x * 4; i < (x + width) * 4; i += 4) {
+        const behind = data[i + 3] / 255 * (1 - alpha);
+        const opacity = alpha + behind;
+
+        if (!opacity) continue;
+
+        for (let c = 0; c < 3; c++) data[i + c] = (fill[c] * alpha + data[i + c] * behind) / opacity;
+        data[i + 3] = 255 * opacity;
+      }
+    },
+    getImageData(x, y, width) { return { data: data.subarray(x * 4, (x + width) * 4) }; },
+  };
 }
+
+function palette(body, root, color, colorScheme = "normal", prefers_dark) {
+  const doc = {
+    documentElement: { backgroundColor: root, colorScheme, color },
+    defaultView: { getComputedStyle: element => element },
+    createElement: () => ({ getContext: palette_context }),
+  };
+
+  if (prefers_dark !== undefined) {
+    doc.defaultView.matchMedia = query => ({ matches: query === "(prefers-color-scheme: dark)" && prefers_dark });
+  }
+
+  const element = body === null ? doc.documentElement : { backgroundColor: body, color };
+
+  element.ownerDocument = doc;
+  return colors_of(element);
+}
+
+test("without a 2D context the palette uses black ink on white paper", () => {
+  const doc = {
+    documentElement: { colorScheme: "dark" },
+    defaultView: { getComputedStyle: element => element },
+    createElement: () => ({ getContext: () => null }),
+  };
+
+  expect(colors_of({ ownerDocument: doc })).toEqual({ paper: [1, 1, 1, 1], ink: [0, 0, 0, 1] });
+});
+
+test("a five percent black tint keeps light paper near white", () => {
+  const tint = "rgba(0, 0, 0, 0.05)";
+  const paper = [242 / 255, 242 / 255, 242 / 255, 1];
+
+  expect(palette(tint, "transparent", "black").paper).toEqual(paper);
+  expect(palette(null, tint, "black").paper).toEqual(paper);
+});
+
+test("translucent body and ink blend over the root in paint order", () => {
+  const red = "rgba(200, 0, 0, 0.5)";
+
+  expect(palette(red, "navy", red)).toEqual({
+    paper: [100 / 255, 0, 64 / 255, 1],
+    ink: [150 / 255, 0, 32 / 255, 1],
+  });
+});
+
+test("missing or invalid colors do not repeat the previous fill", () => {
+  for (const color of ["", "not-a-color"]) {
+    const tint = "rgba(0, 0, 0, 0.05)";
+
+    expect(palette(color, tint, "navy").paper).toEqual([242 / 255, 242 / 255, 242 / 255, 1]);
+    expect(palette("navy", "white", color).ink).toEqual([1, 1, 1, 1]);
+  }
+});
+
+test("a mixed color scheme uses light paper without matchMedia", () => {
+  expect(palette("transparent", "transparent", "black", "light dark").paper).toEqual([1, 1, 1, 1]);
+});
 
 test("transparent body uses root paper without losing the text color", () => {
   const ink = [0, 0, 128 / 255, 1];

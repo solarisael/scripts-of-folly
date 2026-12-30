@@ -256,9 +256,11 @@ Both backends write premultiplied colour at half resolution. The two beats meet 
 regardless of the palette alpha. The painter uses at least one CSS pixel per viewport axis.
 WebGPU transfers the offscreen frame to a `bitmaprenderer`. WebGL2 copies its rows from a shared bitmap.
 
-Run this check in a hardware browser on the RX 9070 XT. On both backends it tests the live page controller
-from a cold 2D start through a GPU hold, swap and interrupted reveal. It checks every pixel for opaque paper
-at the hold and transparent black after each completed reveal. It also compares 22 painter frames per backend.
+Run this check in a browser with hardware acceleration. On both backends it tests the live page controller
+from a cold 2D start through a GPU hold, swap and interrupted reveal. It resizes the viewport mid-burn
+and checks every pixel for opaque paper at the hold and transparent black after each completed reveal.
+It also triggers a real GPU device or context loss and checks that the next burn uses the 2D painter.
+The check compares 22 painter frames per backend.
 The output directory contains middle frames and `metrics.json` with device names, pixel counts and `live` results.
 
 ```sh

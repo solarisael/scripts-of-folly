@@ -770,14 +770,16 @@ test("a replacing navigation inherits the partially drawn veil", async () => {
   b.router.dispose();
 });
 
-for (const event of ["lost", "hide"]) {
+for (const event of ["lost", "hide-unloaded", "hide-persisted"]) {
   test(`${event} retires a burn awaiting swap; only device loss reports a navigation failure`, async () => {
     const b = burn_book();
     await b.router.warm_transition();
     const move = b.router.navigate("/b");
     await b.started;
     if (event === "lost") engine(b.doc).lost();
-    else engine(b.doc).page({ type: "pagehide", persisted: false });
+    else engine(b.doc).page({ type: "pagehide", persisted: event === "hide-persisted" });
+
+    expect(b.api.transition_phase()).toBe(TRANSITION_PHASE.IDLE);
     expect(await move).toBe(false);
     // A leaving document must not start a native navigation of its own.
     expect(b.errors.map(([, url]) => url)).toEqual(event === "lost" ? [absolute("/b")] : []);
@@ -925,6 +927,81 @@ test("device loss reports a queued navigation that has not taken the veil", asyn
   expect(b.errors.map(([, url]) => url)).toEqual([absolute("/queued")]);
   b.router.dispose();
 });
+
+test("device loss reports only the latest navigation queued during mount", async () => {
+  let stale, latest;
+  const b = burn_book({
+    mount({ id, router }) {
+      if (id !== 2) return;
+
+      stale = router.navigate("/stale");
+      latest = router.navigate("/latest#notes");
+      engine(b.doc).lost();
+    },
+  });
+  await b.router.warm_transition();
+  const move = b.router.navigate("/b");
+  b.view.tick(80);
+
+  expect(await move).toBe(true);
+  expect(await stale).toBe(false);
+  expect(await latest).toBe(false);
+  expect(b.requests).toEqual([absolute("/b")]);
+  expect(b.errors.map(([, url]) => url)).toEqual([absolute("/latest#notes")]);
+  b.router.dispose();
+});
+
+test("device loss during prefetch promotion reports the promoted URL, not the old burn", async () => {
+  const response = Promise.withResolvers();
+  let promoted;
+  const b = burn_book({
+    fetch(url) {
+      if (url === absolute("/hint")) return response.promise;
+
+      promoted = b.router.navigate("/hint#notes");
+      engine(b.doc).lost();
+      return html(url);
+    },
+  });
+  b.router.hint("/hint");
+  b.idle();
+  await b.warmed;
+  expect(b.router.ring("/hint")).toBe(ZONE_RING.PREFETCHING);
+
+  const stale = b.router.navigate("/stale");
+  response.resolve(html(absolute("/hint")));
+  expect(await stale).toBe(false);
+  expect(await promoted).toBe(false);
+  expect(b.requests).toEqual([absolute("/hint"), absolute("/stale")]);
+  expect(b.errors.map(([, url]) => url)).toEqual([absolute("/hint#notes")]);
+  b.router.dispose();
+});
+
+for (const entry of ["forward", "cached Back"]) {
+  test(`device loss inside mount preserves the host error on ${entry}`, async () => {
+    const failure = new Error("host mount failed");
+    const back = entry === "cached Back";
+    const b = burn_book({
+      mount({ id, restored }) {
+        if (back ? !restored : id !== 2) return;
+
+        engine(b.doc).lost();
+        throw failure;
+      },
+    });
+    await b.router.warm_transition();
+    const move = b.router.navigate("/b");
+    b.view.tick(80);
+
+    expect(await move).toBe(back);
+    if (back) b.pop("/a");
+
+    expect(b.errors).toHaveLength(1);
+    expect(b.errors[0][0]).toBe(failure);
+    expect(b.errors[0][1]).toBe(absolute(back ? "/a" : "/b"));
+    b.router.dispose();
+  });
+}
 
 test("device loss during reveal keeps the commit without reporting an error", async () => {
   const b = await revealing();

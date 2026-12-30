@@ -1,46 +1,49 @@
 import { dark } from "./burn_soft.js";
 
-function sampler(doc) {
+// The paper is what the reader sees behind `element`: its background over
+// the root background over the browser canvas. The ink is its text colour.
+export function colors_of(element) {
+  const doc = element.ownerDocument;
+  const { defaultView: view, documentElement: root } = doc;
   const canvas = doc.createElement("canvas");
 
-  canvas.width = canvas.height = 1;
-  const context = canvas.getContext("2d", { willReadFrequently: true });
+  canvas.width = 3;
+  canvas.height = 1;
+  const context = canvas.getContext("2d");
 
-  if (!context) return () => undefined;
+  if (!context) return { paper: [1, 1, 1, 1], ink: [0, 0, 0, 1] };
 
-  // A transparent sample must replace the previous pixel, not blend over it.
-  context.globalCompositeOperation = "copy";
+  const paint = (color, x = 0) => {
+    if (!color) return;
 
-  return (color) => {
+    // The canvas ignores an invalid colour and would keep the last one.
+    context.fillStyle = "#0000";
     context.fillStyle = color;
-    context.fillRect(0, 0, 1, 1);
 
-    const [r, g, b, alpha] = context.getImageData(0, 0, 1, 1).data;
-
-    if (alpha) return [r / 255, g / 255, b / 255, 1];
+    context.fillRect(x, 0, 2, 1);
   };
-}
 
-const gray = (v) => [v, v, v, 1];
+  let style = view.getComputedStyle(root);
+  const scheme = style.colorScheme;
 
-function canvas_paper(view, scheme) {
-  const night = scheme?.includes("dark") &&
-    (!scheme.includes("light") || view.matchMedia("(prefers-color-scheme: dark)").matches);
+  const night = /dark/.test(scheme) &&
+    (!/light/.test(scheme) || view.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
 
-  return gray(night ? 18 / 255 : 1);
-}
+  paint(night ? "#121212" : "#fff");
+  paint(style.backgroundColor);
 
-export function colors_of(element) {
-  const { ownerDocument: doc } = element;
-  const { defaultView: view, documentElement: root } = doc;
+  if (element !== root) {
+    style = view.getComputedStyle(element);
 
-  const style = view.getComputedStyle(element);
-  const root_style = view.getComputedStyle(root);
-  const sample = sampler(doc);
+    paint(style.backgroundColor);
+  }
 
-  const paper = sample(style.backgroundColor) ?? sample(root_style.backgroundColor) ??
-    canvas_paper(view, root_style.colorScheme);
-  const ink = sample(style.color) ?? gray(dark(paper) ? 1 : 0);
+  // The overlap shows ink on paper. The last pixel preserves ink alpha.
+  paint(style.color, 1);
 
-  return { paper, ink };
+  const data = context.getImageData(0, 0, 3, 1).data;
+  const rgb = i => [data[i] / 255, data[i + 1] / 255, data[i + 2] / 255, 1];
+  const paper = rgb(0);
+
+  return { paper, ink: data[11] ? rgb(4) : dark(paper) ? [1, 1, 1, 1] : [0, 0, 0, 1] };
 }

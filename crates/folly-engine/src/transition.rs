@@ -73,9 +73,9 @@ impl State {
             self.duration = 0.0;
             return 0.0;
         }
-        if now <= self.last { return 0.0; }
 
-        let dt = now - self.last;
+        let dt = if now > self.last { now - self.last } else { 0.0 };
+
         self.last = now;
         dt
     }
@@ -99,7 +99,6 @@ impl State {
 
     fn cover(&mut self, cover_ms: f64, now: f64) {
         self.contour(TRANSITION_PHASE_COVERING, 0.0);
-        self.last = 0.0;
         self.beat(cover_ms, now);
     }
 
@@ -374,7 +373,7 @@ mod tests {
         let mut e = DocumentEngine::new();
         let t = e.transition_start(0.0, 0.0, 400.0, 400.0, 2010.0);
 
-        for (now, expected) in [(0.0, 0.0), (2110.0, 0.15625), (3110.0, 0.5)] {
+        for (now, expected) in [(2010.0, 0.0), (2110.0, 0.15625), (3110.0, 0.5)] {
             assert_eq!(e.transition_tick(t, now), DRAW);
             assert_eq!(e.transition_progress(), expected);
         }
@@ -536,18 +535,72 @@ mod tests {
     }
 
     #[test]
-    fn closing_and_committing_cannot_rewind_the_clock() {
+    fn a_spike_during_cover_does_not_delay_the_reveal() {
+        let mut e = DocumentEngine::new();
+        let t = e.transition_start(1.0, 2.0, 200.0, 200.0, 1000.0);
+
+        assert_eq!(e.transition_tick(t, 1e12), DRAW);
+        assert_eq!(e.transition_phase(), HOLDING);
+        assert_eq!(e.transition_mark_ready(t), SWAP);
+        assert_eq!(e.transition_commit_swap(t, 1050.0), DRAW);
+
+        assert_eq!(e.transition_tick(t, 1150.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.5);
+        assert_eq!(e.transition_tick(t, 1250.0), HIDE);
+        idle(&mut e, t);
+    }
+
+    #[test]
+    fn a_spike_at_start_reanchors_on_the_first_normal_tick() {
+        let mut e = DocumentEngine::new();
+        let t = e.transition_start(1.0, 2.0, 200.0, 200.0, 1e12);
+
+        assert_eq!(e.transition_tick(t, 1000.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.0);
+        assert_eq!(e.transition_tick(t, 1100.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.5);
+        assert_eq!(e.transition_tick(t, 1200.0), DRAW);
+        assert_eq!(e.transition_phase(), HOLDING);
+    }
+
+    #[test]
+    fn a_backward_tick_adds_no_time_and_the_reveal_resumes_from_it() {
+        let mut e = DocumentEngine::new();
+        let t = reveal(&mut e);
+
+        assert_eq!(e.transition_tick(t, 500.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.5);
+        assert_eq!(e.transition_tick(t, 550.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.84375);
+        assert_eq!(e.transition_tick(t, 600.0), HIDE);
+        idle(&mut e, t);
+    }
+
+    #[test]
+    fn a_fresh_cover_starts_its_own_clock_after_a_cancelled_spike() {
+        let mut e = DocumentEngine::new();
+        let old = e.transition_start(1.0, 2.0, 200.0, 200.0, 1e12);
+
+        assert_eq!(e.transition_cancel(old), HIDE);
+
+        let t = e.transition_start(3.0, 4.0, 200.0, 200.0, 3000.0);
+
+        assert_eq!(e.transition_tick(t, 3100.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.5);
+        assert_eq!(e.transition_tick(t, 3200.0), DRAW);
+        assert_eq!(e.transition_phase(), HOLDING);
+    }
+
+    #[test]
+    fn closing_reanchors_at_the_interruption() {
         let mut e = DocumentEngine::new();
         reveal(&mut e);
         let t = e.transition_start(5.0, 6.0, 200.0, 200.0, 0.0);
 
-        assert_eq!(e.transition_tick(t, 650.0), DRAW);
+        assert_eq!(e.transition_tick(t, 50.0), DRAW);
         assert_eq!(e.transition_progress(), 0.25);
-        assert_eq!(e.transition_tick(t, 700.0), DRAW);
-        assert_eq!(e.transition_mark_ready(t), SWAP);
-        assert_eq!(e.transition_commit_swap(t, 0.0), DRAW);
-        assert_eq!(e.transition_tick(t, 750.0), DRAW);
-        assert_eq!(e.transition_progress(), 0.15625);
+        assert_eq!(e.transition_tick(t, 100.0), DRAW);
+        assert_eq!(e.transition_phase(), HOLDING);
     }
 
     #[test]
@@ -603,6 +656,11 @@ mod tests {
     fn random_step(e: &mut DocumentEngine, roll: u32, now: f64) {
         let t = e.transition_token();
         let origin = roll as f32;
+        let now = match (roll >> 5) % 16 {
+            0 => 1e12,
+            1 => 0.0,
+            _ => now,
+        };
 
         match roll % 32 {
             0..=7 => random_event(e, roll),
@@ -632,7 +690,8 @@ mod tests {
             phase => phase,
         };
 
-        for i in 1..=3 { e.transition_tick(owner, now + i as f64 * 100.0); }
+        // A spike can cost one tick before the longest beat advances for 300 ms.
+        for i in 1..=4 { e.transition_tick(owner, now + i as f64 * 100.0); }
 
         assert_eq!(e.transition_phase(), expected);
         e.transition = original;

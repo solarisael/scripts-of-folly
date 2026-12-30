@@ -82,8 +82,8 @@ Until it opens, or after a failure, a 2D canvas draws a soft band.
 `frame` contains `x`, `y`, `radius`, `width`, `view_width` and `view_height` in CSS pixels. It also contains `progress` and `seconds`.
 `ring_width(view_width, view_height)` returns half the band width. Cover the clip line with opaque ink. Stay within `width * 2` of the line.
 Both modes use the body colors by default. Import `colors_of` from `scripts-of-folly/transitions` to supply `colors: () => colors_of(element)` for another reading surface.
-If the element is transparent, `colors_of` uses the root background. If both are transparent, it approximates the browser canvas with white or near-black for a dark color scheme.
-It keeps the text color unless it is fully transparent. Then it uses white ink on dark paper or black ink on light paper.
+`colors_of` blends the root background and then the element background over white, or over near-black for a dark color scheme.
+It blends the text color over that paper. For transparent or unreadable text colors, it uses white ink on dark paper or black ink on light paper.
 
 Listen for `folly:transition-started` and `folly:transition-finished` on the document. For the ring, `detail.painter` on the start event identifies `host` or `soft`.
 
