@@ -1081,3 +1081,72 @@ test("hiding the document during fetch removes the burn but still commits", asyn
   expect(b.errors).toEqual([]);
   b.router.dispose();
 });
+
+test("pagehide before lost during mount does not blame the queued navigation on lost", async () => {
+  let queued;
+  const b = burn_book({
+    mount({ id, router }) {
+      if (id !== 2) return;
+
+      queued = router.navigate("/queued");
+      b.view.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: false }));
+      engine(b.doc).lost();
+    },
+  });
+  await b.router.warm_transition();
+  const move = b.router.navigate("/b");
+  b.view.tick(80);
+
+  expect(await move).toBe(true);
+  expect(await queued).toBe(false);
+  expect(b.errors).toEqual([]);
+  b.router.dispose();
+});
+
+test("unmount cleanup navigate cancelled by swap is not blamed on a later mount loss", async () => {
+  let from_cleanup;
+  const b = burn_book({
+    mount({ id, router }) {
+      if (id === 1) {
+        return { dispose() { from_cleanup = router.navigate("/from-cleanup"); } };
+      }
+      if (id === 2) engine(b.doc).lost();
+    },
+  });
+  await b.router.warm_transition();
+  const move = b.router.navigate("/b");
+  b.view.tick(80);
+
+  expect(await move).toBe(true);
+  expect(await from_cleanup).toBe(false);
+  expect(b.errors).toEqual([]);
+  b.router.dispose();
+});
+
+test("navigating to a fallback inside on_error for an unissued lost navigation still runs", async () => {
+  let queued, fallback;
+  const b = burn_book({
+    mount({ id, router }) {
+      if (id !== 2) return;
+
+      queued = router.navigate("/queued");
+      engine(b.doc).lost();
+    },
+    on_error(_reason, url) {
+      if (url === absolute("/queued")) fallback = b.router.navigate("/fallback");
+    },
+  });
+  await b.router.warm_transition();
+  const move = b.router.navigate("/b");
+  b.view.tick(80);
+
+  expect(await move).toBe(true);
+  expect(await queued).toBe(false);
+  b.view.tick(160);
+  expect(await fallback).toBe(true);
+  expect(b.doc.root.textContent).toBe("/fallback");
+  expect(b.errors.map(([reason, url]) => [reason.message, url])).toEqual([
+    ["Zone transition interrupted: lost", absolute("/queued")],
+  ]);
+  b.router.dispose();
+});

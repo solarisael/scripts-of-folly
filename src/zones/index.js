@@ -210,7 +210,7 @@ function connect(options, e, doc, active) {
       release(prepared);
     }
 
-    if (name === "lost") commands.interrupt(name);
+    if (name === "lost" || name === "hide" || name === "swap") commands.interrupt(name);
     commands.drain();
     if (name === "show" || (name === "visibility" && !persisted)) browser.after_paint(active.root);
   });

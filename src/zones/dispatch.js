@@ -164,12 +164,21 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     draining = true;
 
     try {
-      for (let action; !stopped && (action = api.zone_next());)
-        dispatch(action, api.zone_action_id() >>> 0, api.zone_action_token() >>> 0);
+      for (;;) {
+        for (let action; !stopped && (action = api.zone_next());)
+          dispatch(action, api.zone_action_id() >>> 0, api.zone_action_token() >>> 0);
 
-      // Rust has no physical CANCEL to send for an unissued navigation.
-      for (const job of jobs.values()) {
-        if (job.resolve && !api.zone_pending(job.token)) retire(job, false, !job.interruption);
+        // Rust has no physical CANCEL to send for an unissued navigation.
+        let retired = false;
+        for (const job of jobs.values()) {
+          if (stopped) break;
+          if (!job.resolve || api.zone_pending(job.token)) continue;
+
+          retired = true;
+          retire(job, false, !job.interruption);
+        }
+
+        if (stopped || !retired) break;
       }
     } finally {
       draining = false;
@@ -222,9 +231,11 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     const job = jobs.get(pending);
 
     if (!job?.resolve || job.token === applying || api.zone_pending(job.token)) return;
-    if (!(job.burn ?? transition.mode() === "burn")) return;
 
     pending = 0;
+    if (name !== "lost") return;
+    if (!(job.burn ?? transition.mode() === "burn")) return;
+
     job.interruption = new Error(`Zone transition interrupted: ${name}`);
     cancel(job);
   }
