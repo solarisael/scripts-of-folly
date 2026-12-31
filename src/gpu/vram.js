@@ -9,6 +9,13 @@ export { VRAM_PRESSURE, VRAM_TIER } from "../engine/abi.generated.js";
 const SMALL_SCREEN = 1024;
 const MOBILE_AGENT = /Android|iPhone|iPad|iPod|Mobile/i;
 
+// The engine counts whole bytes. A fraction rounds up.
+const whole_bytes = Math.ceil;
+
+// The place of a lease in an eviction pass. A pass owns its victims until it
+// ends: a pass that starts inside a callback must not take them.
+const IDLE = 0, QUEUED = 1, FREEING = 2;
+
 // Every governor of a document shares its engine, so any of them can receive
 // the victims of another. One table per engine finds the right callback.
 const tables = new WeakMap();
@@ -17,16 +24,16 @@ function table_of(owner) {
   const known = tables.get(owner);
   if (known) return known;
 
-  const leases = new Map();
-  tables.set(owner, leases);
+  const table = { leases: new Map(), configured: false };
+  tables.set(owner, table);
 
   // The engine drops its leases here too. The device or the page is gone, so
   // there is no memory left to free and no callback runs.
   owner.on("transition", (name, persisted) => {
-    if (name === "lost" || name === "stop" || (name === "hide" && !persisted)) leases.clear();
+    if (name === "lost" || name === "stop" || (name === "hide" && !persisted)) table.leases.clear();
   });
 
-  return leases;
+  return table;
 }
 
 function is_mobile(view, navigator) {
@@ -40,8 +47,10 @@ function is_mobile(view, navigator) {
   const { width, height } = view.screen ?? {};
 
   return Math.min(width, height) <= SMALL_SCREEN &&
-    Boolean(view.matchMedia?.("(pointer: coarse)").matches);
+    Boolean(view.matchMedia?.("(pointer: coarse)")?.matches);
 }
+
+const known_limit = (value) => Number.isFinite(value) && value > 0 ? value : 0;
 
 // WebGL2 has no buffer limit. Half of the largest RGBA8 surface stands in for
 // it: 8192 px gives 128 MiB (constrained), 16384 px gives 512 MiB (desktop)
@@ -49,14 +58,118 @@ function is_mobile(view, navigator) {
 function probe(adapter, gl) {
   const limits = adapter?.limits;
 
-  if (limits) return [limits.maxBufferSize, limits.maxStorageBufferBindingSize];
+  if (limits) return [known_limit(limits.maxBufferSize), known_limit(limits.maxStorageBufferBindingSize)];
   if (!gl) return [0, 0];
 
   const side = Math.min(
     gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
   );
 
-  return [side * side * 2, 0];
+  return [known_limit(side * side * 2), 0];
+}
+
+// Frees the leases of one engine for one governor. `clock` is its clock.
+function create_evictor(api, leases, clock) {
+  function release(id) {
+    leases.delete(id);
+
+    return Boolean(api.vram_release(id));
+  }
+
+  // The engine has one queue, and a callback can start a pass that replaces
+  // it. Take every victim out before the first callback runs.
+  function drain() {
+    const victims = [];
+    let id;
+
+    while ((id = api.vram_next_evict() >>> 0)) victims.push([id, leases.get(id)]);
+
+    return victims;
+  }
+
+  // Returns the number of leases that this pass freed.
+  function evict(victims) {
+    const taken = victims.filter(([, lease]) => !lease?.state);
+    let count = 0;
+
+    for (const [, lease] of taken) if (lease) lease.state = QUEUED;
+
+    for (const [id, lease] of taken) {
+      // An earlier callback can release a victim or show it again.
+      if (lease && (leases.get(id) !== lease || lease.state !== QUEUED)) continue;
+
+      if (lease) lease.state = FREEING;
+
+      try { lease?.on_evict?.(); }
+      catch (error) { report(error); }
+      finally { if (release(id)) count++; }
+    }
+
+    return count;
+  }
+
+  // Makes room for `bytes`, or evicts nothing. The engine can choose victims
+  // that this call cannot free: `growing`, and those of an outer pass. Ask
+  // again for their bytes too, until the other victims are sufficient.
+  // Returns true after a pass: a callback can also free leases itself.
+  function reclaim(bytes, growing) {
+    let held = 0;
+
+    while (api.vram_reclaim(bytes + held, clock())) {
+      const victims = drain();
+      const blocked = victims.filter(([, lease]) => lease && (lease === growing || lease.state));
+      const total = blocked.reduce((sum, [, lease]) => sum + lease.bytes, 0);
+
+      if (total === held) {
+        evict(victims.filter((victim) => !blocked.includes(victim)));
+
+        return true;
+      }
+
+      held = total;
+    }
+
+    return false;
+  }
+
+  return { release, reclaim, pass: () => evict(drain()) };
+}
+
+// A lease in use again leaves the pass that queued it.
+function keep(lease) {
+  if (lease.state === QUEUED) lease.state = IDLE;
+}
+
+// The handle that a client gets for one lease.
+function lease_handle(api, leases, clock, { release, reclaim }, id) {
+  const lease = leases.get(id);
+
+  function resize(size) {
+    const bytes = whole_bytes(size);
+    const request = () => Boolean(api.vram_resize(id, size, clock()));
+    let done = request();
+
+    if (!done && bytes > lease.bytes && leases.get(id) === lease && reclaim(bytes - lease.bytes, lease)) {
+      done = request();
+    }
+
+    if (!done) return false;
+
+    lease.bytes = bytes;
+    keep(lease);
+
+    return true;
+  }
+
+  function set_visibility(shown, occluded = false) {
+    const known = Boolean(api.vram_set_visibility(id, Boolean(shown), Boolean(occluded), clock()));
+
+    if (known && shown && !occluded) keep(lease);
+
+    return known;
+  }
+
+  return { id, resize, release: () => release(id), set_visibility };
 }
 
 export function create_vram_governor({
@@ -76,44 +189,24 @@ export function create_vram_governor({
   const navigator = view.navigator ?? globalThis.navigator;
   const clock = now ?? (() => (view.performance ?? globalThis.performance).now());
 
-  const leases = table_of(owner);
+  const table = table_of(owner);
+  const { leases } = table;
+
   const own = {};
   let disposed = false;
 
+  const evictor = create_evictor(api, leases, clock);
   const [buffer, storage] = probe(adapter, gl);
 
-  api.vram_configure(
-    buffer, storage, device_memory ?? navigator?.deviceMemory ?? 0,
-    Boolean(mobile ?? is_mobile(view, navigator)),
-  );
+  // A governor that knows no limit must not replace the measured watermarks
+  // of the governor before it.
+  if (buffer || storage || !table.configured) {
+    api.vram_configure(
+      buffer, storage, device_memory ?? navigator?.deviceMemory ?? 0,
+      Boolean(mobile ?? is_mobile(view, navigator)),
+    );
 
-  function release(id) {
-    leases.delete(id);
-
-    return Boolean(api.vram_release(id));
-  }
-
-  function evict() {
-    let count = 0;
-    let id;
-
-    while ((id = api.vram_next_evict() >>> 0)) {
-      const lease = leases.get(id);
-
-      // A callback can reserve and start a nested pass. The outer pass still
-      // frees this lease, so do not call its callback twice.
-      if (lease?.evicting) continue;
-
-      if (lease) lease.evicting = true;
-
-      try { lease?.on_evict?.(); }
-      catch (error) { report(error); }
-
-      release(id);
-      count++;
-    }
-
-    return count;
+    table.configured = true;
   }
 
   function reserve(bytes, { zone = 0, priority = 0, visible = true, on_evict } = {}) {
@@ -122,22 +215,18 @@ export function create_vram_governor({
     const request = () => api.vram_reserve(bytes, zone, priority, Boolean(visible), clock()) >>> 0;
     let id = request();
 
-    if (!id && api.vram_reclaim(bytes, clock())) {
-      evict();
+    if (!id && evictor.reclaim(bytes)) {
+      // A callback can dispose this governor. Nothing would free a new lease.
+      if (disposed) return null;
+
       id = request();
     }
 
     if (!id) return null;
 
-    leases.set(id, { own, on_evict, evicting: false });
+    leases.set(id, { own, on_evict, bytes: whole_bytes(bytes), state: IDLE });
 
-    return {
-      id,
-      resize: (size) => Boolean(api.vram_resize(id, size, clock())),
-      release: () => release(id),
-      set_visibility: (shown, occluded = false) =>
-        Boolean(api.vram_set_visibility(id, Boolean(shown), Boolean(occluded), clock())),
-    };
+    return lease_handle(api, leases, clock, evictor, id);
   }
 
   return {
@@ -148,14 +237,20 @@ export function create_vram_governor({
     tick(time = clock()) {
       if (disposed || !api.vram_tick(time)) return 0;
 
-      return evict();
+      return evictor.pass();
     },
 
     set_zone_occluded(zone, occluded) {
+      if (disposed) return;
+
       api.vram_set_zone_occluded(zone, Boolean(occluded), clock());
     },
 
-    set_pressure(level) { api.vram_set_pressure(level); },
+    set_pressure(level) {
+      if (disposed) return;
+
+      api.vram_set_pressure(level);
+    },
 
     stats: () => ({
       used: api.vram_used(), peak: api.vram_peak(),
@@ -167,7 +262,7 @@ export function create_vram_governor({
     dispose() {
       disposed = true;
 
-      for (const [id, lease] of leases) if (lease.own === own) release(id);
+      for (const [id, lease] of leases) if (lease.own === own) evictor.release(id);
     },
   };
 }

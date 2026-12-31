@@ -714,11 +714,10 @@ function burn_book(options) {
 }
 
 function click_link(doc, href) {
-  const anchor = { closest: () => null, matches: () => false, getAttribute: key => key === "href" ? href : null };
+  const anchor = { closest: () => null, matches: selector => selector === "a[href]", getAttribute: key => key === "href" ? href : null };
   const click = Object.assign(new Event("click", { cancelable: true }), {
-    button: 0, detail: 1, clientX: 200, clientY: 300,
+    button: 0, detail: 1, clientX: 200, clientY: 300, composedPath: () => [anchor],
   });
-  doc.closest = selector => selector === "a[href]" ? anchor : null;
   doc.dispatchEvent(click);
   expect(click.defaultPrevented).toBe(true);
 }

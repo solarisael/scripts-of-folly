@@ -87,6 +87,7 @@ await transition.run(() => show_new_page_under(old_page), {
 `frame(frame)` runs for each drawn frame. `through_clip(frame, left, top)` from `scripts-of-folly/transitions/burn` returns a `clip-path` that removes the burned part of an element.
 `left` and `top` give the viewport position of the element. The canvas draws a band of fire on the same line and nothing else.
 `done()` runs one time when the burn ends, also after a cancel, a new transition, device loss or a hidden page.
+If `change` returns `false`, or a promise for it, the page did not change. The controller calls `done()` and does not burn.
 In the other modes and with reduced motion, the controller calls only `change`. Then the host must put the old page away itself.
 
 The burn lasts `through_ms` (default 580 ms). The frame has `mode` 2 (`TRANSITION_MODE.THROUGH`).
@@ -97,6 +98,8 @@ The band must be opaque on the line, because the line is where the old page ends
 Supply `burn_chrome(frame)` to burn fixed elements of the host, such as a side menu, with the page.
 It runs for each frame of a direct burn. Set `element.style.clipPath = frame.clip(left, top)`. It runs with `null` when the burn ends.
 With `burn_chrome`, the canvas has a default `z_index` of 70 so that it is above the chrome.
+With `burn_chrome` or a `z_index` of 70 or more, the canvas is also a manual popover while it is visible. It is then above an open modal `<dialog>`.
+Without popover support, the canvas uses only its `z_index`. A dialog that opens after a direct burn starts stays above the fire.
 
 ### Join a transition that the router owns
 

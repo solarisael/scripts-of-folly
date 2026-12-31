@@ -34,6 +34,16 @@ test("a resize pauses a consumer and a reset makes the next tick due", () => {
   expect(pacer.due(251, 10)).toBe(true);
 });
 
+test("any truthy flag pauses a consumer and calms the breath", () => {
+  const pacer = create_frame_pacer({ document: {} });
+  const breath = create_breath({ document: {}, period_ms: 4000 });
+
+  // WebAssembly reads "resize" as the number 0.
+  expect(pacer.due(0, 10, "resize")).toBe(false);
+  expect(pacer.due(0, 10)).toBe(true);
+  expect(breath.phase(2000, "reduce")).toBe(0.5);
+});
+
 test("a disposed pacer is never due and frees its place", () => {
   const doc = {};
   const pacers = Array.from({ length: 64 }, () => create_frame_pacer({ document: doc }));

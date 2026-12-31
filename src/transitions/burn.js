@@ -21,7 +21,10 @@ export function create_burn({
   const e = engine(document);
   const { api } = e;
 
-  const surfaces = burn_surfaces(document, z_index, open_burn_painter);
+  // A host that burns its chrome can have an open modal dialog in it.
+  const top_layer = z_index >= 70 || Boolean(burn_chrome);
+  const surfaces = burn_surfaces(document, z_index, open_burn_painter, top_layer);
+
   const now = () => view.performance.now();
   let active, waiting;
 
@@ -129,6 +132,10 @@ export function create_burn({
 
   function start(origin = [0.5, 0.35], layers) {
     try {
+      // A direct burn has no paper to continue, and one that still waits for
+      // its change must not start over this beat.
+      if (waiting || active?.layers) cancel();
+
       const x = clamp01(origin[0]) * view.innerWidth;
       const y = clamp01(origin[1]) * view.innerHeight;
       const palette = (!layers && active?.palette) || colors();
@@ -157,7 +164,8 @@ export function create_burn({
   // `change` runs once in every outcome. A beat that lost the cover to a
   // newer one, or to the engine, runs it at once and draws nothing more.
   async function run(change, origin) {
-    const beat = active && !active.running ? active : start(origin);
+    // Only a paper lead can take the change.
+    const beat = active && !active.running && !active.layers ? active : start(origin);
     if (!beat) return change();
 
     beat.running = true;
@@ -182,15 +190,17 @@ export function create_burn({
   }
 
   // One beat with no paper. The new page must be live under the old one
-  // before the first frame, so `change` runs first, in this call.
+  // before the first frame, so `change` runs first, in this call. A change
+  // that returns false changed nothing, so there is nothing to burn.
   async function through(change, origin, layers) {
     cancel();
 
     const turn = waiting = { layers };
     layers.begin();
+    let changed;
 
     try {
-      await change();
+      changed = await change();
     } catch (error) {
       if (waiting === turn) cancel();
 
@@ -200,6 +210,8 @@ export function create_burn({
     // A newer transition already put the old page away.
     if (waiting !== turn) return;
     waiting = null;
+
+    if (changed === false) return settle(layers);
 
     const beat = start(origin, layers);
     if (!beat) return settle(layers);

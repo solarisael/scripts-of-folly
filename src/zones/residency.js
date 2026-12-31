@@ -90,8 +90,14 @@ export function entered(options, page, url, restored) {
   options.on_enter?.({ id: page.id, url, root: page.root, host: page.host, restored });
 }
 
+// The page is already released. A hook that throws must not stop the drain or
+// the disposal that evicts it.
 export function evicted(options, page) {
-  options.on_evict?.({ id: page.id, url: page.url, root: page.root });
+  try {
+    options.on_evict?.({ id: page.id, url: page.url, root: page.root });
+  } catch (error) {
+    console.error("[Folly] Zone eviction hook failed", error);
+  }
 }
 
 // Light isolation: one root in the document. The router parks a zone that
@@ -105,13 +111,16 @@ export function light_rooms(doc, options) {
     start(page, router) { mount(page, options, router, false); },
     hold: page => park(page, view),
     place(previous, page) { previous.root.replaceWith(page.root); },
-    enter(previous, page, job, restored, router) {
+    enter(page, job, restored, router) {
       mount(page, options, router, restored);
       entered(options, page, job.url, restored);
     },
     layers() {},
     find: (page, id) => doc.getElementById(id),
-    evict(page) { if (page) evicted(options, page); },
+    evict(page) {
+      discard(page);
+      evicted(options, page);
+    },
     dispose(active, pages) { for (const page of pages) discard(page); },
   };
 }

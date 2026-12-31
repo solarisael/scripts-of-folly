@@ -72,6 +72,161 @@ test("a rejected promise releases the load and teaches nothing", async () => {
   expect(loading.estimate(kind.FONTS)).toBe(500);
 });
 
+test("a value that is not a promise opens no task", async () => {
+  const { loading } = mount();
+
+  for (const value of [undefined, null, 7, "page", {}, { then: 1 }]) {
+    expect(await loading.watch(kind.FONTS, value)).toBe(value);
+  }
+  expect(loading.tick(0)).toMatchObject({ state: state.IDLE, pending: 0 });
+});
+
+test("a thenable that throws releases the load", async () => {
+  const { loading } = mount();
+  const broken = { then() { throw new Error("broken"); } };
+
+  expect(loading.watch(kind.PAGE, broken)).toBe(broken);
+  await Bun.sleep(0);
+  expect(loading.tick(10).pending).toBe(0);
+});
+
+test("a refused task attaches nothing to its promise", async () => {
+  const { loading } = mount();
+  let calls = 0;
+  const promise = { then() { calls++; } };
+
+  expect(loading.watch(99, promise)).toBe(promise);
+  loading.dispose();
+  expect(loading.watch(kind.PAGE, promise)).toBe(promise);
+
+  await Bun.sleep(0);
+  expect(calls).toBe(0);
+});
+
+test("a clock that fails cannot hold a watched load open", async () => {
+  let broken = false;
+  const { loading } = mount({
+    now() {
+      if (broken) throw new Error("no clock");
+      return 0;
+    },
+  });
+  const failures = [];
+  const failed = (error) => failures.push(error);
+  process.on("unhandledRejection", failed);
+
+  try {
+    const { promise, resolve } = Promise.withResolvers();
+    loading.watch(kind.PAGE, promise);
+    expect(loading.tick(0).pending).toBe(1);
+
+    broken = true;
+    resolve("page");
+    await Bun.sleep(1);
+
+    expect(loading.tick(1).pending).toBe(0);
+    expect(loading.estimate(kind.PAGE)).toBe(700);
+
+    // It cannot start a task either, and the promise still returns.
+    expect(await loading.watch(kind.PAGE, Promise.resolve("next"))).toBe("next");
+    expect(loading.tick(2).pending).toBe(0);
+    expect(failures).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", failed);
+  }
+});
+
+test.each([
+  ["no", true], [{}, true], [2 ** 32, true], [0, false], ["", false], [null, false],
+])("end(%p) teaches: %p", (ok, teaches) => {
+  const { clock, loading } = mount();
+  const task = loading.begin(kind.PAGE);
+
+  clock.now = 1700;
+  expect(task.end(ok)).toBe(true);
+  expect(loading.estimate(kind.PAGE)).toBe(teaches ? 1000 : 700);
+});
+
+test("a task without an id never ends", () => {
+  const { loading } = mount();
+
+  expect(loading.join(kind.IMAGE).end()).toBe(false);
+  expect(loading.begin(99).end()).toBe(false);
+});
+
+test("the clock and the storage come from the window of the document", () => {
+  const localStorage = fake_storage({ "folly:loading": '{"PAGE":640}' });
+  const performance = { time: 5000, now() { return this.time; } };
+  const loading = create_loading({ document: { defaultView: { performance, localStorage } } });
+
+  expect(loading.estimate(kind.PAGE)).toBe(640);
+
+  const task = loading.begin(kind.PAGE);
+  performance.time += 1640;
+  expect(task.end()).toBe(true);
+  expect(loading.estimate(kind.PAGE)).toBeCloseTo(940, 6);
+
+  expect(loading.persist()).toBe(true);
+  expect(JSON.parse(localStorage.data.get("folly:loading")).PAGE).toBeCloseTo(940, 6);
+});
+
+test("a second handle does not replace live estimates", () => {
+  const storage = fake_storage({ "folly:loading": '{"PAGE":640}' });
+  const { clock, document, loading } = mount({ storage });
+  const task = loading.begin(kind.PAGE);
+
+  clock.now = 1640;
+  task.end();
+  const live = loading.estimate(kind.PAGE);
+  expect(live).toBeCloseTo(940, 6);
+
+  create_loading({ document, storage });
+  expect(loading.estimate(kind.PAGE)).toBe(live);
+});
+
+test("stored estimates arrive late but never after a measurement", () => {
+  const storage = fake_storage({ "folly:loading": '{"PAGE":640}' });
+  const waiting = mount({ storage: null });
+
+  create_loading({ document: waiting.document, storage });
+  expect(waiting.loading.estimate(kind.PAGE)).toBe(640);
+
+  const measured = mount({ storage: null });
+  const task = measured.loading.begin(kind.PAGE);
+  measured.clock.now = 1700;
+  task.end();
+
+  create_loading({ document: measured.document, storage });
+  expect(measured.loading.estimate(kind.PAGE)).toBe(1000);
+});
+
+test("a disposed handle adopts no thread", () => {
+  const { document, loading } = mount();
+  const other = create_loading({ document, storage: null, now: () => 0 });
+
+  loading.dispose();
+  expect(loading.adopt(0.4)).toBe(false);
+  expect(other.tick(0).state).toBe(state.IDLE);
+  expect(other.adopt(0.4)).toBe(true);
+});
+
+test.each([
+  ["a navigation", (loading) => loading.navigate(kind.PAGE), 1],
+  ["a page hide", (_, owner) => owner.page({ type: "pagehide", persisted: true }), 0],
+  ["a device loss", (_, owner) => owner.lost(new Error("lost")), 0],
+])("dispose ends only the tasks that %s left open", (_, act, open) => {
+  let reads = 0;
+  const { document, loading } = mount({ now: () => { reads++; return 0; } });
+
+  loading.begin(kind.PAGE);
+  loading.begin(kind.TEXT);
+  act(loading, engine(document));
+
+  reads = 0;
+  loading.dispose();
+  expect(reads).toBe(open);
+});
+
 test("measured estimates reach the next page through storage", () => {
   const storage = fake_storage();
   const first = mount({ storage });
@@ -163,6 +318,6 @@ test("the ink helpers pass their arguments through in order", () => {
   expect(loading.ink_coverage(-1, 1, stain)).toBe(0);
 
   expect(loading.reveal_progress(0)).toBe(0);
-  loading.set_reduced_motion(true);
+  loading.set_reduced_motion("reduce");
   expect(loading.reveal_progress(0)).toBe(1);
 });

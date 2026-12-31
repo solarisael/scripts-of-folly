@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { engine } from "../../src/engine/index.js";
 import { TRANSITION_MODE, TRANSITION_PHASE } from "../../src/engine/abi.generated.js";
 import { create_zone_router, ZONE_RING } from "../../src/zones/index.js";
@@ -72,8 +72,9 @@ class Node {
 
   getBoundingClientRect() { return this.rect ?? { left: 0, top: 0, width: 800, height: 600 }; }
   querySelectorAll(selector) { return selector === "a[href]" ? this.links : []; }
-  closest(selector) { return selector === "a[href]" && this.tag === "a" ? this : null; }
-  matches() { return false; }
+  get parentElement() { return this.parentNode?.tag === "#shadow" ? null : this.parentNode; }
+  closest() { return null; }
+  matches(selector) { return selector === "a[href]" && this.tag === "a"; }
 
   getContext(kind) {
     if (kind !== "2d") return null;
@@ -100,23 +101,34 @@ class Sheet {
   replaceSync(text) { this.text = text; }
 }
 
-// A page is JSON in an HTML response: { title, sheets: [href], style, ids }.
+function head_node({ text, ...attributes }) {
+  return {
+    textContent: text,
+    hasAttribute: name => Object.hasOwn(attributes, name), getAttribute: name => attributes[name] ?? null,
+  };
+}
+
+// A page is JSON in an HTML response: { title, sheets, style, body_style, ids }.
+// A sheet is an href or the attributes of its link.
 function parse(doc, source) {
-  const { title, sheets = [], style, ids = [] } = JSON.parse(source);
+  const { title, sheets = [], style, body_style, ids = [] } = JSON.parse(source);
   const root = new Node(doc, "main");
 
   root.textContent = title;
   for (const id of ids) root.ids.set(id, Object.assign(new Node(doc, "h2"), { scrollIntoView() { root.jumped = id; } }));
 
-  const head = sheets.map(href => ({
-    hasAttribute: name => name === "href", getAttribute: name => (name === "href" ? href : null),
-  }));
-  if (style) head.push({ hasAttribute: () => false, getAttribute: () => null, textContent: style });
+  const head = sheets.map(sheet => head_node(sheet.href === undefined ? { href: sheet } : sheet));
+  if (style) head.push(head_node({ text: style }));
+  const body = body_style ? [head_node({ text: body_style })] : [];
+
+  const styles = (nodes, selector) => nodes.filter(node =>
+    selector.startsWith("link") && !(selector.includes(":not([disabled])") && node.hasAttribute("disabled")));
 
   const page = {
     title,
+    head: { querySelectorAll: selector => styles(head, selector) },
     querySelector: () => null,
-    querySelectorAll: selector => (selector === "main" ? [root] : selector.startsWith("link") ? head : []),
+    querySelectorAll: selector => (selector === "main" ? [root] : styles([...head, ...body], selector)),
     implementation: { createHTMLDocument: () => ({ adoptNode(node) { node.ownerDocument = this; } }) },
   };
 
@@ -130,7 +142,7 @@ const site = {
   "/d": { title: "/d" },
 };
 
-function open_book({ mode = "burn", reduced = false, ...options } = {}) {
+function open_book({ mode = "burn", reduced = false, pages = {}, ...options } = {}) {
   Sheet.made.length = 0;
 
   const frames = new Map(), requests = [], hooks = [], mounts = [];
@@ -144,14 +156,16 @@ function open_book({ mode = "burn", reduced = false, ...options } = {}) {
     createElement: tag => new Node(doc, tag),
     styleSheets: [
       { href: absolute("/shared.css"), media: { mediaText: "" }, cssRules: [{ cssText: "#title { color: gold }" }] },
-      { href: null, media: { mediaText: "print" }, cssRules: [{ cssText: "main { color: black }" }] },
+      { href: null, media: { mediaText: " PRINT " }, cssRules: [{ cssText: "main { color: black }" }] },
       { href: "https://cdn.test/font.css", media: { mediaText: "" }, get cssRules() { throw new Error("SecurityError"); } },
     ],
   });
 
   for (const name of ["URL", "baseURI"]) Object.defineProperty(doc, name, { get: () => doc.location.href });
 
+  doc.documentElement = new Node(doc, "html");
   doc.body = new Node(doc, "body");
+  doc.documentElement.append(doc.body);
   const first = new Node(doc, "main");
   first.textContent = "/a";
   doc.body.append(new Node(doc, "header"), first);
@@ -161,6 +175,7 @@ function open_book({ mode = "burn", reduced = false, ...options } = {}) {
     innerWidth: 800, innerHeight: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
     performance: { now: () => clock, getEntriesByType: () => [] },
     matchMedia: () => ({ matches: reduced }),
+    getComputedStyle: node => ({ backgroundColor: node.color ?? "rgba(0, 0, 0, 0)" }),
     scrollTo(x, y) { this.scrollX = x; this.scrollY = y; },
     requestAnimationFrame(callback) { frames.set(++next, callback); return next; },
     cancelAnimationFrame: id => frames.delete(id),
@@ -174,7 +189,7 @@ function open_book({ mode = "burn", reduced = false, ...options } = {}) {
 
       if (pathname.endsWith(".css")) return Promise.resolve(new Response(`/* ${pathname} */`));
 
-      return Promise.resolve(new Response(JSON.stringify(site[pathname]), { headers: { "Content-Type": "text/html" } }));
+      return Promise.resolve(new Response(JSON.stringify({ ...site, ...pages }[pathname]), { headers: { "Content-Type": "text/html" } }));
     },
   });
 
@@ -221,13 +236,14 @@ function open_book({ mode = "burn", reduced = false, ...options } = {}) {
   return {
     doc, view, router, first, requests, hooks, mounts, tick, burn, pop, visit, stage, zone, state, api: engine(doc).api,
     get clock() { return clock; },
+    idle: () => idle(),
     canvas: () => doc.body.children.find(node => node.tag === "canvas" && node.style.display === "block"),
   };
 }
 
 const occluded = {
   contentVisibility: "hidden", contain: "strict", zIndex: "0", pointerEvents: "none",
-  position: "relative", left: "", top: "", width: "", clipPath: "",
+  position: "relative", left: "", top: "", width: "", minHeight: "", background: "", clipPath: "",
 };
 
 test("the first page moves into its own shadow zone and light isolation leaves it alone", () => {
@@ -251,7 +267,7 @@ test("the first page moves into its own shadow zone and light isolation leaves i
   // stylesheet of another origin is left out.
   expect(host.shadowRoot.adoptedStyleSheets.map(sheet => [sheet.text, sheet.baseURL])).toEqual([
     ["#title { color: gold }", absolute("/shared.css")],
-    ["@media print{main { color: black }}", undefined],
+    ["@media print{main { color: black }}", absolute("/a")],
   ]);
 
   // Dispose leaves the page readable in the light DOM.
@@ -418,7 +434,7 @@ test("an evicted zone leaves the document and reports it", async () => {
 
   expect(state()).toEqual({ "/b": "occluded", "/d": "active" });
   expect(first.parentNode).toBeNull();
-  expect(hooks).toEqual([["enter", 2], ["occlude", 1], ["enter", 3], ["evict", 1], ["unmount", 1], ["occlude", 2]]);
+  expect(hooks).toEqual([["enter", 2], ["occlude", 1], ["enter", 3], ["unmount", 1], ["evict", 1], ["occlude", 2]]);
   expect(router.ring("/a")).toBe(ZONE_RING.COLD);
   router.dispose();
 });
@@ -466,4 +482,298 @@ test("?gpu=off starts no router and leaves the static page as it is", () => {
   };
 
   expect(create_zone_router({ document: doc, isolation: "shadow" })).toBeNull();
+});
+
+test("a throwing before_swap leaves a live zone, and the next navigations work", async () => {
+  for (const mode of ["burn", "off"]) {
+    const failure = new Error("host failure"), errors = [];
+    const b = open_book({
+      mode, on_error: error => errors.push(error),
+      before_swap({ id, restored }) { if (id === 2 && !restored) throw failure; },
+    });
+    const { doc, router, state, hooks, mounts, burn, pop } = b;
+
+    expect(await router.navigate("/b")).toBe(false);
+    await burn(0);
+    expect(errors).toEqual([failure]);
+    expect(doc.title).toBe("/b");
+    expect(state()).toEqual({ "/a": "occluded", "/b": "active" });
+    expect(mounts.map(zone => zone.id)).toEqual([1]);
+
+    await b.visit("/d");
+    await burn(200);
+    expect(doc.title).toBe("/d");
+    expect(state()).toEqual({ "/a": "occluded", "/b": "occluded", "/d": "active" });
+
+    // The zone that never mounted mounts now. It has nothing to resume.
+    hooks.length = 0;
+    pop("/b");
+    expect(state()).toMatchObject({ "/b": "active" });
+    expect(mounts.map(zone => zone.id)).toEqual([1, 3, 2]);
+    expect(hooks.filter(([, id]) => id === 2)).toEqual([["enter", 2]]);
+    router.dispose();
+  }
+});
+
+test("a failed first mount runs again on the next entry, and then resumes", async () => {
+  const calls = [], errors = [];
+  const { router, hooks, state } = open_book({
+    mode: "off", on_error: error => errors.push(error.message),
+    mount({ id }) {
+      calls.push(id);
+      if (calls.length === 2) throw new Error("mount failed");
+    },
+  });
+
+  expect(await router.navigate("/b")).toBe(false);
+  expect(errors).toEqual(["mount failed"]);
+
+  for (const path of ["/a", "/b", "/a", "/b"]) expect(await router.navigate(path)).toBe(true);
+
+  expect(state()).toEqual({ "/a": "occluded", "/b": "active" });
+  expect(calls).toEqual([1, 2, 2]);
+  expect(hooks.filter(([name]) => name === "resume")).toEqual([["resume", 1], ["resume", 1], ["resume", 2]]);
+  router.dispose();
+});
+
+test("a burn that ends during before_swap does not leave the old zone on top", async () => {
+  const { router, state, view } = open_book({
+    on_error() {},
+    before_swap: () => view.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true })),
+  });
+
+  await router.navigate("/b");
+  expect(state()).toEqual({ "/a": "occluded", "/b": "active" });
+  router.dispose();
+});
+
+const texts = zone => zone.shadowRoot.adoptedStyleSheets.map(sheet => sheet.text);
+
+test("a stylesheet that does not load is reported and the navigation completes without it", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+
+  try {
+    let down = true;
+    const cdn = "https://cdn.test/theme.css", gone = absolute("/gone.css");
+    const b = open_book({
+      mode: "off",
+      pages: { "/b": { title: "/b", sheets: [cdn, "/b.css", gone] }, "/c": { title: "/c", sheets: [cdn] } },
+      fetch(url) {
+        if (url === cdn && down) return Promise.reject(new TypeError("Failed to fetch"));
+        if (url === gone) return Promise.resolve(new Response("", { status: 404 }));
+
+        return b.view.fetch(url);
+      },
+    });
+    warn.mockClear();
+
+    expect(await b.router.navigate("/b")).toBe(true);
+    expect(b.state()).toEqual({ "/a": "occluded", "/b": "active" });
+    expect(texts(b.zone("/b"))).toEqual(["/* /b.css */"]);
+    expect(warn.mock.calls.map(([, href]) => href).sort()).toEqual([gone, cdn].sort());
+
+    // The failure is not in the cache.
+    down = false;
+    expect(await b.router.navigate("/c")).toBe(true);
+    expect(texts(b.zone("/c"))).toEqual(["/* /theme.css */"]);
+    b.router.dispose();
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+test("inline styles resolve against their page and share a sheet only in one directory", async () => {
+  const style = "main { background: url(paper.png) }";
+  const b = open_book({
+    mode: "off",
+    pages: Object.fromEntries(["/one/x", "/one/y", "/two/x"].map(path => [path, { title: path, style }])),
+  });
+
+  const sheets = [];
+  for (const path of ["/one/x", "/one/y", "/two/x"]) {
+    await b.visit(path);
+    sheets.push(...b.zone(path).shadowRoot.adoptedStyleSheets);
+  }
+
+  const paper = sheets.map(sheet => new URL("paper.png", sheet.baseURL).pathname);
+  expect(paper).toEqual(["/one/paper.png", "/one/paper.png", "/two/paper.png"]);
+  expect(sheets[0].baseURL).toBe(absolute("/one/x"));
+  expect(sheets[1]).toBe(sheets[0]);
+  expect(sheets[2]).not.toBe(sheets[0]);
+  b.router.dispose();
+});
+
+test("only the enabled stylesheets with a usable href in the head load, once for each media", async () => {
+  const { router, requests, zone, visit } = open_book({
+    mode: "off",
+    pages: {
+      "/b": {
+        title: "/b", body_style: "main { color: lime }",
+        sheets: [{ href: "/off.css", disabled: "" }, "", "  ", "https://[bad", { href: "/p.css", media: " PRINT " }],
+      },
+      "/c": { title: "/c", sheets: [{ href: "/p.css", media: "print" }, { href: "/shared.css", media: " " }] },
+    },
+  });
+
+  await visit("/b");
+  await visit("/c");
+
+  expect(requests).toEqual(["/b", "/p.css", "/c"]);
+  expect(texts(zone("/b"))).toEqual(["@media print{/* /p.css */}"]);
+  const [print, shared] = zone("/c").shadowRoot.adoptedStyleSheets;
+  expect(print).toBe(zone("/b").shadowRoot.adoptedStyleSheets[0]);
+  expect(shared).toBe(zone("/a").shadowRoot.adoptedStyleSheets[0]);
+  router.dispose();
+});
+
+test("each router has its own stylesheets", async () => {
+  const b = open_book({ mode: "off" });
+  await b.visit("/b");
+  const [, sheet] = b.zone("/b").shadowRoot.adoptedStyleSheets;
+  b.router.dispose();
+
+  b.requests.length = 0;
+  const router = create_zone_router({
+    document: b.doc, isolation: "shadow", mode: () => "off", adopt_css: text => `/* second */${text}`,
+  });
+
+  expect(await router.navigate("/c")).toBe(true);
+  expect(b.requests).toEqual(["/c", "/b.css"]);
+  const [shared, other] = b.zone("/c").shadowRoot.adoptedStyleSheets;
+  expect(other).not.toBe(sheet);
+  expect([shared.text, other.text]).toEqual(["/* second */#title { color: gold }", "/* second *//* /b.css */"]);
+  router.dispose();
+});
+
+test("pages that load together share one stylesheet request, and it ends with the router", async () => {
+  const css = [];
+  const pages = { "/b": { title: "/b", sheets: ["/s.css"] }, "/c": { title: "/c", sheets: ["/s.css"] } };
+  const b = open_book({
+    mode: "off", pages,
+    fetch(url, { signal }) {
+      if (!url.endsWith(".css")) return b.view.fetch(url);
+
+      const { promise, resolve, reject } = Promise.withResolvers();
+      signal.addEventListener("abort", () => reject(signal.reason));
+      css.push({ signal, resolve });
+
+      return promise;
+    },
+  });
+  const settle = () => new Promise(resolve => setTimeout(resolve));
+
+  // Prefetch /c at idle, and go to /b while its stylesheet loads.
+  b.router.hint("/c");
+  await b.tick(1);
+  await b.tick(2);
+  b.idle();
+  await settle();
+  expect(css).toHaveLength(1);
+
+  const first = b.router.navigate("/b");
+  await settle();
+  expect(css).toHaveLength(1);
+
+  // The navigation to /c cancels /b. The request that /c needs goes on.
+  const second = b.router.navigate("/c");
+  expect(await first).toBe(false);
+  expect(css[0].signal.aborted).toBe(false);
+
+  css[0].resolve(new Response("main {}"));
+  expect(await second).toBe(true);
+  expect(texts(b.zone("/c"))).toEqual(["main {}"]);
+  b.router.dispose();
+
+  // No page waits after a disposal.
+  const late = open_book({ mode: "off", pages, fetch: (url, init) => {
+    if (url.endsWith(".css")) css.push(init);
+
+    return url.endsWith(".css") ? new Promise(() => {}) : late.view.fetch(url);
+  } });
+  const pending = late.router.navigate("/b");
+  await settle();
+  late.router.dispose();
+  expect(await pending).toBe(false);
+  expect(css).toHaveLength(2);
+  expect(css[1].signal.aborted).toBe(true);
+});
+
+test("a throwing on_evict still releases the zone and is reported", async () => {
+  const error = spyOn(console, "error").mockImplementation(() => {});
+
+  try {
+    for (const isolation of ["shadow", "light"]) {
+      const failure = new Error("host failure"), seen = [];
+      const signals = [], released = [];
+      let host;
+      const { router } = open_book({
+        isolation, mode: "off", max_parked: 1,
+        mount({ id, signal, host: own }) {
+          signals.push(signal);
+          if (id === 1) host = own;
+
+          return { dispose: () => released.push(id) };
+        },
+        on_evict({ id }) {
+          seen.push([id, signals[0].aborted, released.includes(1), host?.parentNode ?? null]);
+          throw failure;
+        },
+      });
+      error.mockClear();
+
+      expect(await router.navigate("/b")).toBe(true);
+      expect(await router.navigate("/d")).toBe(true);
+
+      // The hook runs after the release.
+      expect(seen).toEqual([[1, true, true, null]]);
+      expect(error.mock.calls.map(call => call.at(-1))).toEqual([failure]);
+      expect(await router.navigate("/c")).toBe(true);
+      router.dispose();
+    }
+  } finally {
+    error.mockRestore();
+  }
+});
+
+test("a leaving zone is opaque down to the bottom of the screen until the burn ends", async () => {
+  const veil = "rgba(10, 20, 30, 0.5)", gradient = color => `linear-gradient(${color},${color})`;
+
+  for (const [colors, background] of [
+    [{ body: "rgb(1, 2, 3)", html: "rgb(4, 5, 6)" }, "rgb(1, 2, 3)"],
+    [{ html: "rgb(4, 5, 6)" }, "rgb(4, 5, 6)"],
+    [{ body: veil, html: "oklch(0.5 0.1 90)" }, `${gradient(veil)},oklch(0.5 0.1 90)`],
+    [{ host: "color(srgb 1 0 0 / 0.5)", body: "rgb(1, 2, 3)" }, `${gradient("color(srgb 1 0 0 / 0.5)")},rgb(1, 2, 3)`],
+    [{ host: "color(srgb 1 0 0 / 0)", body: veil }, `${gradient(veil)},Canvas`],
+    [{}, "Canvas"],
+    // The stylesheet of the page owns an opaque zone.
+    [{ host: "rgb(7, 8, 9)", body: "rgb(1, 2, 3)" }, ""],
+  ]) {
+    const { doc, router, zone, burn, visit } = open_book();
+    const old = zone("/a");
+    old.rect = { left: 0, top: 120, width: 800, height: 90 };
+    Object.assign(old, { color: colors.host });
+    Object.assign(doc.body, { color: colors.body });
+    Object.assign(doc.documentElement, { color: colors.html });
+
+    await visit("/b");
+    await burn(0, 100);
+    expect(old.style).toMatchObject({ position: "fixed", top: "120px", minHeight: "calc(100vh - 120px)", background });
+    expect(zone("/b").style).toMatchObject({ minHeight: "", background: "" });
+
+    await burn(100);
+    expect(old.style).toMatchObject(occluded);
+    router.dispose();
+  }
+});
+
+test("a zone that returns during its burn drops the backdrop", async () => {
+  const { router, zone, visit, burn, pop } = open_book();
+
+  await visit("/b");
+  await burn(0, 100);
+  expect(zone("/a").style.background).toBe("Canvas");
+
+  pop("/a");
+  expect(zone("/a").style).toMatchObject({ position: "relative", minHeight: "", background: "" });
+  router.dispose();
 });

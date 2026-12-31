@@ -34,20 +34,22 @@ const TAU = Math.PI * 2;
 // Each lobe turns by one byte of the seed.
 export const lobe_phase = (seed, i) => ((seed >>> (8 * i)) & 255) * (TAU / 256);
 
-// Returns the radius of the front at an angle, in CSS pixels. A radius of
-// zero or less means that the burn has not started in that direction.
+// Returns the radius of the front at an angle, in CSS pixels. The lobes grow
+// with the circle, so the front opens in every direction at once. A radius
+// of zero or less means that the burn has not started.
 export function through_front(frame) {
   const { seed } = frame;
   const { rim, ragged } = edge_sizes(frame.view_width, frame.view_height);
 
   const margin = 0.5 * ragged + 3 * rim;
   const radius = frame.progress * (reach(frame) + 2 * margin) - margin;
+  const wobble_amp = 0.5 * ragged * clamp(radius / (1.5 * ragged), 0, 1);
 
   return (angle) => {
     let wobble = 0;
     for (let i = 0; i < LOBES.length; i++) wobble += LOBES[i][1] * Math.sin(angle * LOBES[i][0] + lobe_phase(seed, i));
 
-    return radius + 0.5 * ragged * wobble;
+    return radius + wobble_amp * wobble;
   };
 }
 
@@ -58,18 +60,17 @@ const POINTS = 96;
 // and cuts the hole out of it with the even-odd rule.
 export function through_clip(frame, left = 0, top = 0) {
   const front = through_front(frame);
+  if (front(0) <= 0) return "none";
+
   const x = frame.origin_x - left, y = frame.origin_y - top;
-  let hole = "", open = false;
+  let hole = "";
 
   for (let i = 0; i <= POINTS; i++) {
     const angle = (i % POINTS) * (TAU / POINTS);
-    const r = Math.max(0, front(angle));
+    const r = front(angle);
 
-    open ||= r > 0;
     hole += `,${(x + Math.cos(angle) * r).toFixed(1)}px ${(y + Math.sin(angle) * r).toFixed(1)}px`;
   }
-
-  if (!open) return "none";
 
   const l = -left, t = -top, r = frame.view_width - left, b = frame.view_height - top;
 
@@ -138,24 +139,45 @@ function front(context, radius, origin_x, origin_y, seed, ragged) {
   context.closePath();
 }
 
-// The band of a direct burn: soot, gold and a hot line on the front.
-function through(context, frame, rim, colors) {
-  const front = through_front(frame);
-  const { origin_x, origin_y } = frame;
-
+function outline(context, { origin_x, origin_y }, front) {
   context.beginPath();
 
   for (let i = 0; i < POINTS; i++) {
     const angle = i * (TAU / POINTS);
-    const r = Math.max(0, front(angle));
+    const r = front(angle);
 
     context.lineTo(origin_x + Math.cos(angle) * r, origin_y + Math.sin(angle) * r);
   }
 
   context.closePath();
+}
+
+// The band of a direct burn: soot, gold and a hot line on the front.
+const BAND = [1.6, 0.7, 0.22];
+
+function through(context, frame, rim, colors) {
+  const front = through_front(frame);
+  const radius = front(0);
+
+  // Before the front opens, only the outer half of each line is past the
+  // origin. It grows from nothing to the round dot of a line at radius 0.
+  if (radius <= 0) {
+    BAND.forEach((width, i) => {
+      const spot = 0.5 * rim * width + radius;
+      if (spot <= 0) return;
+
+      outline(context, frame, () => spot);
+      context.fillStyle = colors[i];
+      context.fill();
+    });
+
+    return;
+  }
+
+  outline(context, frame, front);
   context.lineJoin = "round";
 
-  [1.6, 0.7, 0.22].forEach((width, i) => {
+  BAND.forEach((width, i) => {
     context.strokeStyle = colors[i];
     context.lineWidth = rim * width;
     context.stroke();

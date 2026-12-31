@@ -94,6 +94,7 @@ A stopped engine refuses new starts. Device loss alone does not prevent a new st
 The [governor](../crates/folly-engine/src/vram.rs) counts GPU bytes that its clients report. It does not measure the driver.
 Import `create_vram_governor` from `scripts-of-folly/gpu/vram`. It reads the limits of the adapter or the WebGL2 context, `navigator.deviceMemory` and a mobile check.
 From these it selects a tier. No single limit fits all devices.
+All governors of a document share the limits. A governor without a known limit keeps the limits of an earlier governor.
 
 | Tier | When | Soft floor | Hard ceiling |
 | --- | --- | ---: | ---: |
@@ -103,7 +104,7 @@ From these it selects a tier. No single limit fits all devices.
 
 `set_pressure` keeps three quarters of both limits at `MODERATE` and half at `CRITICAL`.
 `reserve(bytes, { zone, priority, visible, on_evict })` returns a lease, or `null` above the ceiling.
-Before it refuses, the governor evicts hidden leases to make room. A lease that is visible is never a victim.
+Before it refuses, the governor evicts hidden leases to make room. `lease.resize(bytes)` does the same when a lease grows. A lease that is visible is never a victim.
 Above the floor, `tick(now)` evicts hidden leases until the total is at the floor. Then it waits 2500 ms, unless the pressure is critical.
 The order is lowest priority first, then the lease that was visible longest ago.
 `on_evict` must free the memory synchronously. The governor releases the lease after the callback.
@@ -123,13 +124,13 @@ All consumers that pass the same clock get the same phase. Reduced motion holds 
 ## What is the page waiting for?
 
 The [loading kernel](../crates/folly-engine/src/loading.rs) tracks tasks by kind: document, page, GPU, text, fonts and image.
-Import `create_loading` from `scripts-of-folly/loading`. `watch(kind, promise)` opens a task and closes it when the promise settles.
+Import `create_loading` from `scripts-of-folly/loading`. `watch(kind, promise)` opens a task and closes it when the promise settles. A value that is not a promise opens no task.
 Call `tick(now)` once per frame. It returns `{ state, progress, visible, label, bottleneck, pending }`.
 
 The thread stays hidden for the first 1000 ms of a load. The label shows after 2000 ms. A visible thread stays for 700 ms or more.
 Estimates alone fill the thread to 0.90. Real completions fill it to 0.98. Only the finish reaches 1.
 The finish takes 420 ms, and the fill reaches 1 after 380 ms of it. A task holds the load for 10 s at most, and a GPU task for 3 s from the start of the load.
-Hidden time does not count. The kernel learns a duration for each kind with a weight of 0.3. `persist()` saves these estimates.
+Hidden time does not count. The kernel learns a duration for each kind with a weight of 0.3. `persist()` saves these estimates. A document reads them back once, before its first measurement.
 The same module gives the numbers of the ink reveal, its sigils and its contours, so that a host canvas only draws them.
 
 ## Change the engine

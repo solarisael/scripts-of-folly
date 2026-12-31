@@ -820,6 +820,117 @@ test("a navigation that arrives during the change of a direct burn ends it befor
   await next;
 });
 
+for (const [name, change] of [["false", () => false], ["a promise for false", async () => false]]) {
+  test(`a direct change that returns ${name} puts the old page away and burns nothing`, async () => {
+    const starts = [], chrome = [];
+    const b = book({
+      through_ms: 200, on_transition_start: detail => starts.push(detail), burn_chrome: frame => chrome.push(frame),
+    });
+    const stale = layers(), old = layers();
+
+    // Do not wait for the run: a burn that starts by mistake needs frames.
+    b.transition.run(change, { through: stale });
+    await new Promise(setImmediate);
+
+    expect(stale.calls).toEqual(["begin", "done"]);
+    expect(b.api.transition_phase()).toBe(phase.IDLE);
+    expect(chrome.filter(Boolean)).toEqual([]);
+    expect([starts, b.events, b.draws]).toEqual([[], [], []]);
+    expect([b.children.size, b.frames.size]).toEqual([0, 0]);
+
+    // The next change burns. Only `false` means that nothing changed.
+    const done = b.transition.run(() => {}, { through: old });
+
+    await Promise.resolve();
+    expect(old.calls).toEqual(["begin", 0]);
+    expect(chrome.filter(Boolean)).toHaveLength(1);
+
+    b.transition.dispose();
+    await done;
+  });
+}
+
+test("a paper run in the middle of a direct burn gets its own cover", async () => {
+  const b = book({ through_ms: 200 });
+  const { api, transition, tick } = b;
+  const old = layers();
+  let changed = 0;
+
+  const first = transition.run(() => {}, { through: old });
+  await Promise.resolve();
+  await tick(50);
+  const token = api.transition_token();
+
+  const second = transition.run(() => { changed++; });
+
+  expect(old.calls).toEqual(["begin", 0, 0.15625, "done"]);
+  expect(api.transition_token()).not.toBe(token);
+  expect([api.transition_phase(), api.transition_mode()]).toEqual([phase.COVERING, mode.COVER]);
+  await first;
+
+  await tick(100);
+  expect(changed).toBe(0);
+
+  await tick(150);
+  expect(changed).toBe(1);
+
+  await tick(250);
+  await second;
+
+  expect(api.transition_phase()).toBe(phase.IDLE);
+  expect(old.calls.filter(call => call === "done")).toHaveLength(1);
+  expect(b.events.map(([event]) => event)).toEqual(["started", "started", "finished", "finished"]);
+});
+
+for (const next of ["run", "lead"]) {
+  test(`a paper ${next} ends a direct burn that waits for its change`, async () => {
+    const b = book({ through_ms: 200 });
+    const { api, transition, tick } = b;
+    const gate = Promise.withResolvers(), old = layers();
+
+    transition.run(() => gate.promise, { through: old });
+    const second = transition[next](next === "run" ? () => {} : [0.5, 0.5]);
+    const token = api.transition_token();
+
+    expect(old.calls).toEqual(["begin", "done"]);
+
+    gate.resolve();
+    await new Promise(setImmediate);
+    await tick(50);
+
+    // The late change must not start a direct burn over the paper.
+    expect(old.calls).toEqual(["begin", "done"]);
+    expect(api.transition_token()).toBe(token);
+    expect([api.transition_phase(), api.transition_mode()]).toEqual([phase.COVERING, mode.COVER]);
+
+    transition.dispose();
+    await second;
+  });
+}
+
+test("a host that burns its chrome gets the burn in the top layer at any z-index", async () => {
+  for (const [options, shown] of [[{ burn_chrome() {}, z_index: 60 }, 1], [{ z_index: 70 }, 1], [{}, 0]]) {
+    const b = book({ through_ms: 200, ...options });
+    const create = b.doc.createElement;
+    let shows = 0, hides = 0;
+
+    b.doc.createElement = () => Object.assign(create(), { showPopover() { shows++; }, hidePopover() { hides++; } });
+    await b.transition.warm();
+
+    const done = b.transition.run(() => {}, { through: layers() });
+
+    await Promise.resolve();
+    await b.tick(50);
+    expect([shows, hides]).toEqual([shown, 0]);
+
+    for (const time of [100, 150, 200]) await b.tick(time);
+    await done;
+    expect([shows, hides]).toEqual([shown, shown]);
+
+    b.transition.dispose();
+  }
+});
+
 test("a failed change, a hidden document and device loss never leave the old page on top", async () => {
   const failed = book({ through_ms: 200 });
   const old = layers();

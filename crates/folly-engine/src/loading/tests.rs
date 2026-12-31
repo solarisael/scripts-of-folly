@@ -238,6 +238,49 @@ fn deadlines_release_stuck_tasks_without_teaching() {
 }
 
 #[test]
+fn decorative_work_past_its_deadline_joins_no_running_load() {
+    let mut e = DocumentEngine::new();
+    let page = e.loading_begin(PAGE, 0.0);
+    assert_ne!(e.loading_begin(GPU, 2999.0), 0);
+    e.loading_tick(3000.0);
+    assert_eq!(e.loading_pending(), 1);
+
+    // Both doors into the running load are closed.
+    for now in [3000.0, 3001.0, 9000.0] {
+        assert_eq!(e.loading_begin(GPU, now), 0, "{now}");
+        assert_eq!(e.loading_join(GPU, now), 0, "{now}");
+        assert_eq!(e.loading_pending(), 1);
+    }
+    assert_eq!(e.loading_bottleneck(), PAGE);
+    assert_ne!(e.loading_begin(IMAGE, 9000.0), 0);
+
+    // A new load has a new deadline.
+    assert!(e.loading_end(page, 9000.0, true));
+    let gpu = e.loading_navigate(GPU, 9000.0);
+    assert_ne!(gpu, 0);
+    assert!(e.loading_end(gpu, 9100.0, true));
+    e.loading_tick(9300.0);
+    assert_ne!(e.loading_begin(GPU, 50_000.0), 0);
+    assert_eq!(e.loading_pending(), 1);
+}
+
+#[test]
+fn a_clock_that_goes_back_releases_the_task_without_teaching() {
+    let mut e = DocumentEngine::new();
+    let id = e.loading_begin(PAGE, 1000.0);
+    e.loading_tick(1400.0);
+
+    assert!(e.loading_end(id, 900.0, true));
+    assert_eq!(e.loading_pending(), 0);
+    assert_eq!(e.loading_estimate(PAGE), 700.0);
+
+    // The same reading again is not backward.
+    let id = e.loading_begin(PAGE, 1400.0);
+    assert!(e.loading_end(id, 1400.0, true));
+    assert!(e.loading_estimate(PAGE) < 700.0);
+}
+
+#[test]
 fn bottleneck_is_the_oldest_open_task() {
     let mut e = DocumentEngine::new();
     assert_eq!(e.loading_bottleneck(), u32::MAX);
@@ -508,6 +551,8 @@ fn ink_is_whole_at_rest_and_gone_when_burnt_through() {
     }
     // Even the farthest, latest stain is clear at the end of the sweep.
     assert_eq!(e.loading_reveal_front(1e9, 800.0, 1.0, 1.0), 1.0);
+    // An unknown distance reveals nothing.
+    assert_eq!(e.loading_reveal_front(f32::NAN, 800.0, 1.0, 0.5), 0.0);
 }
 
 #[test]

@@ -91,8 +91,8 @@ function paint_source() {
 
 const link = {
   getAttribute: name => name === "href" ? next : null,
-  matches: () => false,
-  closest: selector => selector === "a[href]" ? link : null,
+  matches: selector => selector === "a[href]",
+  closest: () => null,
 };
 const root = { querySelectorAll: () => [link] };
 
@@ -188,7 +188,7 @@ test("a fresh hint can dispatch after the connection leaves Save-Data", () => {
   connection.saveData = false;
   connection.dispatchEvent(new Event("change"));
 
-  listeners.pointerover({ target: link });
+  listeners.pointerover({ composedPath: () => [link] });
   tasks.tick();
   expect(events).toEqual(["paint", next, next, "dispatch"]);
   controller.abort();
@@ -250,14 +250,30 @@ test("reentrant stop cannot restart the timer fallback from swap cleanup", () =>
 
 test("ignore detached approach events and keep click origins finite in an empty viewport", () => {
   const { controller, events, listeners } = browser();
-  listeners.pointerover({ target: null });
-  listeners.focusin({ target: { nodeType: 3, parentElement: link } });
+  listeners.pointerover({ composedPath: () => [] });
+  listeners.focusin({ composedPath: () => [{ nodeType: 3, parentElement: link }] });
 
   listeners.click({
-    target: link, button: 0, detail: 1, clientX: 0, clientY: 1,
+    composedPath: () => [link], button: 0, detail: 1, clientX: 0, clientY: 1,
     preventDefault() { events.push("prevented"); },
   });
 
   expect(events).toEqual(["prevented", [next, [0, 1]]]);
+  controller.abort();
+});
+
+test("hover and focus find the link around a nested shadow root", () => {
+  const { controller, events, listeners } = browser();
+  const plain = { matches: () => false, closest: () => null };
+  const path = [plain, { nodeType: 11 }, plain, { nodeType: 11 }, link, plain];
+
+  listeners.pointerover({ target: plain, composedPath: () => path });
+  listeners.focusin({ target: plain, composedPath: () => path });
+  expect(events).toEqual([next, next]);
+
+  // The zone that opts out is outside the shadow root of the link.
+  const native = { matches: selector => selector.includes("[data-zone-off]") };
+  listeners.pointerover({ target: native, composedPath: () => [link, { nodeType: 11 }, native] });
+  expect(events).toEqual([next, next]);
   controller.abort();
 });

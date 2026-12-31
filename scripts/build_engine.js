@@ -40,8 +40,14 @@ const required_exports = [
   "vram_set_visibility", "vram_set_zone_occluded", "vram_tick", "vram_reclaim", "vram_next_evict",
   "vram_used", "vram_peak", "vram_floor", "vram_ceiling", "vram_tier", "vram_pressure",
   "pacer_create", "pacer_due", "pacer_reset", "pacer_remove", "breath_tick", "breath_resonance",
-  "loading_begin", "loading_end", "loading_tick", "loading_state", "loading_progress",
-  "loading_seed_estimate", "loading_estimate",
+  "loading_begin", "loading_join", "loading_navigate", "loading_report", "loading_end",
+  "loading_tick", "loading_adopt", "loading_state", "loading_progress", "loading_target",
+  "loading_visible", "loading_label_visible", "loading_bottleneck", "loading_pending",
+  "loading_seed_estimate", "loading_estimate", "loading_reset", "loading_set_reduced_motion",
+  "loading_reveal_progress", "loading_ink_step", "loading_ghost_time", "loading_reveal_radius",
+  "loading_reveal_softness", "loading_reveal_threshold", "loading_reveal_front",
+  "loading_reveal_retained", "loading_ink_coverage", "loading_sigil_x", "loading_sigil_y",
+  "loading_sigil_size", "loading_distance_relax", "loading_contour_removable",
 ];
 
 function budget_levels(type, value) {
@@ -113,7 +119,7 @@ export function abi_module(files) {
     "PAGE_ACTION", "FRAME_ACTION", "WINDOW_STATE", "WINDOW_ACTION", "BUDGET_SOURCE",
     "SPATIAL_FLAG", "SPATIAL_LOD", "SPATIAL_LAYOUT", ...Object.keys(zone_constants),
     "TRANSITION_ACTION", "TRANSITION_MODE", "TRANSITION_PHASE",
-    "VRAM_TIER", "VRAM_PRESSURE", "LOADING_KIND", "LOADING_STATE",
+    "VRAM_TIER", "VRAM_PRESSURE", "LOADING_KIND", "LOADING_STATE", "LOADING_MS",
   ]) {
     if (!groups.has(group)) throw new Error(`Missing engine constants: ${group}`);
   }

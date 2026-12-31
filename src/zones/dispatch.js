@@ -92,8 +92,10 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     if (!(hooks.rooms.direct && job.burn)) transition.lead(job.origin);
   }
 
+  // Returns false when the page did not change or its entry failed. The
+  // transition then has nothing to reveal.
   function apply(job) {
-    if (stopped || !api.zone_pending(job.token)) return;
+    if (stopped || !api.zone_pending(job.token)) return false;
 
     // A View Transition can call us outside drain. Hold nested dispatch
     // until mount, history and the result all refer to the same commit.
@@ -104,7 +106,10 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     applying = job.token;
 
     try {
-      retire(job, hooks.change(job));
+      const committed = hooks.change(job);
+      retire(job, committed);
+
+      return committed;
     } catch (error) {
       if (api.zone_pending(job.token)) failed(job, error);
       else {
@@ -112,6 +117,8 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
 
         if (!stopped) hooks.error(error, job.url, job.pop);
       }
+
+      return false;
     } finally {
       applying = current;
       draining = outer;
@@ -158,8 +165,7 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
       case ZONE_ACTION.EVICT: {
         const page = pages.get(id);
         pages.delete(id);
-        hooks.rooms.evict(page);
-        discard(page);
+        if (page) hooks.rooms.evict(page);
         break;
       }
     }

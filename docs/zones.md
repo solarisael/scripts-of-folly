@@ -98,11 +98,13 @@ At the start, the router puts a `<div data-folly-stage>` in the place of the roo
 The root of the zone is in the open shadow root of that element. The first root moves there with its nodes and listeners intact.
 
 Each zone adopts the stylesheets of its own page: the `link rel="stylesheet"` and `style` elements of its `head`, in document order.
-The first zone adopts the readable stylesheets of the live document. Zones share one `CSSStyleSheet` for each stylesheet URL or inline text.
+The first zone adopts the readable stylesheets of the live document. The zones of a router share one `CSSStyleSheet` for each stylesheet URL, and for each inline text in a directory.
+The router ignores a `link` that is `disabled` or has an empty `href`. A relative `url()` in a `style` element resolves against its own page.
 The rules and the ids of two zones cannot meet. A selector matches only inside its zone:
 `html`, `body` and `:root` selectors match nothing there, but custom properties still inherit from the document.
 A constructed stylesheet ignores `@import`, and the browser ignores `@font-face` in a shadow root. Keep fonts in the document.
 The rules of a stylesheet from another origin are not readable. The router reports it and leaves it out of the first zone.
+If a stylesheet of a fetched page does not load, the router reports it and enters the page without it. Another origin must allow the request with CORS.
 Supply `adopt_css(text, href)` to change the text of a stylesheet before a zone adopts it.
 
 A zone has one of three states. The `data-folly-zone` attribute holds the state.
@@ -110,7 +112,7 @@ A zone has one of three states. The `data-folly-zone` attribute holds the state.
 | State | Meaning |
 | --- | --- |
 | `active` | The zone is in flow, visible and interactive. |
-| `leaving` | The zone is fixed over the active zone and inert, while a transition burns it away. |
+| `leaving` | The zone is fixed over the active zone and inert, while a transition burns it away. It is opaque down to the bottom of the screen. |
 | `occluded` | The zone has `content-visibility: hidden`, `contain: strict`, `inert` and `aria-hidden="true"`. It keeps its nodes and its mount. |
 
 With the burn mode, the router uses a [direct burn](transitions.md#burn-the-old-page-away): the new zone is live under the old zone, and the old zone burns away.
@@ -120,13 +122,16 @@ The zone is live before the `popstate` listener returns, and the burn runs over 
 
 The hooks receive `{ id, url, root, host }`. `mount` also receives `host`.
 
-- `mount` runs one time for each zone, on its first entry. The router disposes its handle when the engine evicts the zone.
+- `mount` runs one time for each zone, on its first entry. If it fails, it runs again on the next entry. The router disposes its handle when the engine evicts the zone.
 - `on_enter({ id, url, root, host, restored })` runs each time a zone becomes active, after `mount` or `on_resume`.
 - `on_occlude` runs when the zone becomes occluded. Stop its frames here. The engine also marks the GPU leases of the zone as [reclaimable](engine.md#how-much-gpu-memory-can-the-page-hold).
 - `on_resume` runs when an occluded zone becomes active again.
-- `on_evict({ id, url, root })` runs when the engine evicts a zone, in both isolation modes. A shadow zone then leaves the document.
+- `on_evict({ id, url, root })` runs after the engine evicts a zone, in both isolation modes. The mount is already disposed and a shadow zone is out of the document.
+  The router reports an error from this hook to the console and continues.
 
 A burn that a new navigation interrupts ends at once. If the reader returns during the burn, `on_occlude` and `on_resume` both run for the returning zone.
+A transparent old zone gets the background color of its ancestors, up to `body` and `html`, during the burn. Background images are not copied.
+If the document has a background image, put it on the root of each zone also.
 The old zone is `position: fixed` during the burn. An ancestor with a transform, a filter or containment changes the reference of that position.
 `document.querySelector` does not find nodes in a zone. Use the `root` that the hooks receive.
 `router.dispose()` puts the active root back in the light DOM.

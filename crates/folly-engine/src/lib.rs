@@ -62,6 +62,9 @@ mod zones;
 #[cfg(test)]
 mod trials;
 
+// The last host clock reading that counts whole milliseconds exactly.
+const MAX_CLOCK_MS: f64 = 9_007_199_254_740_991.0;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Event {
     Swap,
@@ -214,9 +217,13 @@ static INSTANCE: spin::Mutex<Option<DocumentEngine>> = spin::Mutex::new(None);
 // One copy of the lock and of the first construction serves every export.
 // Inline, that sequence was most of each small export. The lock catches a
 // call that enters the engine again: there is only one thread.
+//
+// SAFETY: `enter` leaks the lock guard. The caller must end the borrow of
+// the engine and then call `INSTANCE.force_unlock()` once, before any other
+// call to `enter`.
 #[cfg(target_arch = "wasm32")]
 #[inline(never)]
-fn enter() -> &'static mut DocumentEngine {
+unsafe fn enter() -> &'static mut DocumentEngine {
     let Some(instance) = INSTANCE.try_lock() else {
         core::arch::wasm32::unreachable()
     };
@@ -226,7 +233,9 @@ fn enter() -> &'static mut DocumentEngine {
 
 #[cfg(target_arch = "wasm32")]
 fn invoke<T>(command: impl FnOnce(&mut DocumentEngine) -> T) -> T {
-    let result = command(enter());
+    // SAFETY: `invoke` is the only caller of `enter`. It unlocks below,
+    // after the borrow of the engine ends with the command.
+    let result = command(unsafe { enter() });
 
     // SAFETY: `enter` took the lock in this call and leaked its guard. The
     // borrow of the engine ended with the command, and panics abort.

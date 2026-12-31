@@ -1,9 +1,12 @@
+use crate::MAX_CLOCK_MS;
 use crate::math::sin_cos;
 use alloc::vec::Vec;
 
 const MAX_PACERS: usize = 64;
 // A display tick can arrive a fraction early. Do not skip a whole refresh.
 const TOLERANCE_MS: f64 = 0.25;
+// A count of missed intervals is exact below this.
+const MAX_MISSED: f64 = (1u64 << 52) as f64;
 
 struct Pacer {
     id: u32,
@@ -38,7 +41,7 @@ impl State {
 
     fn due(&mut self, id: u32, now: f64, max_fps: f64, resizing: bool) -> bool {
         let Some(pacer) = self.pacers.iter_mut().find(|pacer| pacer.id == id) else { return false };
-        let clock = now.is_finite() && now >= 0.0;
+        let clock = (0.0..=MAX_CLOCK_MS).contains(&now);
 
         // A resize, a bad clock and a rate that is not positive all pause.
         // The first tick after the pause is due at once.
@@ -52,13 +55,18 @@ impl State {
     }
 }
 
-// An infinite rate follows the display: its interval is 0.
+// An infinite rate follows the display: its interval is 0. A rate too small
+// to have a finite interval pauses.
 fn interval(max_fps: f64) -> Option<f64> {
     if max_fps.is_nan() || max_fps <= 0.0 {
         return None;
     }
+    if max_fps.is_infinite() {
+        return Some(0.0);
+    }
 
-    Some(if max_fps.is_finite() { 1000.0 / max_fps } else { 0.0 })
+    let interval = 1000.0 / max_fps;
+    interval.is_finite().then_some(interval)
 }
 
 impl Pacer {
@@ -72,12 +80,21 @@ impl Pacer {
             return true;
         }
 
+        // An interval below the resolution of the clock cannot move a
+        // deadline. Such a rate pauses.
+        let next = now + interval;
+
+        if next <= now {
+            self.deadline = None;
+            return false;
+        }
+
         let deadline = match self.deadline {
             // The deadline is never more than one interval ahead of a clock
             // that moves forward. A clock that went back starts again.
             Some(deadline) if deadline - now <= interval + TOLERANCE_MS => deadline,
             _ => {
-                self.deadline = Some(now + interval);
+                self.deadline = Some(next);
                 return true;
             }
         };
@@ -86,9 +103,13 @@ impl Pacer {
             return false;
         }
 
-        // The cast saturates. It truncates the small negative of an early tick to 0.
-        let missed = ((now - deadline) / interval) as u64 as f64 + 1.0;
-        self.deadline = Some(deadline + missed * interval);
+        // The cast truncates the small negative of an early tick to 0.
+        let steps = (now - deadline) / interval;
+        let after = deadline + (steps as u64 as f64 + 1.0) * interval;
+
+        // The deadline is after `now` when a due tick returns. A count that
+        // is not exact, or a sum that rounds back to `now`, starts again.
+        self.deadline = Some(if steps < MAX_MISSED && after > now { after } else { next });
 
         true
     }
@@ -227,6 +248,73 @@ mod tests {
         assert!(e.pacer_due(id, 0.0, 60.0, false));
         assert!(!e.pacer_due(0, 0.0, 60.0, false));
         assert!(!e.pacer_due(id + 1, 0.0, 60.0, false));
+    }
+
+    #[test]
+    fn a_clock_or_a_rate_out_of_range_pauses() {
+        let mut e = DocumentEngine::new();
+        let id = e.pacer_create();
+        let max = super::MAX_CLOCK_MS;
+
+        // Above the limit a clock cannot count milliseconds: a cap held
+        // before the limit, and then every tick was due.
+        assert!(e.pacer_due(id, max - 1000.0, 10.0, false));
+        assert!(!e.pacer_due(id, max - 1000.0, 10.0, false));
+        for now in [max + 2.0, 1e300, f64::MAX] {
+            assert!(!e.pacer_due(id, now, 10.0, false), "{now}");
+            assert!(!e.pacer_due(id, now, 10.0, false), "{now}");
+        }
+
+        // 1000 / fps is infinite.
+        for fps in [5e-324, 1e-306] {
+            assert!(!e.pacer_due(id, 0.0, fps, false), "{fps}");
+        }
+        // A very small rate with a finite interval draws once.
+        assert!(e.pacer_due(id, 0.0, 1e-300, false));
+        assert!(!e.pacer_due(id, max, 1e-300, false));
+
+        // The interval is below the resolution of the clock at `max`.
+        assert!(e.pacer_due(id, 0.0, 4000.0, false));
+        assert!(!e.pacer_due(id, max, 4000.0, false));
+        assert!(!e.pacer_due(id, max, 4000.0, false));
+        assert_eq!(e.frame.pacer.pacers[0].deadline, None);
+        assert!(e.pacer_due(id, 1.0, 4000.0, false));
+    }
+
+    #[test]
+    fn the_deadline_is_after_the_clock_on_every_due_tick() {
+        let max = super::MAX_CLOCK_MS;
+
+        // (rate, first tick, late tick). The late tick misses more intervals
+        // than a u64 can count, or lands where a sum rounds back to the clock.
+        for (fps, first, late) in [
+            (1e7, 0.0, 1e12),
+            (1e12, 0.0, 1e6),
+            (1e300, 0.0, 1e-290),
+            (1000.0 / 0.6, max - 9.0, max - 8.0),
+            (1000.0 / 0.6, max - 9.0, max),
+            (60.0, 0.0, max),
+            (1e-3, 0.0, max),
+        ] {
+            let mut e = DocumentEngine::new();
+            let id = e.pacer_create();
+
+            assert!(e.pacer_due(id, first, fps, false), "{fps} {first}");
+            assert!(e.frame.pacer.pacers[0].deadline.is_some_and(|deadline| deadline > first), "{fps} {first}");
+
+            assert!(e.pacer_due(id, late, fps, false), "{fps} {late}");
+            assert!(e.frame.pacer.pacers[0].deadline.is_some_and(|deadline| deadline > late), "{fps} {late}");
+        }
+
+        // A cap still holds after a tick that missed 1e15 intervals.
+        let mut e = DocumentEngine::new();
+        let id = e.pacer_create();
+
+        assert!(e.pacer_due(id, 0.0, 1000.0, false));
+        assert!(e.pacer_due(id, 1e15, 1000.0, false));
+        assert!(!e.pacer_due(id, 1e15, 1000.0, false));
+        assert!(!e.pacer_due(id, 1e15 + 0.5, 1000.0, false));
+        assert!(e.pacer_due(id, 1e15 + 1.0, 1000.0, false));
     }
 
     #[test]

@@ -91,14 +91,22 @@ function check_frame(stats, name, mode, progress) {
   }
 }
 
-// The width of the band in CSS pixels, on the row of the origin to its right.
-function band_width(data, { origin_x, origin_y, view_width }) {
+// The band on the row of the origin, to its right: its width, and the
+// distances from the origin to its two edges, in CSS pixels.
+function band_row(data, { origin_x, origin_y, view_width }) {
   const width = view_width / 2, row = Math.floor(origin_y / 2) * width;
-  let samples = 0;
+  const start = Math.floor(origin_x / 2);
+  let samples = 0, near = null, far = null;
 
-  for (let x = Math.floor(origin_x / 2); x < width; x++) samples += data[4 * (row + x) + 3] !== 0;
+  for (let x = start; x < width; x++) {
+    if (data[4 * (row + x) + 3] === 0) continue;
 
-  return samples * 2;
+    samples++;
+    near ??= (x - start) * 2;
+    far = (x - start) * 2;
+  }
+
+  return { band: samples * 2, near, far };
 }
 
 // A direct burn is a band with nothing on either side: never paper.
@@ -116,6 +124,17 @@ function check_sequence(cases, label, mode) {
   assert(mode ? a > b && b > c : a < b && b < c, `${label}: opaque counts ${a}, ${b}, ${c}`);
 }
 
+// Both edges must move. A band that only grows wider is not a moving front.
+function check_expansion(cases, label) {
+  const rows = [0.35, 0.5, 0.7].map(p => cases[`${label}-${p}`]);
+
+  for (const edge of ["near", "far"]) {
+    const [a, b, c] = rows.map(row => row[edge]);
+
+    assert(a !== null && a < b && b < c, `${label}: the ${edge} edge of the band is at ${a}, ${b}, ${c} px`);
+  }
+}
+
 async function sample(page, backend, directory, reference, name, frame, paper) {
   const result = await page.evaluate((input) => window.sample(input), frame);
   const data = Buffer.from(result.pixels, "base64");
@@ -129,7 +148,7 @@ async function sample(page, backend, directory, reference, name, frame, paper) {
 
   if (frame.mode === 2) {
     check_band(stats, name, frame.progress, total);
-    stats.band = band_width(data, frame);
+    Object.assign(stats, band_row(data, frame));
   } else check_frame(stats, name, frame.mode, frame.progress);
 
   if (frame.progress === 0.5 && frame.mode !== 2) check_polarity(data, paper, name, frame.mode, result);
@@ -167,6 +186,7 @@ async function sample_cases(page, backend, directory, reference) {
 
       cases[name] = await sample(page, backend, directory, reference, name, { mode: 2, progress, ...palette, ...geometry }, paper);
     }
+    check_expansion(cases, `${scheme}-through`);
 
     // The edge grows with the screen. The old fixed rim was 14 px: on an
     // ultrawide desktop the band is now several times that.
@@ -207,11 +227,21 @@ const leaving = { state: "leaving", z: "2", position: "fixed", visibility: "visi
 const active = { state: "active", z: "1", position: "relative", visibility: "visible", contain: "none", inert: false, hidden: null, clip: "", rendered: true };
 const occluded = { state: "occluded", z: "0", visibility: "hidden", contain: "strict", inert: true, hidden: "true", clip: "", rendered: false };
 
+const zone = (state, title) => state.zones.find(z => z.title === title);
+
+// A room at rest has no ember pixels, so the count of a later shot of it is
+// only the burn.
+async function check_rest(page, file) {
+  await page.screenshot({ path: file });
+
+  assert.equal(read_shot(file, []).ember, 0, `${file}: glowing pixels before the burn`);
+}
+
 // Two rooms in shadow zones on the real compositor: the old room burns
 // away over the live new room, forward and on Back, with no paper between.
 async function check_through(page, backend, directory, scheme, viewport) {
   const papers = scheme === "dark" ? ["#151213", "#101a20"] : ["#f7efde", "#e3ecea"];
-  const colors = ["rgb(214, 163, 74)", "rgb(96, 190, 178)"];
+  const colors = ["rgb(104, 152, 214)", "rgb(96, 190, 178)"];
 
   const { width, height } = viewport;
 
@@ -222,10 +252,10 @@ async function check_through(page, backend, directory, scheme, viewport) {
   await page.setViewport({ ...viewport, deviceScaleFactor: 1 });
 
   const opened = await page.evaluate((name) => window.through_open(name), scheme);
+
   assert.deepEqual(opened.zones.map(z => [z.state, z.color, z.paper, z.mark, z.inert]), [["active", colors[0], rgb(hex(papers[0])), "mounted 1", false]]);
   assert.deepEqual([opened.light_titles, opened.mains], [0, 0], "the first page is still in the light DOM");
-
-  const zone = (state, title) => state.zones.find(z => z.title === title);
+  assert.equal(opened.backend, backend, "the zone burn uses a different backend");
 
   async function mid(label, state, old, fresh, papers) {
     assert.deepEqual([state.phase, state.mode], [4, 2], `${label}: not a direct burn`);
@@ -237,7 +267,7 @@ async function check_through(page, backend, directory, scheme, viewport) {
     // The same #title and .copy rules, two rooms, two results.
     assert.deepEqual([zone(state, "The Gilded Seam").color, zone(state, "The Quiet Kiln").color], colors, `${label}: styles leaked`);
     assert.deepEqual([state.canvas, state.menu, state.light_titles, state.painter],
-      [["70"], "polygon(evenodd,", 0, "gpu"], `${label}: burn layer`);
+      [["70"], "polygon(evenodd,", 0, "host"], `${label}: burn layer`);
 
     // The first point is where the burn started. The second burns last.
     const [x, y] = origins[label];
@@ -253,6 +283,7 @@ async function check_through(page, backend, directory, scheme, viewport) {
     assert(picture.ember >= width, `${label}: only ${picture.ember} glowing pixels`);
   }
 
+  await check_rest(page, `${shot}-forward-rest.png`);
   const forward = await page.evaluate(() => window.through_go(0.3));
   await mid("forward", forward, "The Gilded Seam", "The Quiet Kiln", [papers[1], papers[0]]);
 
@@ -267,6 +298,8 @@ async function check_through(page, backend, directory, scheme, viewport) {
 
   assert.deepEqual([settled.phase, settled.canvas, settled.menu], [0, [], ""]);
   assert.deepEqual(settled.hooks.slice(3), ["occlude 1"]);
+
+  await check_rest(page, `${shot}-back-rest.png`);
 
   // Back: the occluded room wakes with the same nodes and burns in again.
   const back = await page.evaluate(() => window.through_back(0.3));

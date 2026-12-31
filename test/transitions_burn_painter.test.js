@@ -129,6 +129,86 @@ test("the cut moves with the element and ends past every corner", () => {
     expect(front(i * Math.PI / 180)).toBeGreaterThan(Math.hypot(2216, 805) + 3 * 31.32 - 0.01);
 });
 
+// A direct burn frame whose middle circle has this radius.
+function at_radius(radius) {
+  const { rim, ragged } = edge_sizes(wide.view_width, wide.view_height);
+  const margin = 0.5 * ragged + 3 * rim;
+
+  return { ...wide, progress: (radius + margin) / (Math.hypot(2216, 805) + 2 * margin) };
+}
+
+const ANGLES = Array.from({ length: 96 }, (_, i) => i * Math.PI / 48);
+
+test("the lobes of the front grow with the circle and are full from 1.5 ragged edges", () => {
+  const { ragged } = edge_sizes(wide.view_width, wide.view_height);
+  const lobes = size => {
+    const front = through_front(at_radius(size * ragged));
+
+    return ANGLES.map(angle => front(angle) - size * ragged);
+  };
+  const largest = lobes(4);
+
+  expect(Math.max(...largest.map(Math.abs))).toBeGreaterThan(0.25 * ragged);
+  expect(Math.max(...largest.map(Math.abs))).toBeLessThanOrEqual(0.5 * ragged);
+
+  for (const [size, share] of [[-1, 0], [0, 0], [0.375, 0.25], [0.75, 0.5], [1.125, 0.75], [1.5, 1], [2, 1]])
+    lobes(size).forEach((lobe, i) => expect(lobe).toBeCloseTo(share * largest[i], 6));
+});
+
+test("the front opens in every direction at once", () => {
+  for (const seed of [0, 0x98132eef, 0x01020304, 0xffffffff]) {
+    for (let radius = -60; radius <= 60; radius += 0.5) {
+      const picture = { ...at_radius(radius + 0.01), seed };
+      const front = through_front(picture);
+
+      expect(new Set(ANGLES.map(angle => front(angle) > 0)).size).toBe(1);
+      expect(through_clip(picture) === "none").toBe(radius < 0);
+    }
+  }
+});
+
+// How far the soot reaches from the origin at each angle of the outline.
+function soot_reach(picture) {
+  let points = [], reach = ANGLES.map(() => 0);
+  const paint = extra => {
+    reach = reach.map((far, i) => Math.max(far, Math.hypot(points[i][0] - 1200, points[i][1] - 500) + extra));
+  };
+  const context = {
+    clearRect() {}, save() {}, restore() {}, scale() {}, closePath() {},
+    beginPath() { points = []; },
+    lineTo(x, y) { points.push([x, y]); },
+    fill() { paint(0); },
+    stroke() { paint(this.lineWidth / 2); },
+  };
+
+  create_soft_burn_painter({ getContext: () => context }, { devicePixelRatio: 1 }).draw(picture);
+
+  return reach;
+}
+
+test("the 2D band of a direct burn grows from nothing without a jump", () => {
+  const { rim } = edge_sizes(wide.view_width, wide.view_height);
+  const step = 0.25;
+  let last = soot_reach(at_radius(-rim));
+
+  expect(Math.max(...last)).toBe(0);
+
+  for (let radius = -rim + step; radius <= 2 * rim; radius += step) {
+    const next = soot_reach(at_radius(radius));
+
+    next.forEach((far, i) => {
+      expect(far).toBeGreaterThanOrEqual(last[i]);
+      // The lobes add at most a third to the growth of the circle.
+      expect(far - last[i]).toBeLessThan(1.5 * step);
+      // Angle 0 is next to the last angle.
+      expect(Math.abs(far - next[(i + 1) % next.length])).toBeLessThan(0.2 * rim);
+    });
+    last = next;
+  }
+
+  expect(Math.min(...last)).toBeGreaterThan(rim);
+});
+
 test("the 2D painter draws a direct burn as a band and never as paper", () => {
   for (const [progress, strokes] of [[0, 0], [0.4, 3], [1, 0]]) {
     const { painter, points, calls } = fixture();
@@ -535,6 +615,128 @@ test("dispose aborts the host request and releases its late painter without atta
   expect(children.size).toBe(0);
   expect(node.filled).toBeUndefined();
 });
+
+// A page whose canvases can enter the top layer. `top` is its order.
+function popover_page() {
+  const { doc, children } = page();
+  const top = [], log = [], create = doc.createElement;
+
+  doc.createElement = () => Object.assign(create(), {
+    removeAttribute(name) { delete this[name]; },
+    showPopover() {
+      log.push("show");
+      if (this.popover !== "manual" || !this.isConnected || top.includes(this)) throw new Error("InvalidStateError");
+
+      top.push(this);
+    },
+    hidePopover() {
+      log.push("hide");
+      top.splice(top.indexOf(this), 1);
+    },
+  });
+
+  return { doc, children, top, log };
+}
+
+const no_painter = () => Promise.reject(new Error("no GPU"));
+
+test("a burn at z-index 70 enters the top layer over an open dialog and leaves it at the end", () => {
+  const { doc, children, top, log } = popover_page();
+  const surfaces = burn_surfaces(doc, 70, no_painter);
+  const beat = {};
+
+  top.push("dialog");
+  surfaces.draw({ ...full, progress: 1 }, beat);
+  const [node] = children;
+
+  expect(top).toEqual(["dialog", node]);
+  expect(node.style).toMatchObject({
+    display: "block", position: "fixed", zIndex: "70",
+    background: "transparent", border: "0", padding: "0", margin: "0", overflow: "visible",
+  });
+
+  // More frames of the same beat do not touch the top layer.
+  surfaces.draw(full, beat);
+  expect(log).toEqual(["show"]);
+
+  // The change opened a dialog under the paper. The reveal is over it.
+  top.push("late dialog");
+  surfaces.draw({ ...full, mode: 1, progress: 0 }, beat);
+  expect(top).toEqual(["dialog", "late dialog", node]);
+
+  // A newer beat takes the visible canvas.
+  top.push("last dialog");
+  surfaces.draw({ ...full, mode: 1, progress: 0 }, {});
+  expect(top.at(-1)).toBe(node);
+
+  surfaces.hide();
+  expect(top).toEqual(["dialog", "late dialog", "last dialog"]);
+  expect(node.popover).toBeUndefined();
+  expect(node.style.display).toBe("none");
+
+  surfaces.draw(full, {});
+  expect(top.at(-1)).toBe(node);
+  surfaces.dispose();
+  expect(top).toHaveLength(3);
+  expect(children.size).toBe(0);
+});
+
+test("a change of painter leaves only the new canvas in the top layer", async () => {
+  const { doc, children, top } = popover_page();
+  const surfaces = burn_surfaces(doc, 70, async node => host(node, []));
+  const beat = {};
+
+  surfaces.draw(full, beat);
+  const [soft] = children;
+
+  await surfaces.warm(() => full);
+  surfaces.draw(full, beat);
+
+  expect(surfaces.name).toBe("host");
+  expect(top).toEqual([...children]);
+  expect(top).not.toContain(soft);
+  surfaces.dispose();
+  expect(top).toEqual([]);
+});
+
+for (const reason of ["showPopover throws", "popovers are absent", "the z-index is low"]) {
+  test(`when ${reason} the burn stays a fixed canvas at its z-index`, () => {
+    const { doc, children, log } = reason === "popovers are absent" ? { ...page(), log: [] } : popover_page();
+    const throws = reason === "showPopover throws";
+    const z_index = reason === "the z-index is low" ? 69 : 70;
+
+    if (throws) {
+      const create = doc.createElement;
+
+      doc.createElement = () => Object.assign(create(), {
+        showPopover() {
+          log.push("show");
+
+          throw new Error("no top layer");
+        },
+      });
+    }
+
+    const surfaces = burn_surfaces(doc, z_index, no_painter);
+    const beat = {};
+
+    surfaces.draw(full, beat);
+    surfaces.draw(full, beat);
+    const [node] = children;
+
+    // A refused canvas does not ask again for each frame.
+    expect(log).toEqual(throws ? ["show"] : []);
+    expect(node.popover).toBeUndefined();
+    expect(node.filled).toBe(true);
+    expect(node.style).toMatchObject({ display: "block", position: "fixed", zIndex: String(z_index) });
+
+    surfaces.hide();
+    expect(node.style.display).toBe("none");
+    expect(log).not.toContain("hide");
+    surfaces.dispose();
+    expect(children.size).toBe(0);
+  });
+}
 
 function expect_retired(surfaces, children, node) {
   expect(node.style.display).toBe("none");

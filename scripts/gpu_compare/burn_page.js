@@ -277,7 +277,8 @@ const schemes = {
   dark: { paper: "#151213", next: "#101a20", ink: "#efe6d2", menu: "#221b16" },
   light: { paper: "#f7efde", next: "#e3ecea", ink: "#221a12", menu: "#eadfc6" },
 };
-const titles = { first: "rgb(214, 163, 74)", second: "rgb(96, 190, 178)" };
+// Neither title has the colour of an ember: the gate counts ember pixels.
+const titles = { first: "rgb(104, 152, 214)", second: "rgb(96, 190, 178)" };
 
 function room_css(title, paper) {
   return `main { display: block; min-height: 2600px; padding: 96px 0 0 300px; background: ${paper}; }
@@ -288,9 +289,14 @@ function room_css(title, paper) {
 const copy = (name) => Array.from({ length: 14 }, (_, i) =>
   `<p class="copy">${name} ${i + 1}. The seam holds where the gold was laid, and the room keeps its own light.</p>`).join("");
 
+// Load the painter late, as the controller does: the cold burn needs the
+// time before it opens.
+const load_painter = () => import("__REPO__/src/transitions/burn_painter.js");
+
 let through;
 
 window.through_open = async (scheme) => {
+  const { open_burn_painter } = await load_painter();
   const { paper, next, ink, menu } = schemes[scheme];
   const hooks = [], starts = [], fetched = [];
 
@@ -325,6 +331,13 @@ window.through_open = async (scheme) => {
     isolation: "shadow", mode: () => "burn", fetch,
     transition: {
       through_ms: 4000,
+      // The default painter selects its own backend. This run tests one.
+      async open_burn_painter(target, { signal }) {
+        const painter = await open_burn_painter(target, { document, backend, signal });
+        through.backend = painter.kind;
+
+        return painter;
+      },
       on_transition_start: detail => starts.push(detail),
       // The menu burns with the page. It is at the origin of the viewport.
       burn_chrome(frame) { nav.style.clipPath = frame ? frame.clip() : ""; },
@@ -335,7 +348,7 @@ window.through_open = async (scheme) => {
   });
 
   check(router, "the zone router did not start");
-  through = { router, nav, style, hooks, starts, fetched };
+  through = { router, nav, style, hooks, starts, fetched, backend: null };
 
   // A router warms the GPU painter when the page is idle. Do not wait.
   await router.warm_transition();
@@ -344,7 +357,7 @@ window.through_open = async (scheme) => {
 };
 
 function through_state() {
-  const { nav, hooks, starts, fetched } = through;
+  const { nav, hooks, starts, fetched, backend } = through;
   const shown = [...document.querySelectorAll("canvas")].filter(c => c.style.display === "block");
 
   const zones = [...document.querySelectorAll("[data-folly-zone]")].map((host) => {
@@ -362,7 +375,7 @@ function through_state() {
   });
 
   return {
-    zones, hooks: [...hooks], starts: [...starts], fetched: [...fetched], painter: started?.painter,
+    zones, hooks: [...hooks], starts: [...starts], fetched: [...fetched], painter: started?.painter, backend,
     phase: api.transition_phase(), mode: api.transition_mode(), progress: api.transition_progress(),
     light_titles: document.querySelectorAll("#title").length, mains: document.querySelectorAll("main").length,
     canvas: shown.map(c => getComputedStyle(c).zIndex), menu: nav.style.clipPath.slice(0, 16),
@@ -431,7 +444,7 @@ window.burn = async () => {
   canvas.remove();
   const live = await walk();
 
-  const { open_burn_painter } = await import("__REPO__/src/transitions/burn_painter.js");
+  const { open_burn_painter } = await load_painter();
   const painter = await open_burn_painter(canvas, { document, backend });
 
   window.sample = async ({ progress, ...frame }) => {

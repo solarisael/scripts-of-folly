@@ -190,6 +190,187 @@ test("a callback that reserves does not evict its own lease twice", () => {
   expect(governor.stats().used).toBe(300 * MIB);
 });
 
+test("a callback that disposes the governor ends the reservation", () => {
+  const { document, governor } = desktop();
+
+  governor.reserve(400 * MIB, { visible: false, on_evict: () => governor.dispose() });
+
+  // A lease from here would have no owner to release it.
+  expect(governor.reserve(300 * MIB)).toBeNull();
+  expect(governor.stats().used).toBe(0);
+  expect(create_vram_governor({ document }).reserve(512 * MIB)).not.toBeNull();
+});
+
+test("a pass inside a callback takes no victim of the outer pass", () => {
+  const { governor } = desktop();
+  const evicted = [];
+  let nested;
+
+  const add = (name, priority, on_evict) => governor.reserve(100 * MIB, {
+    visible: false, priority, on_evict() { evicted.push(name); on_evict?.(); },
+  });
+
+  add("a", 0, () => {
+    nested = governor.reserve(150 * MIB, { on_evict: () => evicted.push("nested") });
+    evicted.push("a done");
+  });
+  add("b", 1);
+  add("c", 2);
+  add("d", 3);
+  add("e", 4);
+
+  // 500 MiB down to 128 MiB needs four victims. The nested reservation
+  // needs 138 MiB. Only "e" is free, so it must be refused with no loss.
+  expect(governor.tick(0)).toBe(4);
+  expect(nested).toBeNull();
+  expect(evicted).toEqual(["a", "a done", "b", "c", "d"]);
+  expect(governor.stats().used).toBe(100 * MIB);
+});
+
+test("a pass inside a callback can free a lease that no pass owns", () => {
+  const { governor } = desktop();
+  const evicted = [];
+  let nested;
+
+  governor.reserve(200 * MIB, {
+    visible: false, priority: 0,
+    on_evict() {
+      evicted.push("outer");
+      nested = governor.reserve(100 * MIB);
+    },
+  });
+  governor.reserve(100 * MIB, { visible: false, priority: 1, on_evict: () => evicted.push("free") });
+  governor.reserve(200 * MIB);
+
+  expect(governor.reserve(200 * MIB)).not.toBeNull();
+  expect(nested).not.toBeNull();
+  expect(evicted).toEqual(["outer", "free"]);
+  expect(governor.stats().used).toBe(500 * MIB);
+});
+
+test("a pass counts only the leases that it freed", () => {
+  const { governor } = desktop();
+  const evicted = [];
+  let second;
+
+  governor.reserve(200 * MIB, {
+    visible: false, priority: 0,
+    on_evict() { evicted.push("first"); second.release(); },
+  });
+  second = governor.reserve(200 * MIB, { visible: false, priority: 1, on_evict: () => evicted.push("second") });
+
+  expect(governor.tick(0)).toBe(1);
+  expect(evicted).toEqual(["first"]);
+  expect(governor.stats().used).toBe(0);
+});
+
+test("a victim that a callback shows again is not evicted", () => {
+  const { governor } = desktop();
+  const evicted = [];
+  let second;
+
+  governor.reserve(200 * MIB, { visible: false, priority: 0, on_evict: () => second.set_visibility(true) });
+  second = governor.reserve(200 * MIB, { visible: false, priority: 1, on_evict: () => evicted.push("second") });
+
+  expect(governor.tick(0)).toBe(1);
+  expect(evicted).toEqual([]);
+  expect(governor.stats().used).toBe(200 * MIB);
+
+  // It can be a victim again after it hides.
+  second.set_visibility(false);
+  expect(governor.tick(2500)).toBe(1);
+  expect(evicted).toEqual(["second"]);
+});
+
+test("a callback that releases its own lease still makes room", () => {
+  const { governor } = desktop();
+  const lease = governor.reserve(400 * MIB, { visible: false, on_evict: () => lease.release() });
+
+  expect(governor.reserve(300 * MIB)).not.toBeNull();
+  expect(governor.stats().used).toBe(300 * MIB);
+});
+
+test("a lease that its callback released is not counted", () => {
+  const { governor } = desktop();
+  const lease = governor.reserve(400 * MIB, { visible: false, on_evict: () => lease.release() });
+
+  expect(governor.tick(0)).toBe(0);
+  expect(governor.stats().used).toBe(0);
+});
+
+test("a lease that grows past the ceiling evicts other hidden leases", () => {
+  const { governor } = desktop();
+  const evicted = [];
+  const add = (name, bytes, options) => governor.reserve(bytes * MIB, {
+    visible: false, on_evict: () => evicted.push(name), ...options,
+  });
+
+  // The growing lease is itself the first choice of the engine.
+  const lease = add("growing", 100, { priority: 0 });
+  add("cheap", 150, { priority: 1 });
+  add("important", 200, { priority: 2 });
+
+  expect(lease.resize(513 * MIB)).toBe(false);
+  expect(lease.resize(NaN)).toBe(false);
+  expect(evicted).toEqual([]);
+
+  expect(lease.resize(300 * MIB)).toBe(true);
+  expect(evicted).toEqual(["cheap"]);
+  expect(governor.stats().used).toBe(500 * MIB);
+
+  lease.release();
+  add("last", 300);
+  expect(lease.resize(400 * MIB)).toBe(false);
+  expect(evicted).toEqual(["cheap"]);
+});
+
+test("a governor without limits keeps the measured watermarks", () => {
+  const document = page();
+  const first = create_vram_governor({ document, adapter: adapter_of(4 * GIB, 2 * GIB) });
+
+  for (const options of [
+    {}, { gl: gl_of(null) }, { gl: gl_of(undefined) }, { adapter: { limits: {} } }, { adapter: adapter_of(NaN) },
+    { adapter: adapter_of(Infinity) },
+  ]) {
+    const other = create_vram_governor({ document, device_memory: 2, ...options });
+
+    expect(other.stats()).toMatchObject({ tier: VRAM_TIER.DISCRETE, floor: 256 * MIB, ceiling: 1024 * MIB });
+  }
+
+  // A measured limit still applies.
+  create_vram_governor({ document, adapter: adapter_of(512 * MIB) });
+  expect(first.tier).toBe(VRAM_TIER.DESKTOP);
+});
+
+test("a measured governor replaces the defaults of one without limits", () => {
+  const document = page();
+  const first = create_vram_governor({ document });
+  expect(first.tier).toBe(VRAM_TIER.DESKTOP);
+
+  create_vram_governor({ document, adapter: adapter_of(4 * GIB) });
+  expect(first.tier).toBe(VRAM_TIER.DISCRETE);
+});
+
+test("a view without media queries still gets a governor", () => {
+  const document = page({ screen: { width: 800, height: 600 } });
+  document.defaultView.matchMedia = () => null;
+
+  expect(create_vram_governor({ document }).tier).toBe(VRAM_TIER.DESKTOP);
+});
+
+test("a disposed governor changes nothing for the others", () => {
+  const { document, governor } = desktop();
+  const other = create_vram_governor({ document, now: () => 0 });
+
+  other.reserve(300 * MIB, { zone: 3 });
+  governor.dispose();
+  governor.set_pressure(VRAM_PRESSURE.CRITICAL);
+  governor.set_zone_occluded(3, true);
+
+  expect(other.stats().pressure).toBe(VRAM_PRESSURE.NONE);
+  expect(other.tick(0)).toBe(0);
+});
+
 test("governors of one document share the budget but not disposal", () => {
   const { document, governor } = desktop();
   const other = create_vram_governor({ document, adapter: adapter_of(512 * MIB), now: () => 0 });

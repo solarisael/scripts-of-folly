@@ -12,20 +12,48 @@ export { LOADING_KIND, LOADING_MS, LOADING_STATE } from "../engine/abi.generated
 // The Rust engine makes every decision. Tick once per frame until `state` is
 // LOADING_STATE.IDLE. All times share the clock of `now`.
 const HELPERS = [
-  "set_reduced_motion", "reveal_progress", "reveal_radius", "reveal_softness",
+  "reveal_progress", "reveal_radius", "reveal_softness",
   "reveal_threshold", "reveal_front", "reveal_retained", "ink_coverage",
   "ink_step", "ghost_time", "sigil_x", "sigil_y", "sigil_size", "distance_relax",
   "contour_removable",
 ];
 
+// The engines whose estimates came from storage or from a measurement. The
+// handles of a document share them, and stored values are older.
+const learned = new WeakSet();
+
+function seed(owner, estimates) {
+  for (const [name, kind] of Object.entries(LOADING_KIND)) {
+    const ms = estimates?.[name];
+    if (typeof ms !== "number") continue;
+
+    owner.api.loading_seed_estimate(kind, ms);
+    learned.add(owner);
+  }
+}
+
+// The engine starts no task on NaN, but it still ends one and learns nothing
+// from it. So a broken clock cannot hold a load open.
+const safe_clock = (now) => () => {
+  try { return now(); }
+  catch (error) {
+    console.debug("[folly loading] clock unavailable", error);
+    return NaN;
+  }
+};
+
 export function create_loading({
   document: doc = globalThis.document,
   storage,
   storage_key = "folly:loading",
-  now = () => performance.now(),
+  now,
 } = {}) {
-  const { api } = engine(doc);
+  const owner = engine(doc);
+  const { api } = owner;
   if (!api) return null;
+
+  const view = doc?.defaultView ?? globalThis;
+  const clock = safe_clock(now ?? (() => (view.performance ?? globalThis.performance).now()));
 
   const live = new Set();
   const snapshot = {
@@ -33,11 +61,16 @@ export function create_loading({
   };
   let disposed = false;
 
+  // The engine abandons every task here.
+  const unsubscribe = owner.on("transition", (name) => {
+    if (name === "hide" || name === "lost" || name === "stop") live.clear();
+  });
+
   // Storage is a cache of measurements. A blocked, full or corrupt one costs
   // only the first estimates, so its failures are safe to report and ignore.
   function stored(use) {
     try {
-      const target = storage === undefined ? globalThis.localStorage : storage;
+      const target = storage === undefined ? view.localStorage : storage;
       if (!target) return false;
 
       use(target);
@@ -48,17 +81,12 @@ export function create_loading({
     }
   }
 
-  stored((target) => {
-    const estimates = JSON.parse(target.getItem(storage_key));
+  if (!learned.has(owner)) stored((target) => seed(owner, JSON.parse(target.getItem(storage_key))));
 
-    for (const [name, kind] of Object.entries(LOADING_KIND)) {
-      const ms = estimates?.[name];
-      if (typeof ms === "number") api.loading_seed_estimate(kind, ms);
-    }
-  });
+  function open(name, kind, start = clock()) {
+    const id = disposed ? 0 : api[name](kind, start) >>> 0;
 
-  function open(name, kind, start = now()) {
-    const id = disposed ? 0 : api[name](kind, start);
+    if (id && name === "loading_navigate") live.clear();
     if (id) live.add(id);
 
     return {
@@ -66,8 +94,13 @@ export function create_loading({
       // A real share of the work, from 0 to 1.
       report: (fraction) => Boolean(api.loading_report(id, fraction)),
       end(ok = true) {
+        if (!id) return false;
+
         live.delete(id);
-        return Boolean(api.loading_end(id, now(), ok));
+        const ended = Boolean(api.loading_end(id, clock(), Boolean(ok)));
+        if (ended && ok) learned.add(owner);
+
+        return ended;
       },
     };
   }
@@ -79,15 +112,21 @@ export function create_loading({
     join: open.bind(null, "loading_join"),
     // Starts a new load and abandons the running one.
     navigate: open.bind(null, "loading_navigate"),
+    // Returns `promise`. A value that is not a promise is ready: it opens no
+    // task, and a promise for it returns.
     watch(kind, promise) {
-      const task = begin(kind);
+      if (typeof promise?.then !== "function") return Promise.resolve(promise);
 
-      promise.then(() => task.end(), () => task.end(false));
+      const task = begin(kind);
+      // `resolve` also turns a `then` that throws into a rejection.
+      if (task.id) Promise.resolve(promise).then(() => task.end(), () => task.end(false));
+
       return promise;
     },
-    adopt: (progress, time = now()) => Boolean(api.loading_adopt(progress, time)),
+    adopt: (progress, time = clock()) => !disposed && Boolean(api.loading_adopt(progress, time)),
+    set_reduced_motion: (reduced) => api.loading_set_reduced_motion(Boolean(reduced)),
     // Returns the same object every time.
-    tick(time = now()) {
+    tick(time = clock()) {
       snapshot.state = api.loading_tick(time);
       snapshot.progress = api.loading_progress();
 
@@ -111,7 +150,9 @@ export function create_loading({
     // Abandons the tasks this handle opened. Other handles keep theirs.
     dispose() {
       disposed = true;
-      for (const id of live) api.loading_end(id, now(), false);
+      unsubscribe();
+
+      for (const id of live) api.loading_end(id, clock(), false);
       live.clear();
     },
   };

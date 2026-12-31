@@ -8,6 +8,7 @@ const doc = { location: here, querySelector: () => null };
 // Only simple tag and presence selectors are needed at this DOM boundary.
 function element(tag, attributes = {}, parent = null) {
   return {
+    parent,
     getAttribute: (name) => attributes[name] ?? null,
     matches(selectors) {
       return selectors.split(",").some((selector) => {
@@ -19,6 +20,13 @@ function element(tag, attributes = {}, parent = null) {
       return this.matches(selector) ? this : parent?.closest(selector) ?? null;
     },
   };
+}
+
+function click(target, init) {
+  const path = [];
+  for (let node = target; node; node = node.parent) path.push(node);
+
+  return { button: 0, target, composedPath: () => path, ...init };
 }
 
 test("resolve static paths with the document base but leave same-document jumps native", () => {
@@ -56,7 +64,7 @@ test("hints and clicks both honor native link attributes and inherited targets",
   ]) {
     const anchor = element("a", { href: "/two", ...attributes });
     expect(link_url(doc, anchor)).toBeNull();
-    expect(click_url(doc, { target: anchor, button: 0 })).toBeNull();
+    expect(click_url(doc, click(anchor))).toBeNull();
   }
 
   const based = { ...doc, querySelector: () => element("base", { target: "_blank" }) };
@@ -68,20 +76,41 @@ test("hints and clicks both honor native link attributes and inherited targets",
 
 test("only uncanceled primary activations outside native controls enter the router", () => {
   const anchor = element("a", { href: "two" });
-  const click = { button: 0, target: element("span", {}, anchor) };
-  expect(click_url(doc, click)).toBe("https://book.test/part/two");
+  const span = element("span", {}, anchor);
+  expect(click_url(doc, click(span))).toBe("https://book.test/part/two");
 
-  for (const override of [
+  for (const { target = span, ...init } of [
     { ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
     { button: 1 }, { button: 2 }, { defaultPrevented: true }, { cancelable: false },
     { target: null }, { target: { nodeType: 3, parentElement: anchor } },
     { target: element("a") }, { target: element("input", {}, anchor) },
     { target: element("span", {}, element("button", {}, anchor)) },
-    { target: { ...click.target, isContentEditable: true } },
+    { target: { ...span, isContentEditable: true } },
     { target: element("span", { "data-zone-off": "" }, anchor) },
   ]) {
-    expect(click_url(doc, { ...click, ...override })).toBeNull();
+    expect(click_url(doc, click(target, init))).toBeNull();
   }
+});
+
+test("a click finds its link across nested shadow roots and through slots", () => {
+  const root = { nodeType: 11 };
+  const anchor = element("a", { href: "two" });
+  const card = element("folly-card", {}, anchor), icon = element("svg"), slot = element("slot");
+  const two = "https://book.test/part/two";
+
+  for (const path of [
+    // The link is outside the shadow root of the target.
+    [icon, root, card, anchor],
+    [icon, root, element("folly-icon"), root, card, anchor],
+    // The link is in the shadow root that has the slot of the target.
+    [element("span"), slot, anchor, root, element("folly-card")],
+  ]) expect(click_url(doc, click(path[0], { composedPath: () => path }))).toBe(two);
+
+  for (const path of [
+    [icon, root, element("folly-card")],
+    [element("button"), root, card, anchor],
+    [anchor, root, element("folly-card", { "data-zone-off": "" })],
+  ]) expect(click_url(doc, click(path[0], { composedPath: () => path }))).toBeNull();
 });
 
 test("atlas doors use CSS picking, approach padding and the live LOD; disposal silences focus", () => {

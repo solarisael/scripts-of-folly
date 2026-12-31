@@ -29,16 +29,24 @@ export function link_url(doc, anchor) {
   return destination(doc, anchor.getAttribute("href"));
 }
 
+// The nearest link on the path of an event. The document sees the host of a
+// shadow root, not the link inside it, and closest() stops at the root. So
+// walk the composed path. An element that matches `native` keeps the event.
+export function event_link(event, native = "[data-zone-off]") {
+  const path = event.composedPath().filter(node => node.matches);
+  if (path.some(node => node.matches(native))) return;
+
+  return path.find(node => node.matches("a[href]"));
+}
+
 export function click_url(doc, event) {
   if (event.defaultPrevented || event.cancelable === false || event.button !== 0 ||
       event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return null;
 
-  // The document sees the host of a shadow zone, not the link inside it.
-  const target = event.composedPath?.()[0] ?? event.target;
-  const anchor = target?.closest?.("a[href]");
+  const anchor = event_link(event,
+    "button,input,select,textarea,summary,audio[controls],video[controls],[data-zone-off]");
 
-  if (!anchor || target.isContentEditable ||
-      target.closest("button,input,select,textarea,summary,audio[controls],video[controls],[data-zone-off]")) return null;
+  if (!anchor || event.composedPath()[0].isContentEditable) return null;
 
   return link_url(doc, anchor);
 }

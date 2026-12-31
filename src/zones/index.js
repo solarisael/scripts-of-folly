@@ -112,8 +112,8 @@ function connect(options, e, doc, active) {
       } finally {
         // History already changed. Leave readable HTML unless the host left.
         if (!lifetime.signal.aborted) {
-          rooms.place(previous, page);
           doc.title = page.title;
+          rooms.place(previous, page, job);
         }
       }
     }
@@ -131,7 +131,7 @@ function connect(options, e, doc, active) {
 
       try {
         publish();
-        if (!lifetime.signal.aborted) rooms.enter(previous, page, job, restored, router);
+        if (!lifetime.signal.aborted) rooms.enter(page, job, restored, router);
       } finally {
         if (!lifetime.signal.aborted) browser.after_paint(page.root);
       }

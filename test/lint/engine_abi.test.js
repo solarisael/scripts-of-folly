@@ -34,6 +34,7 @@ beforeEach(async () => {
     pub const VRAM_PRESSURE_NONE: u32 = 0;
     pub const LOADING_KIND_DOCUMENT: u32 = 0;
     pub const LOADING_STATE_IDLE: u32 = 0;
+    pub const LOADING_MS_REVEAL: u32 = 3000;
     pub const ZONE_ACTION_FETCH: u32 = 1;
     pub const ZONE_ACTION_CANCEL: u32 = 2;
     pub const ZONE_ACTION_READY: u32 = 3;
@@ -85,6 +86,7 @@ test.each([
 test.each([
   "SPATIAL_FLAG", "SPATIAL_LOD", "SPATIAL_LAYOUT", "ZONE_RING", "ZONE_ACTION",
   "TRANSITION_ACTION", "TRANSITION_MODE", "TRANSITION_PHASE",
+  "VRAM_TIER", "VRAM_PRESSURE", "LOADING_KIND", "LOADING_STATE", "LOADING_MS",
 ])("reject an incomplete ABI missing %s", async (group) => {
   const source = await Bun.file(actions).text();
   await Bun.write(actions, source.replaceAll(group, "OTHER_GROUP"));

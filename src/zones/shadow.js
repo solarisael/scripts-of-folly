@@ -14,96 +14,143 @@ import { cost, discard, entered, evicted, light_rooms, mount } from "./residency
 // the reader and a crawler get the plain <main>.
 const ZONE = "data-folly-zone";
 const STAGE = "data-folly-stage";
-const caches = new WeakMap();
 
-// One CSSStyleSheet for each stylesheet URL or inline text. All the zones
-// of a document that use the stylesheet adopt the same object.
-function sheet_cache(view) {
-  if (!caches.has(view)) caches.set(view, new Map());
-
-  return caches.get(view);
-}
+const media_of = media => (media ?? "").trim().toLowerCase();
 
 function scoped(text, media) {
   return media && media !== "all" ? `@media ${media}{${text}}` : text;
 }
 
-function construct(view, options, key, text, href) {
-  const cache = sheet_cache(view);
-  const cached = cache.get(key);
-  if (cached) return cached;
+// The stylesheets of one router. There is one CSSStyleSheet for each URL and
+// media, and for each inline text in a directory. All the zones that use the
+// stylesheet adopt the same object.
+function sheet_library(view, options) {
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  // A stylesheet, or the request for it while it loads.
+  const cache = new Map();
 
-  // Relative url() values resolve against the stylesheet, not the page.
-  const sheet = new view.CSSStyleSheet(href ? { baseURL: href } : undefined);
+  // Relative url() values resolve against `base`, not against the live page.
+  function construct(key, text, base, href) {
+    const sheet = new view.CSSStyleSheet({ baseURL: base });
 
-  sheet.replaceSync(options.adopt_css?.(text, href) ?? text);
-  cache.set(key, sheet);
+    sheet.replaceSync(options.adopt_css?.(text, href) ?? text);
+    cache.set(key, sheet);
 
-  return sheet;
-}
-
-// The stylesheets that the browser already applied to the first page.
-function live_sheets(doc, options) {
-  const view = doc.defaultView;
-  const sheets = [];
-
-  for (const sheet of doc.styleSheets ?? []) {
-    if (sheet.disabled) continue;
-
-    const media = sheet.media?.mediaText;
-    const key = sheet.href ? `${sheet.href}\n${media}` : null;
-    const cached = key && sheet_cache(view).get(key);
-
-    if (cached) {
-      sheets.push(cached);
-      continue;
-    }
-
-    let text;
-
-    // The rules of a stylesheet from another origin are not readable.
-    try { text = Array.from(sheet.cssRules, rule => rule.cssText).join("\n"); }
-    catch (error) {
-      console.warn("[folly] zone stylesheet is not readable", sheet.href, error);
-      continue;
-    }
-
-    text = scoped(text, media);
-    sheets.push(construct(view, options, key ?? text, text, sheet.href));
+    return sheet;
   }
 
-  return sheets;
-}
+  const sheet_of = (key, text, base, href) => cache.get(key) ?? construct(key, text, base, href);
 
-// The stylesheets in the head of a fetched page, in document order.
-async function fetched_sheets(view, options, page, url, signal) {
-  const cache = sheet_cache(view);
-  const fetch = options.fetch ?? view.fetch.bind(view);
-  const nodes = page.querySelectorAll("link[rel~=stylesheet][href],style");
+  // The same inline text can name other files from another directory.
+  const inline = (text, base) => sheet_of(`${new URL(".", base).href}\n${text}`, text, base);
 
-  const loads = Array.from(nodes, async (node) => {
-    const media = node.getAttribute("media") ?? "";
+  // The stylesheets that the browser already applied to the first page.
+  function live_sheets(doc) {
+    const sheets = [];
 
-    if (!node.hasAttribute("href")) {
-      const text = scoped(node.textContent, media);
+    for (const sheet of doc.styleSheets ?? []) {
+      if (sheet.disabled) continue;
 
-      return construct(view, options, text, text);
+      const { href } = sheet;
+      const media = media_of(sheet.media?.mediaText);
+      let text;
+
+      // The rules of a stylesheet from another origin are not readable.
+      try { text = Array.from(sheet.cssRules, rule => rule.cssText).join("\n"); }
+      catch (error) {
+        console.warn("[folly] zone stylesheet is not readable", href, error);
+        continue;
+      }
+
+      text = scoped(text, media);
+      sheets.push(href ? sheet_of(`${href}\n${media}`, text, href, href) : inline(text, doc.baseURI));
     }
 
-    const href = new URL(node.getAttribute("href"), url).href;
-    const key = `${href}\n${media}`;
-    if (cache.has(key)) return cache.get(key);
+    return sheets;
+  }
 
-    const response = await fetch(href, { signal, headers: { Accept: "text/css" } });
-    if (!response.ok) throw new Error(`Expected CSS from ${href} (HTTP ${response.status})`);
+  // A page without one of its stylesheets is still readable. A failure does
+  // not stop the navigation.
+  async function load(key, href, media) {
+    const fetch = options.fetch ?? view.fetch.bind(view);
+    let text;
 
-    const text = scoped(await response.text(), media);
-    signal.throwIfAborted();
+    try {
+      const response = await fetch(href, { signal, headers: { Accept: "text/css" } });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-    return construct(view, options, key, text, href);
-  });
+      text = await response.text();
+    } catch (error) {
+      if (!signal.aborted) console.warn("[folly] zone stylesheet did not load", href, error);
+      return;
+    }
 
-  return Promise.all(loads);
+    if (!signal.aborted) return construct(key, scoped(text, media), href, href);
+  }
+
+  // Pages that load at the same time share one request. It belongs to the
+  // router, so a page that is canceled does not stop it for the others. A
+  // request that gave no stylesheet stays out of the cache.
+  function request(key, href, media) {
+    const pending = load(key, href, media).finally(() => {
+      if (cache.get(key) === pending) cache.delete(key);
+    });
+
+    cache.set(key, pending);
+
+    return pending;
+  }
+
+  // The stylesheets in the head of a fetched page, in document order.
+  async function fetched_sheets(page, url, cancel) {
+    const nodes = page.head?.querySelectorAll("link[rel~=stylesheet][href]:not([disabled]),style") ?? [];
+
+    const sheets = await Promise.all(Array.from(nodes, (node) => {
+      const media = media_of(node.getAttribute("media"));
+
+      // DOMParser gives the page the base of the live document, so resolve
+      // against the URL of the page.
+      if (!node.hasAttribute("href")) return inline(scoped(node.textContent, media), url);
+
+      const name = node.getAttribute("href").trim();
+      const href = name && URL.parse(name, url)?.href;
+      if (!href) return;
+
+      const key = `${href}\n${media}`;
+
+      return cache.get(key) ?? request(key, href, media);
+    }));
+
+    cancel.throwIfAborted();
+
+    return sheets.filter(Boolean);
+  }
+
+  function dispose() {
+    lifetime.abort();
+    cache.clear();
+  }
+
+  return { live_sheets, fetched_sheets, dispose };
+}
+
+// What the reader sees behind a zone, as one opaque background. The colors
+// of the ancestors show through a transparent zone, up to the body and the
+// document element. The Canvas color is behind all of them.
+function backdrop(view, host) {
+  const layers = [];
+
+  for (let node = host; node; node = node.parentElement) {
+    const color = view.getComputedStyle(node).backgroundColor;
+
+    // A computed color has an alpha component only when it is not opaque.
+    // The stylesheet of the host page can already make the zone opaque.
+    if (!/^rgba|\//.test(color)) return node === host ? "" : [...layers, color].join();
+    if (!/[,/] *0\)$/.test(color)) layers.push(`linear-gradient(${color},${color})`);
+  }
+
+  return [...layers, "Canvas"].join();
 }
 
 function set_state(host, state) {
@@ -123,14 +170,18 @@ function set_state(host, state) {
     pointerEvents: active ? "" : "none",
   });
 
-  // Only a leaving zone is pinned to the screen and clipped.
+  // Only a leaving zone is pinned to the screen, opaque and clipped.
   if (state !== "leaving")
-    Object.assign(host.style, { position: "relative", left: "", top: "", width: "", clipPath: "" });
+    Object.assign(host.style, {
+      position: "relative", left: "", top: "", width: "", minHeight: "", background: "", clipPath: "",
+    });
 }
 
 export function shadow_rooms(doc, options, api) {
   const view = doc.defaultView;
   const now = () => view.performance.now();
+  const library = sheet_library(view, options);
+
   let stage;
 
   const detail = ({ id, url, root, host, prepared }) => ({ id, url, root, host, prepared });
@@ -156,7 +207,7 @@ export function shadow_rooms(doc, options, api) {
     stage.setAttribute(STAGE, "");
     Object.assign(stage.style, { display: "grid", isolation: "isolate" });
 
-    const shadow = build(page, live_sheets(doc, options));
+    const shadow = build(page, library.live_sheets(doc));
 
     page.root.replaceWith(stage);
     shadow.append(page.root);
@@ -177,34 +228,34 @@ export function shadow_rooms(doc, options, api) {
     options.on_occlude?.(detail(page));
   }
 
-  // Returns true when the zone was in the document before this entry.
   function enter(page) {
-    const resumed = Boolean(page.host);
+    if (page.host) api.vram_set_zone_occluded(page.id, false, now());
+    else build(page, page.sheets ?? []).append(page.root);
 
-    if (!resumed) build(page, page.sheets ?? []).append(page.root);
     if (page.host.parentNode !== stage) stage.append(page.host);
-
-    if (resumed) api.vram_set_zone_occluded(page.id, false, now());
 
     page.room = "active";
     set_state(page.host, "active");
-
-    return resumed;
   }
 
   // The old zone keeps its place on the screen while the document scrolls
-  // to the place of the new zone.
+  // to the place of the new zone. The new zone is under it, so the old zone
+  // is opaque and covers the screen down to the bottom.
   function leave(page, direct) {
     const { host } = page;
     page.room = "leaving";
 
-    if (!direct) return occlude(page);
+    if (!direct) return;
 
     const { left, top, width } = host.getBoundingClientRect();
+    const background = backdrop(view, host);
     page.offset = [left, top];
 
     set_state(host, "leaving");
-    Object.assign(host.style, { position: "fixed", left: `${left}px`, top: `${top}px`, width: `${width}px` });
+    Object.assign(host.style, {
+      position: "fixed", left: `${left}px`, top: `${top}px`, width: `${width}px`,
+      minHeight: `calc(100vh - ${top}px)`, background,
+    });
   }
 
   function clip(page, frame) {
@@ -214,7 +265,7 @@ export function shadow_rooms(doc, options, api) {
   }
 
   function evict(page) {
-    if (!page) return;
+    discard(page);
 
     page.host?.remove();
     page.room = undefined;
@@ -228,6 +279,7 @@ export function shadow_rooms(doc, options, api) {
 
     stage = undefined;
     for (const page of pages) discard(page);
+    library.dispose();
   }
 
   // The counterpart of park: the zone keeps its nodes and its mount.
@@ -240,15 +292,22 @@ export function shadow_rooms(doc, options, api) {
     };
   }
 
-  // A zone that stayed in the document keeps its first mount.
-  function exchange(previous, page, job, restored, router) {
+  // This runs also when before_swap throws: the active page always has a
+  // host. The new zone is in place before a hook of the host page can throw.
+  function place(previous, page, job) {
     job.leaving = previous;
+
     leave(previous, job.direct);
+    enter(page);
 
-    if (enter(page)) options.on_resume?.(detail(page));
-    else mount(page, options, router, restored);
+    if (!job.direct) occlude(previous);
+  }
 
-    entered(options, page, job.url, restored);
+  // A zone that stayed in the document keeps its first mount. A zone whose
+  // mount failed, or never ran, mounts on its next entry.
+  function first_mount(page, router, restored) {
+    mount(page, options, router, restored);
+    page.mounted = true;
   }
 
   // The layers of a direct burn. The old zone stays over the new one from
@@ -260,24 +319,31 @@ export function shadow_rooms(doc, options, api) {
     return {
       begin() { job.direct = true; },
       frame(frame) { clip(job.leaving, frame); },
-      done() { if (job.leaving) occlude(job.leaving); },
+      done() {
+        // A burn can end before the swap. The old zone then leaves at once.
+        job.direct = false;
+        if (job.leaving) occlude(job.leaving);
+      },
     };
   }
 
   // An id in a shadow zone is not an id of the document.
   const find = (page, id) => page.host?.shadowRoot.getElementById(id) ?? doc.getElementById(id);
-  const styles = (page, url, signal) => fetched_sheets(view, options, page, url, signal);
 
   return {
-    options: { ...options, zone_styles: styles },
+    options: { ...options, zone_styles: library.fetched_sheets },
     direct: true,
     start(page, router) {
       adopt(page);
-      mount(page, options, router, false);
+      first_mount(page, router, false);
     },
-    hold, layers, find, evict, dispose,
-    place() {},
-    enter: exchange,
+    hold, layers, find, evict, dispose, place,
+    enter(page, job, restored, router) {
+      if (page.mounted) options.on_resume?.(detail(page));
+      else first_mount(page, router, restored);
+
+      entered(options, page, job.url, restored);
+    },
   };
 }
 

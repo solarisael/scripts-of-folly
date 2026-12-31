@@ -54,7 +54,8 @@ fn through_edge(point: vec2f, reach: f32, rim: f32) -> f32 {
   let wobble = 0.6 * dot(z3.yx, burn.lobes.xy) + 0.4 * dot(z5.yx, burn.lobes.zw);
   let margin = 0.5 * burn.ragged + 3.0 * rim;
   let radius = mix(-margin, reach + margin, burn.progress);
-  return radius + 0.5 * burn.ragged * wobble - far;
+  let wobble_amp = 0.5 * burn.ragged * clamp(radius / (1.5 * burn.ragged), 0.0, 1.0);
+  return radius + wobble_amp * wobble - far;
 }
 
 // A band on the front. Its opaque core hides the cut of the old page.

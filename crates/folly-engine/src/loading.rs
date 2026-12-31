@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::Event;
+use crate::MAX_CLOCK_MS;
 use crate::math::decay;
 
 mod ink;
@@ -49,8 +50,6 @@ const DEFAULT_ESTIMATES: [f64; 6] = {
 };
 
 const MAX_TASKS: usize = 256;
-// Whole milliseconds stay exact up to here.
-const MAX_CLOCK_MS: f64 = 9_007_199_254_740_991.0;
 
 struct Task {
     id: u32,
@@ -216,14 +215,17 @@ impl State {
         let running = matches!(self.state, LOADING_STATE_WAITING | LOADING_STATE_ACTIVE)
             && self.running();
 
-        if entry == Entry::Join
-            && (!running || (kind == LOADING_KIND_GPU && self.time >= REVEAL_LIMIT_MS))
-        {
+        if entry == Entry::Join && !running {
             return 0;
         }
 
         if entry == Entry::Navigate || !running {
             self.start_load(now, hidden);
+        }
+
+        // Decorative work past its deadline joins no load, by any door.
+        if kind == LOADING_KIND_GPU && self.time >= REVEAL_LIMIT_MS {
+            return 0;
         }
 
         if self.tasks.len() >= MAX_TASKS {
@@ -245,8 +247,10 @@ impl State {
     }
 
     fn end(&mut self, id: u32, now: f64, hidden: bool, ok: bool) -> bool {
-        // A bad clock still releases the task, but it cannot measure it.
-        let measured = self.observe(now, hidden);
+        // A bad clock still releases the task, but it cannot measure it. A
+        // clock that went back is bad too: it adds no time.
+        let backward = now < self.last;
+        let measured = self.observe(now, hidden) && !backward;
 
         let Some(index) = self.tasks.iter().position(|task| task.id == id) else {
             return false;

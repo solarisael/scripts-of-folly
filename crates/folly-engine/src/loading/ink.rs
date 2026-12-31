@@ -114,7 +114,7 @@ pure_api! {
     }
     // Local progress at `distance` pixels from the origin of the sweep.
     fn loading_reveal_front(distance: f32, reach: f32, progress: f32, threshold: f32) -> f32 {
-        if !positive(reach) { return 0.0; }
+        if distance.is_nan() || !positive(reach) { return 0.0; }
         let ragged = distance + (unit(threshold) - 0.5) * RAGGED_PX;
         let delay = sqrt(f64::from(unit(ragged / reach))) as f32 * REVEAL_DELAY;
         unit((unit(progress) - delay) / REVEAL_BAND)

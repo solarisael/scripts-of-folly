@@ -1,4 +1,5 @@
 use crate::Event;
+use crate::MAX_CLOCK_MS;
 use core::cmp::Ordering;
 use alloc::vec::Vec;
 
@@ -60,6 +61,10 @@ impl Default for State {
 
 fn valid(value: f64) -> bool {
     (0.0..f64::INFINITY).contains(&value)
+}
+
+fn clock(now: f64) -> bool {
+    (0.0..=MAX_CLOCK_MS).contains(&now)
 }
 
 // Whole bytes keep the running total exact. A fraction rounds up.
@@ -141,7 +146,7 @@ impl State {
     }
 
     fn reserve(&mut self, bytes: f64, zone: u32, priority: u32, visible: bool, now: f64) -> u32 {
-        if !valid(bytes) || !valid(now) || self.leases.len() >= MAX_LEASES { return 0; }
+        if !valid(bytes) || !clock(now) || self.leases.len() >= MAX_LEASES { return 0; }
 
         let bytes = whole(bytes);
 
@@ -157,7 +162,7 @@ impl State {
     }
 
     fn resize(&mut self, id: u32, bytes: f64, now: f64) -> bool {
-        if !valid(bytes) || !valid(now) { return false; }
+        if !valid(bytes) || !clock(now) { return false; }
 
         let Some(old) = self.lease(id).map(|lease| lease.bytes) else { return false };
 
@@ -186,7 +191,7 @@ impl State {
     }
 
     fn set_visibility(&mut self, id: u32, visible: bool, occluded: bool, now: f64) -> bool {
-        if !valid(now) { return false; }
+        if !clock(now) { return false; }
 
         let Some(lease) = self.lease(id) else { return false };
         let visible = visible && !occluded;
@@ -205,7 +210,7 @@ impl State {
     // Occlusion takes every lease of the zone out of the frustum. A wake
     // changes nothing here: the renderer reports what it shows again.
     fn set_zone_occluded(&mut self, zone: u32, occluded: bool, now: f64) {
-        if !occluded || !valid(now) { return; }
+        if !occluded || !clock(now) { return; }
 
         for lease in self.leases.iter_mut().filter(|lease| lease.zone == zone && lease.visible) {
             lease.visible = false;
@@ -242,7 +247,11 @@ impl State {
             last = Some(lease);
         }
 
-        if all_or_nothing && freed < need { return 0; }
+        // A pass that fails leaves no victims of an earlier pass to drain.
+        if all_or_nothing && freed < need {
+            self.queue.clear();
+            return 0;
+        }
 
         victims.reverse();
         self.queue = victims;
@@ -253,9 +262,16 @@ impl State {
     fn tick(&mut self, now: f64) -> u32 {
         let floor = self.scaled(self.floor);
 
-        if !valid(now) || self.used <= floor { return 0; }
+        if !clock(now) { return 0; }
 
-        let cooling = self.last_pass.is_some_and(|last| now - last < COOLDOWN_MS);
+        // At the floor nothing more must go, so an earlier queue is stale.
+        if self.used <= floor {
+            self.queue.clear();
+            return 0;
+        }
+
+        // A clock that went back does not hold the cooldown.
+        let cooling = self.last_pass.is_some_and(|last| now >= last && now - last < COOLDOWN_MS);
 
         if cooling && self.pressure != VRAM_PRESSURE_CRITICAL { return 0; }
 
@@ -269,7 +285,7 @@ impl State {
     }
 
     fn reclaim(&mut self, bytes: f64, now: f64) -> u32 {
-        if !valid(bytes) || !valid(now) { return 0; }
+        if !valid(bytes) || !clock(now) { return 0; }
 
         let bytes = whole(bytes);
 
@@ -510,6 +526,74 @@ mod tests {
         assert_eq!(e.vram_tick(3501.0), 2);
         assert_eq!(drain(&mut e), [second, third]);
         assert!(e.vram_release(edge));
+    }
+
+    #[test]
+    fn a_clock_that_goes_back_does_not_hold_the_cooldown() {
+        let mut e = DocumentEngine::new();
+        let first = e.vram_reserve(100.0 * M, 0, 0, false, 9000.0);
+        let second = e.vram_reserve(100.0 * M, 0, 0, false, 9001.0);
+
+        assert_eq!(e.vram_tick(10_000.0), 1);
+        assert_eq!(drain(&mut e), [first]);
+        assert!(e.vram_release(first));
+
+        // The clock starts again from 0. The old pass is in its future.
+        let third = e.vram_reserve(100.0 * M, 0, 0, false, 1.0);
+        assert_eq!(e.vram_tick(5.0), 1);
+        assert_eq!(drain(&mut e), [third]);
+        assert!(e.vram_release(third));
+
+        // The cooldown counts from the new pass.
+        let fourth = e.vram_reserve(100.0 * M, 0, 0, false, 6.0);
+        assert_eq!(e.vram_tick(2504.0), 0);
+        assert_eq!(e.vram_tick(2505.0), 1);
+        assert_eq!(drain(&mut e), [fourth]);
+        assert!(e.vram_release(second));
+    }
+
+    #[test]
+    fn a_clock_above_its_limit_changes_nothing() {
+        let mut e = DocumentEngine::new();
+        let id = e.vram_reserve(200.0 * M, 3, 0, true, 0.0);
+
+        for now in [MAX_CLOCK_MS + 2.0, 1e300, f64::MAX] {
+            assert_eq!(e.vram_reserve(1.0, 0, 0, false, now), 0, "{now}");
+            assert!(!e.vram_resize(id, 1.0, now));
+            assert!(!e.vram_set_visibility(id, false, false, now));
+            e.vram_set_zone_occluded(3, true, now);
+            assert_eq!(e.vram_tick(now), 0);
+            assert_eq!(e.vram_reclaim(400.0 * M, now), 0);
+        }
+        assert_eq!(e.vram_used(), 200.0 * M);
+
+        // Still visible, and no pass started a cooldown.
+        assert_eq!(e.vram_tick(MAX_CLOCK_MS), 0);
+        assert!(e.vram_set_visibility(id, false, false, MAX_CLOCK_MS));
+        assert_eq!(e.vram_tick(MAX_CLOCK_MS), 1);
+        assert_eq!(drain(&mut e), [id]);
+    }
+
+    #[test]
+    fn a_pass_with_nothing_to_free_drops_the_old_queue() {
+        let mut e = DocumentEngine::new();
+        let first = e.vram_reserve(100.0 * M, 0, 0, false, 0.0);
+        let second = e.vram_reserve(100.0 * M, 0, 0, false, 1.0);
+        let third = e.vram_reserve(100.0 * M, 0, 0, false, 2.0);
+
+        // The host frees two leases itself. The second is still queued,
+        // but use is below the floor.
+        assert_eq!(e.vram_tick(10.0), 2);
+        assert!(e.vram_release(first) && e.vram_release(third));
+        assert_eq!(e.vram_tick(11.0), 0);
+        assert_eq!(e.vram_next_evict(), 0);
+
+        // A reclaim that cannot free enough also drops the queue.
+        let shown = e.vram_reserve(300.0 * M, 0, 0, true, 12.0);
+        assert_eq!(e.vram_tick(3000.0), 1);
+        assert_eq!(e.vram_reclaim(500.0 * M, 3001.0), 0);
+        assert_eq!(e.vram_next_evict(), 0);
+        assert!(e.vram_release(second) && e.vram_release(shown));
     }
 
     #[test]

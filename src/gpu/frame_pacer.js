@@ -17,10 +17,22 @@ export function create_frame_pacer({ document: doc = globalThis.document } = {})
   const id = api ? api.pacer_create() >>> 0 : 0;
   if (!id) return null;
 
+  let disposed = false;
+
   return {
-    due: (now, max_fps = Infinity, resizing = false) => Boolean(api.pacer_due(id, now, max_fps, resizing)),
-    reset: () => api.pacer_reset(id),
-    dispose: () => Boolean(api.pacer_remove(id)),
+    due: (now, max_fps = Infinity, resizing = false) =>
+      !disposed && Boolean(api.pacer_due(id, now, max_fps, Boolean(resizing))),
+
+    reset() {
+      if (!disposed) api.pacer_reset(id);
+    },
+
+    dispose() {
+      if (disposed) return false;
+      disposed = true;
+
+      return Boolean(api.pacer_remove(id));
+    },
   };
 }
 
@@ -37,7 +49,7 @@ export function create_breath({ document: doc = globalThis.document, period_ms =
   const motion = doc?.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)");
 
   return {
-    phase: (now, reduced_motion = Boolean(motion?.matches)) => api.breath_tick(now, period_ms, reduced_motion),
+    phase: (now, reduced_motion = motion?.matches) => api.breath_tick(now, period_ms, Boolean(reduced_motion)),
     resonance: (distance, near_radius, far_radius) => api.breath_resonance(distance, near_radius, far_radius),
   };
 }
