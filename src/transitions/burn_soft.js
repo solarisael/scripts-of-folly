@@ -120,6 +120,17 @@ function reach({ view_width, view_height, origin_x, origin_y }) {
 
 const GOLD = { true: ["#6b1c08", "#edb54c", "#fff0bd"], false: ["#33190d", "#b86b26", "#f5bd61"] };
 
+const mix_rgb = (a, b, t) => `rgb(${[0, 1, 2].map(i => Math.round(clamp(a[i] + (b[i] - a[i]) * t, 0, 1) * 255)).join(",")})`;
+
+function ember_colors(frame) {
+  const night = dark(frame.paper);
+  if (frame.ember !== "ink") return GOLD[night];
+  const { paper: p, ink: k } = frame;
+  return night
+    ? [mix_rgb(p, k, 0.54), mix_rgb(k, k, 0), mix_rgb(k, [0.98, 0.96, 0.91], 0.72)]
+    : [mix_rgb(k, p, 0.22), mix_rgb(k, k, 0), mix_rgb([0, 0, 0], k, 0.55)];
+}
+
 function front(context, radius, origin_x, origin_y, seed, ragged) {
   let state = seed;
 
@@ -193,7 +204,7 @@ export function create_soft_burn_painter(canvas, view) {
     const { mode, progress, paper, origin_x, origin_y, seed } = frame;
 
     const { rim, ragged } = edge_sizes(viewport[0], viewport[1]);
-    const colors = GOLD[dark(paper)];
+    const colors = ember_colors(frame);
 
     clear();
 

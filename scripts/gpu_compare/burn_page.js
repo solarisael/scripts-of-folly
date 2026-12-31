@@ -295,7 +295,7 @@ const load_painter = () => import("__REPO__/src/transitions/burn_painter.js");
 
 let through;
 
-window.through_open = async (scheme) => {
+window.through_open = async (scheme, pigment) => {
   const { open_burn_painter } = await load_painter();
   const { paper, next, ink, menu } = schemes[scheme];
   const hooks = [], starts = [], fetched = [];
@@ -331,6 +331,10 @@ window.through_open = async (scheme) => {
     isolation: "shadow", mode: () => "burn", fetch,
     transition: {
       through_ms: 4000,
+      ...(pigment && { colors: () => ({
+        paper: [...[1, 3, 5].map(i => parseInt(paper.slice(i, i + 2), 16) / 255), 1],
+        ink: pigment, ember: "ink",
+      }) }),
       // The default painter selects its own backend. This run tests one.
       async open_burn_painter(target, { signal }) {
         const painter = await open_burn_painter(target, { document, backend, signal });

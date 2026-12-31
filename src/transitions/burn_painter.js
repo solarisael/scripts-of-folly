@@ -39,7 +39,7 @@ function write(burn, frame, size) {
     burn.lobes[2 * i + 1] = Math.sin(phase);
   }
 
-  burn.dark = Number(dark(frame.paper));
+  burn.dark = Number(dark(frame.paper)) | (frame.ember === "ink" ? 2 : 0);
   burn.paper = frame.paper;
   burn.ink = frame.ink;
 }

@@ -46,6 +46,10 @@ test.each([
     adapter: adapter_of(4 * GIB, 2 * GIB),
     document: page({ navigator: { userAgent: DESKTOP_AGENT, deviceMemory: 8 } }),
   }, VRAM_TIER.DISCRETE, 256, 1024],
+  ["RX 9070 XT with Brave randomized deviceMemory=4", {
+    adapter: adapter_of(4 * GIB, 2 * GIB),
+    document: page({ navigator: { userAgent: DESKTOP_AGENT, deviceMemory: 4 } }),
+  }, VRAM_TIER.DISCRETE, 256, 1024],
   ["mid desktop", {
     adapter: adapter_of(512 * MIB),
     document: page({ navigator: { userAgent: DESKTOP_AGENT, deviceMemory: 8 } }),
@@ -56,6 +60,17 @@ test.each([
   ["phone with a client hint", {
     adapter: adapter_of(4 * GIB),
     document: page({ navigator: { userAgentData: { mobile: true }, deviceMemory: 8 } }),
+  }, VRAM_TIER.CONSTRAINED, 64, 256],
+  ["Android tablet with a desktop client hint", {
+    adapter: adapter_of(GIB),
+    document: page({ navigator: { userAgentData: { mobile: false }, userAgent: "Mozilla/5.0 (Linux; Android 15)", deviceMemory: 4 } }),
+  }, VRAM_TIER.CONSTRAINED, 64, 256],
+  ["small coarse tablet with a desktop client hint", {
+    adapter: adapter_of(GIB),
+    document: page({
+      navigator: { userAgentData: { mobile: false }, userAgent: DESKTOP_AGENT, deviceMemory: 4 },
+      screen: { width: 1366, height: 1024 }, coarse: true,
+    }),
   }, VRAM_TIER.CONSTRAINED, 64, 256],
   ["phone with a user agent", {
     adapter: adapter_of(2 * GIB),

@@ -37,9 +37,8 @@ function table_of(owner) {
 }
 
 function is_mobile(view, navigator) {
-  const hint = navigator?.userAgentData?.mobile;
-
-  if (hint !== undefined) return hint;
+  // Android tablets can request a desktop layout without being desktop GPUs.
+  if (navigator?.userAgentData?.mobile) return true;
 
   if (MOBILE_AGENT.test(navigator?.userAgent ?? "")) return true;
 

@@ -4,15 +4,15 @@ struct Burn {
   viewport: vec2f,
   origin: vec2f,
   progress: f32,
-  mode: u32, // 2 is a direct burn
+  mode: u32,
   seed: u32,
   dark: u32,
-  pixel: vec2f, // CSS pixels per sample
+  pixel: vec2f,
   ragged: f32,
   rim: f32,
   paper: vec4f,
   ink: vec4f,
-  lobes: vec4f, // cos and sin of two phases
+  lobes: vec4f,
 };
 @group(0) @binding(0) var<uniform> burn: Burn;
 
@@ -29,23 +29,23 @@ fn stain_at(point: vec2f) -> f32 {
              mix(grain(cell + vec2u(0, 1)), grain(cell + vec2u(1)), s.x), s.y);
 }
 
-fn ember(h: f32) -> vec3f {
-  let n = burn.dark != 0u;
-  let c = select(vec3f(0.14, 0.065, 0.025), vec3f(0.20, 0.06, 0.018), n);
-  let s = select(vec3f(0.68, 0.16, 0.03), vec3f(0.86, 0.24, 0.04), n);
-  let g = select(vec3f(0.98, 0.54, 0.12), vec3f(1.0, 0.68, 0.20), n);
-  let w = select(vec3f(1.0, 0.94, 0.72), vec3f(1.0, 0.97, 0.84), n);
-  let a = mix(c, s, smoothstep(0.18, 0.50, h));
-  let b = mix(a, g, smoothstep(0.48, 0.78, h));
-  return mix(b, w, smoothstep(0.76, 0.98, h));
+fn ember(heat: f32) -> vec3f {
+  let h = round(heat * 1024.0) / 1024.0;
+  let n = (burn.dark & 1u) != 0u;
+  let u = (burn.dark & 2u) != 0u;
+  let p = burn.paper.rgb;
+  let k = burn.ink.rgb;
+  let c = select(select(vec3f(0.14, 0.065, 0.025), vec3f(0.20, 0.06, 0.018), n), mix(p, k, select(0.44, 0.16, n)), u);
+  let s = select(select(vec3f(0.68, 0.16, 0.03), vec3f(0.86, 0.24, 0.04), n), mix(p, k, select(0.78, 0.54, n)), u);
+  let g = select(select(vec3f(0.98, 0.54, 0.12), vec3f(1.0, 0.68, 0.20), n), k, u);
+  let w = select(select(vec3f(1.0, 0.94, 0.72), vec3f(1.0, 0.97, 0.84), n), select(k * 0.55, mix(k, vec3f(0.98, 0.96, 0.91), 0.72), n), u);
+  return mix(mix(mix(c, s, smoothstep(0.18, 0.50, h)), g, smoothstep(0.48, 0.78, h)), w, smoothstep(0.76, 0.98, h));
 }
 
-// A complex product adds angles.
 fn turn(a: vec2f, b: vec2f) -> vec2f {
   return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
-// Keep equal to through_front in burn_soft.js.
 fn through_edge(point: vec2f, reach: f32, rim: f32) -> f32 {
   let offset = point - burn.origin;
   let far = length(offset);
@@ -60,7 +60,6 @@ fn through_edge(point: vec2f, reach: f32, rim: f32) -> f32 {
   return radius + wobble_amp * wobble - far;
 }
 
-// A band on the front. Its opaque core hides the cut of the old page.
 fn through(point: vec2f, reach: f32, rim: f32, aa: f32) -> vec4f {
   let r = max(rim, 1e-4);
   let edge = through_edge(point, reach, r);
@@ -68,7 +67,7 @@ fn through(point: vec2f, reach: f32, rim: f32, aa: f32) -> vec4f {
   let f = stain_at(point * 0.21 + vec2f(5, 17));
   let e = edge + (f - 0.5) * r * 0.22;
   let c = max(1.8 * aa, 0.44 * r);
-  let a = select(1.0 - smoothstep(c, c + r * (0.52 + 0.68 * s), -e), 1.0 - smoothstep(c, c + r * (0.34 + 0.56 * f), e), e > 0.0);
+  let a = select(1.0 - smoothstep(c, c + r * (0.625 + 0.875 * s), -e), 1.0 - smoothstep(c, c + r * (0.4375 + 0.6875 * f), e), e > 0.0);
   let d = e / (r * 0.75) + 0.45 * (s - 0.5) + 0.25 * (f - 0.5);
   let h = select(1.0 - smoothstep(0.0, 1.35, -d), 1.0 - 0.55 * smoothstep(0.0, 1.0, d), d > 0.0);
   return vec4f(ember(clamp(h + (s - 0.5) * 0.2, 0.0, 1.0)) * a, a);
@@ -98,7 +97,6 @@ fn through(point: vec2f, reach: f32, rim: f32, aa: f32) -> vec4f {
   var alpha = smoothstep(-aa, aa, edge);
   var heat = 1.0 - smoothstep(0.0, rim, edge);
   if (reveal) {
-    // The last corner gets a quarter beat to break up. Low stains go first.
     let delay = sqrt(clamp(distance / reach, 0.0, 1.0)) * 0.75;
     let front = clamp((p - delay) * 4.0, 0.0, 1.0);
     let retract = 1.0 - smoothstep(0.0, 0.58, front);
@@ -109,6 +107,5 @@ fn through(point: vec2f, reach: f32, rim: f32, aa: f32) -> vec4f {
     heat = (1.0 - retract) * smoothstep(-0.21, 0.12, dissolve);
   }
   let color = mix(burn.paper.rgb, ember(heat), smoothstep(0.0, 0.4, heat));
-  // The canvas takes premultiplied samples.
   return vec4f(color * alpha, alpha);
 }

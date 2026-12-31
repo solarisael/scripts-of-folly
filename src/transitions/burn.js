@@ -31,6 +31,7 @@ export function create_burn({
   function frame(palette) {
     return {
       paper: palette.paper, ink: palette.ink,
+      ...(palette.ember ? { ember: palette.ember } : null),
       view_width: view.innerWidth, view_height: view.innerHeight,
       mode: api.transition_mode(), progress: api.transition_progress(),
       origin_x: api.transition_origin_x(), origin_y: api.transition_origin_y(),

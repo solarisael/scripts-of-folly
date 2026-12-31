@@ -89,9 +89,16 @@ impl State {
         let at_most = |value: f64, limit: f64| value > 0.0 && value <= limit;
         let at_least = |value: f64, limit: f64| value.is_finite() && value >= limit;
 
-        self.tier = if mobile || at_most(memory_gb, 4.0) || at_most(buffer, (256 * MIB) as f64) {
+        // A discrete GPU buffer limit (>= 1 GiB) outvotes low deviceMemory (e.g. Brave
+        // randomizing navigator.deviceMemory to 4 on desktop), while mobile and small GPU
+        // buffer limits stay constrained.
+        self.tier = if mobile || at_most(buffer, (256 * MIB) as f64) {
             VRAM_TIER_CONSTRAINED
-        } else if at_least(buffer, (1024 * MIB) as f64) || at_least(memory_gb, 16.0) {
+        } else if at_least(buffer, (1024 * MIB) as f64) {
+            VRAM_TIER_DISCRETE
+        } else if at_most(memory_gb, 4.0) {
+            VRAM_TIER_CONSTRAINED
+        } else if at_least(memory_gb, 16.0) {
             VRAM_TIER_DISCRETE
         } else {
             VRAM_TIER_DESKTOP
@@ -382,9 +389,10 @@ mod tests {
             (512.0 * M, 4.1, false, DESKTOP),
             (512.0 * M, 15.9, false, DESKTOP),
             (512.0 * M, 16.0, false, DISCRETE),
-            // Constrained wins over discrete.
+            // Mobile and small GPU buffers stay constrained; a discrete GPU outvotes low deviceMemory.
             (4096.0 * M, 32.0, true, CONSTRAINED),
-            (4096.0 * M, 4.0, false, CONSTRAINED),
+            (4096.0 * M, 4.0, false, DISCRETE),
+            (1024.0 * M, 4.0, false, DISCRETE),
             (256.0 * M, 32.0, false, CONSTRAINED),
             // Unknown limits.
             (4096.0 * M, 0.0, false, DISCRETE),

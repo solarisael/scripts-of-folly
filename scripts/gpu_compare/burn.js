@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PNG } from "pngjs";
+import { measure } from "./burn_pixels.js";
 
 export const burn_html = `<!doctype html><link rel="icon" href="data:,"><canvas></canvas>
 <script type="module" src="./main.js"></script>`;
@@ -9,51 +10,7 @@ export const burn_html = `<!doctype html><link rel="icon" href="data:,"><canvas>
 const geometry = { origin_x: 203, origin_y: 141, view_width: 640, view_height: 400 };
 const count = 320 * 200;
 const dark = [23, 20, 21], light = [247, 239, 222];
-const luma = (data, i = 0) => 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-
-function transparent(data, i) {
-  return !(data[i] || data[i + 1] || data[i + 2] || data[i + 3]);
-}
-
-function matches(data, i, paper) {
-  return data[i] === paper[0] && data[i + 1] === paper[1] && data[i + 2] === paper[2];
-}
-
-function pixel_error(data, other, i) {
-  let error = 0;
-
-  for (let j = i; j < i + 4; j++) {
-    error = Math.max(error, Math.abs(data[j] - other[j]));
-  }
-
-  return error;
-}
-
-function measure(data, paper, other) {
-  const base = luma(paper), warmth = paper[0] - paper[2];
-  // The scorch darkens light paper but glows on dark paper. Both get warmer.
-  const direction = base < 0.5 * 255 ? 1 : -1;
-  let opaque = 0, clear = 0, rim = 0, solid = 0, delta = 0, different = 0;
-
-  for (let i = 0; i < data.length; i += 4) {
-    if (transparent(data, i)) clear++;
-
-    if (data[i + 3] === 255) {
-      opaque++;
-
-      if (matches(data, i, paper)) solid++;
-      if (data[i] - data[i + 2] - warmth >= 16 && direction * (luma(data, i) - base) >= 12) rim++;
-    }
-
-    if (!other) continue;
-
-    const error = pixel_error(data, other, i);
-    if (error) different++;
-    delta = Math.max(delta, error);
-  }
-
-  return { opaque, clear, solid, rim, ...(other && { delta, different }) };
-}
+const pigments = { dark: [0.84, 0.77, 0.63, 1], light: [0.12, 0.105, 0.085, 1] };
 
 function check_metric() {
   const rim = (rgb, paper) => measure(Buffer.alloc(count * 4, Buffer.from([...rgb, 255])), paper).rim;
@@ -143,7 +100,7 @@ async function sample(page, backend, directory, reference, name, frame, paper) {
   assert.deepEqual([result.width, result.height], [frame.view_width / 2, frame.view_height / 2]);
   assert.equal(data.length, total * 4);
 
-  const stats = measure(data, paper, reference.get(name));
+  const stats = measure(data, paper, reference.get(name), frame.ember === "ink" ? frame.ink : null);
   console.log(backend, name, JSON.stringify(stats));
 
   if (frame.mode === 2) {
@@ -188,6 +145,13 @@ async function sample_cases(page, backend, directory, reference) {
     }
     check_expansion(cases, `${scheme}-through`);
 
+    // Ink replaces gold. Count opaque samples near the requested pigment,
+    // not merely warm pixels (which would also accept the default ember).
+    const ink = pigments[scheme];
+    const inkName = `${scheme}-ink-through`;
+    const inkFrame = { mode: 2, progress: 0.5, ...palette, ...geometry, ink, ember: "ink" };
+    cases[inkName] = await sample(page, backend, directory, reference, inkName, inkFrame, paper);
+
     // The edge grows with the screen. The old fixed rim was 14 px: on an
     // ultrawide desktop the band is now several times that.
     const wide = { mode: 2, progress: 0.5, ...palette, origin_x: 1100, origin_y: 600, view_width: 3416, view_height: 1304 };
@@ -204,15 +168,18 @@ async function sample_cases(page, backend, directory, reference) {
 }
 
 // Counts the glowing pixels of a screenshot and reads two points of it.
-function read_shot(file, points) {
+function read_shot(file, points, ink) {
   const { data, width } = PNG.sync.read(readFileSync(file));
-  let ember = 0;
+  const rgb = ink?.slice(0, 3).map(v => Math.round(v * 255));
+  let ember = 0, pigment = 0;
 
   for (let i = 0; i < data.length; i += 4) {
     if (data[i] > 200 && data[i] - data[i + 2] > 70 && data[i + 1] > 110) ember++;
+    // Outside the fixture's text column, only the moving front can supply ink.
+    if (rgb && (i / 4) % width >= 640 && rgb.every((v, j) => Math.abs(data[i + j] - v) <= 5)) pigment++;
   }
 
-  return { ember, points: points.map(([x, y]) => [...data.subarray(4 * (y * width + x), 4 * (y * width + x) + 3)]) };
+  return { ember, pigment, points: points.map(([x, y]) => [...data.subarray(4 * (y * width + x), 4 * (y * width + x) + 3)]) };
 }
 
 function subset(actual, expected, message) {
@@ -231,15 +198,17 @@ const zone = (state, title) => state.zones.find(z => z.title === title);
 
 // A room at rest has no ember pixels, so the count of a later shot of it is
 // only the burn.
-async function check_rest(page, file) {
+async function check_rest(page, file, ink) {
   await page.screenshot({ path: file });
+  const { ember, pigment } = read_shot(file, [], ink);
 
-  assert.equal(read_shot(file, []).ember, 0, `${file}: glowing pixels before the burn`);
+  assert.equal(ember, 0, `${file}: glowing pixels before the burn`);
+  assert.equal(pigment, 0, `${file}: pigment before the burn`);
 }
 
 // Two rooms in shadow zones on the real compositor: the old room burns
 // away over the live new room, forward and on Back, with no paper between.
-async function check_through(page, backend, directory, scheme, viewport) {
+async function check_through(page, backend, directory, scheme, viewport, ink) {
   const papers = scheme === "dark" ? ["#151213", "#101a20"] : ["#f7efde", "#e3ecea"];
   const colors = ["rgb(104, 152, 214)", "rgb(96, 190, 178)"];
 
@@ -247,11 +216,11 @@ async function check_through(page, backend, directory, scheme, viewport) {
 
   // A click burns from where it landed. Back burns from the default origin.
   const origins = { forward: [0.75, 0.5], back: [0.5, 0.35] };
-  const shot = join(directory, `${backend}-through-${scheme}-${width}x${height}`);
+  const shot = join(directory, `${backend}-through-${scheme}-${width}x${height}${ink ? "-ink" : ""}`);
 
   await page.setViewport({ ...viewport, deviceScaleFactor: 1 });
 
-  const opened = await page.evaluate((name) => window.through_open(name), scheme);
+  const opened = await page.evaluate((name, pigment) => window.through_open(name, pigment), scheme, ink);
 
   assert.deepEqual(opened.zones.map(z => [z.state, z.color, z.paper, z.mark, z.inert]), [["active", colors[0], rgb(hex(papers[0])), "mounted 1", false]]);
   assert.deepEqual([opened.light_titles, opened.mains], [0, 0], "the first page is still in the light DOM");
@@ -274,16 +243,20 @@ async function check_through(page, backend, directory, scheme, viewport) {
     const points = [[Math.round(width * x), Math.round(height * y)], [262, height - 12]];
 
     await page.screenshot({ path: `${shot}-${label}.png` });
-    const picture = read_shot(`${shot}-${label}.png`, points);
+    const picture = read_shot(`${shot}-${label}.png`, points, ink);
 
     console.log(backend, scheme, label, JSON.stringify({ progress: state.progress, frames: state.frames, ...picture }));
 
     // The new room shows through the hole. The old room stands beyond the front.
     assert.deepEqual(picture.points, papers.map(hex), `${label}: wrong room at the probes`);
-    assert(picture.ember >= width, `${label}: only ${picture.ember} glowing pixels`);
+
+    if (ink) {
+      assert.equal(picture.ember, 0, `${label}: gold in the ink burn`);
+      assert(picture.pigment >= width, `${label}: only ${picture.pigment} ink pixels`);
+    } else assert(picture.ember >= width, `${label}: only ${picture.ember} glowing pixels`);
   }
 
-  await check_rest(page, `${shot}-forward-rest.png`);
+  await check_rest(page, `${shot}-forward-rest.png`, ink);
   const forward = await page.evaluate(() => window.through_go(0.3));
   await mid("forward", forward, "The Gilded Seam", "The Quiet Kiln", [papers[1], papers[0]]);
 
@@ -299,7 +272,7 @@ async function check_through(page, backend, directory, scheme, viewport) {
   assert.deepEqual([settled.phase, settled.canvas, settled.menu], [0, [], ""]);
   assert.deepEqual(settled.hooks.slice(3), ["occlude 1"]);
 
-  await check_rest(page, `${shot}-back-rest.png`);
+  await check_rest(page, `${shot}-back-rest.png`, ink);
 
   // Back: the occluded room wakes with the same nodes and burns in again.
   const back = await page.evaluate(() => window.through_back(0.3));
@@ -366,8 +339,10 @@ async function check_backend(page, origin, backend, directory, reference) {
   const cases = await sample_cases(page, backend, directory, reference);
   const through = {};
 
-  for (const [scheme, size] of [["dark", { width: 3416, height: 1305 }], ["light", { width: 1280, height: 800 }]])
+  for (const [scheme, size] of [["dark", { width: 3416, height: 1305 }], ["light", { width: 1280, height: 800 }]]) {
     through[scheme] = await check_through(page, backend, directory, scheme, size);
+    through[`${scheme}-ink`] = await check_through(page, backend, directory, scheme, size, pigments[scheme]);
+  }
 
   await page.setViewport(viewport);
   const result = await page.evaluate(() => window.finish());

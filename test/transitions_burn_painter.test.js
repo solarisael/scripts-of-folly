@@ -209,6 +209,19 @@ test("the 2D band of a direct burn grows from nothing without a jump", () => {
   expect(Math.min(...last)).toBeGreaterThan(rim);
 });
 
+test("ink ember mode derives the 2D burn palette from paper and ink", () => {
+  const { painter, calls } = fixture();
+  painter.draw({
+    ...wide, progress: 0.4, ember: "ink",
+    paper: [18 / 255, 18 / 255, 18 / 255, 1], ink: [0.84, 0.77, 0.63, 1],
+  });
+  expect(calls.filter(([name]) => name === "stroke")).toEqual([
+    ["stroke", "rgb(124,114,95)"],
+    ["stroke", "rgb(214,196,161)"],
+    ["stroke", "rgb(240,231,212)"],
+  ]);
+});
+
 test("the 2D painter draws a direct burn as a band and never as paper", () => {
   for (const [progress, strokes] of [[0, 0], [0.4, 3], [1, 0]]) {
     const { painter, points, calls } = fixture();
