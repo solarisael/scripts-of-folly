@@ -74,8 +74,8 @@ export function create_burn({
     if (!active) return;
 
     api.transition_cancel(active.token);
-    release();
-    surfaces.hide();
+    try { release(); }
+    finally { surfaces.hide(); }
   }
 
   // The engine can retire a token without a call from here: device loss,

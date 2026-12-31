@@ -92,7 +92,7 @@ impl Pacer {
         let deadline = match self.deadline {
             // The deadline is never more than one interval ahead of a clock
             // that moves forward. A clock that went back starts again.
-            Some(deadline) if deadline - now <= interval + TOLERANCE_MS => deadline,
+            Some(deadline) if deadline <= next + TOLERANCE_MS => deadline,
             _ => {
                 self.deadline = Some(next);
                 return true;

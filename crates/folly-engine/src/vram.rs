@@ -270,10 +270,15 @@ impl State {
             return 0;
         }
 
-        // A clock that went back does not hold the cooldown.
-        let cooling = self.last_pass.is_some_and(|last| now >= last && now - last < COOLDOWN_MS);
+        // A clock that went back clears stale cooldown state.
+        if self.last_pass.is_some_and(|last| now < last) { self.last_pass = None; }
 
-        if cooling && self.pressure != VRAM_PRESSURE_CRITICAL { return 0; }
+        let cooling = self.last_pass.is_some_and(|last| now - last < COOLDOWN_MS);
+
+        if cooling && self.pressure != VRAM_PRESSURE_CRITICAL {
+            self.queue.clear();
+            return 0;
+        }
 
         let count = self.queue_victims(self.used - floor, false);
 
@@ -289,7 +294,10 @@ impl State {
 
         let bytes = whole(bytes);
 
-        if self.fits(self.used, bytes) || !self.fits(0, bytes) { return 0; }
+        if self.fits(self.used, bytes) || !self.fits(0, bytes) {
+            self.queue.clear();
+            return 0;
+        }
 
         self.queue_victims(self.used + bytes - self.scaled(self.ceiling), true)
     }
@@ -832,5 +840,27 @@ mod tests {
             assert_eq!(e.vram_used(), live.iter().map(|lease| lease.bytes).sum::<f64>());
         }
         assert!(evicted > 100, "{evicted}");
+    }
+
+    #[test]
+    fn zero_returning_tick_and_reclaim_clear_stale_queue() {
+        let mut e = DocumentEngine::new();
+        e.vram_configure(512.0 * M, 0.0, 8.0, false);
+
+        let hidden = e.vram_reserve(100.0 * M, 1, 0, false, 0.0);
+        let _shown = e.vram_reserve(300.0 * M, 1, 2, true, 0.0);
+
+        assert_eq!(e.vram_tick(3000.0), 1);
+        assert_eq!(e.vram_reclaim(513.0 * M, 3001.0), 0);
+        assert_eq!(e.vram_next_evict(), 0);
+
+        assert_eq!(e.vram_tick(6000.0), 1);
+        assert_eq!(e.vram_reclaim(50.0 * M, 6001.0), 0);
+        assert_eq!(e.vram_next_evict(), 0);
+
+        assert_eq!(e.vram_tick(9000.0), 1);
+        assert_eq!(e.vram_tick(9001.0), 0);
+        assert_eq!(e.vram_next_evict(), 0);
+        assert!(e.vram_release(hidden));
     }
 }

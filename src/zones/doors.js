@@ -33,7 +33,7 @@ export function link_url(doc, anchor) {
 // shadow root, not the link inside it, and closest() stops at the root. So
 // walk the composed path. An element that matches `native` keeps the event.
 export function event_link(event, native = "[data-zone-off]") {
-  const path = event.composedPath().filter(node => node.matches);
+  const path = event.composedPath().filter(node => typeof node?.matches === "function");
   if (path.some(node => node.matches(native))) return;
 
   return path.find(node => node.matches("a[href]"));
