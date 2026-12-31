@@ -125,6 +125,7 @@ const mix_rgb = (a, b, t) => `rgb(${[0, 1, 2].map(i => Math.round(clamp(a[i] + (
 function ember_colors(frame) {
   const night = dark(frame.paper);
   if (frame.ember !== "ink") return GOLD[night];
+
   const { paper: p, ink: k } = frame;
   return night
     ? [mix_rgb(p, k, 0.54), mix_rgb(k, k, 0), mix_rgb(k, [0.98, 0.96, 0.91], 0.72)]
