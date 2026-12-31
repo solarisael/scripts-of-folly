@@ -1,51 +1,52 @@
 const sigil_pulse_slot = 11u;
 
-fn sigil_pulse_attack(phase: f32) -> f32 {
-  let rise = smoothstep(0.0, 0.12, phase);
-  let fall = 1.0 - clamp((phase - 0.12) / 0.88, 0.0, 1.0);
-  return rise * fall * fall;
-}
-
-// One expanding isoline of the blurred word. Thin strokes blur to a faint field, so the band sits low and sinks as the blur widens.
-fn sigil_pulse_ring(uv: vec2f, phase: f32, reach_px: f32) -> f32 {
-  // Water rings leave fast and slow down; an eased-in start would park the ring on the letters.
-  let travel = 1.0 - (1.0 - phase) * (1.0 - phase);
-  let radius_px = mix(0.25 * surface.z, reach_px, travel);
-  let field = soft_mask(uv, css_to_uv(vec2f(radius_px, radius_px)));
-  let threshold = mix(0.12, 0.035, travel);
-  let half_band = threshold / 6.0;
-  let band = smoothstep(threshold - half_band, threshold, field)
-    * (1.0 - smoothstep(threshold, threshold + half_band, field));
-  let fade = pow(1.0 - phase, 1.5) * smoothstep(0.0, 0.12, phase);
-  return band * fade;
-}
-
 fn sigil_pulse_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   var out = ink;
   let intensity = settings[sigil_pulse_slot].x;
   let motion = settings[sigil_pulse_slot].y;
   let speed = max(settings[sigil_pulse_slot].z, 0.001);
-  let phase = fract(time * speed / 2.4);
-  let lift = sin(phase * 3.14159265);
-  let accent = effect_color(sigil_pulse_slot);
-  // White ink vanishes on paper, so the answer only whitens on a dark page.
-  let dark_page = dark_page(base.rgb);
-  let accent_white = mix(accent, vec3f(1.0), 0.3 * dark_page);
+  let is_dark = dark_page(base.rgb);
+  let em_px = max(surface.z, 1.0);
+  let em = css_to_uv(vec2f(em_px));
 
-  let em = surface.z;
-  out.behind = over_straight(out.behind, accent, soft_mask(uv, css_to_uv(vec2f(0.3 * em, 0.3 * em))) * 0.15 * intensity);
-  out.behind = over_straight(out.behind, accent, soft_mask(uv, css_to_uv(vec2f(0.16 * em, 0.16 * em))) * 0.3 * intensity);
+  // Aspect-correct coordinates in em centered on the word
+  let rel = (uv - vec2f(0.5)) * (surface.xy / em_px);
+  let dist = length(rel);
+  let angle = select(0.0, atan2(rel.y, rel.x), dist > 1e-4);
+  let rot = time * speed * 0.35 * clamp(motion, 0.2, 1.5);
 
-  let reach_px = min((0.25 + 0.9 * clamp(motion, 0.0, 1.5)) * em, 28.0);
-  let ring_strength = 0.7 * intensity * motion;
-  let leading = sigil_pulse_ring(uv, phase, reach_px);
-  let trailing = sigil_pulse_ring(uv, fract(phase + 0.5), reach_px) * 0.5;
-  // Keep the wave out of letter gaps so body text never reads struck through.
-  let clearance = 1.0 - smoothstep(0.03, 0.15, soft_mask(uv, css_to_uv(vec2f(0.2 * em, 0.2 * em))));
-  out.behind = over_straight(out.behind, accent_white, max(leading, trailing) * clearance * ring_strength);
+  // Sacred double concentric alchemical ring + 12 radial compass ticks + rotating diamond points
+  let r_inner = 0.82;
+  let r_outer = 1.08;
+  let ring_in = 1.0 - smoothstep(0.018, 0.048, abs(dist - r_inner));
+  let ring_out = 1.0 - smoothstep(0.016, 0.042, abs(dist - r_outer));
 
-  let flash = clamp(0.5 * sigil_pulse_attack(phase) * motion, 0.0, 1.0);
-  out.core_color = mix(out.core_color, accent_white, flash);
-  out.core_alpha *= 1.0 - 0.08 * motion * (1.0 - lift);
+  let tick_band = smoothstep(r_inner - 0.03, r_inner + 0.02, dist) * (1.0 - smoothstep(r_outer - 0.02, r_outer + 0.04, dist));
+  let spoke = pow(abs(cos((angle + rot) * 6.0)), 22.0) * tick_band;
+  // Counter-rotating inscribed diamond (L1 norm)
+  let c = cos(-rot * 0.8);
+  let s = sin(-rot * 0.8);
+  let rot_rel = vec2f(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
+  let diamond_d = abs(rot_rel.x) + abs(rot_rel.y);
+  let diamond = 1.0 - smoothstep(0.02, 0.055, abs(diamond_d - 1.15));
+
+  // Expanding shockwave pulse ring sweeping outward
+  let cycle = fract(time * speed * 0.55 + 0.38);
+  let wave_r = mix(0.18, 2.35, cycle);
+  let wave_fade = smoothstep(0.0, 0.12, cycle) * (1.0 - smoothstep(0.55, 1.0, cycle));
+  let wave_d = (dist - wave_r) / 0.14;
+  let wave_ring = exp(-(wave_d * wave_d)) * wave_fade;
+
+  let geom = clamp(ring_in * 0.85 + ring_out * 0.72 + spoke * 0.9 + diamond * 0.65, 0.0, 1.0);
+  let gold = mix(vec3f(0.14, 0.28, 0.64), vec3f(0.98, 0.76, 0.30), is_dark);
+  let vermilion = mix(vec3f(0.76, 0.16, 0.14), vec3f(1.0, 0.44, 0.22), is_dark);
+
+  out.behind = over_straight(out.behind, gold, clamp(geom * mix(0.52, 0.68, is_dark) * intensity, 0.0, 1.0));
+  out.behind = over_straight(out.behind, vermilion, clamp(wave_ring * mix(0.58, 0.82, is_dark) * intensity, 0.0, 1.0));
+
+  // Subtle glyph rim ignition when the shockwave crest passes through the letters
+  let glyph_glow = soft_mask(uv, em * 0.18) * (0.25 + 0.75 * wave_ring);
+  out.behind = over_straight(out.behind, mix(gold, vermilion, 0.45), clamp(glyph_glow * 0.55 * intensity, 0.0, 1.0));
+  out.core_color = mix(out.core_color, mix(vermilion, vec3f(1.0, 0.95, 0.78), is_dark), clamp(wave_ring * 0.42 * intensity, 0.0, 1.0));
   return out;
 }

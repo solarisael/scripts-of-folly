@@ -11,7 +11,6 @@ struct Params {
 @group(0) @binding(1) var image_texture: texture_2d<f32>;
 @group(0) @binding(2) var image_sampler: sampler;
 
-// noise3 hashes integer lattice cells, so both legs get the same value.
 fn hash31(cell: vec3f) -> f32 {
   let hashed = pcg3d(bitcast<vec3u>(vec3i(cell)));
   return f32(hashed.x >> 8u) * (1.0 / 16777216.0);
@@ -42,34 +41,10 @@ fn fractal_noise3(point: vec3f) -> f32 {
   var frequency = 1.0;
   for (var octave = 0; octave < 3; octave += 1) {
     total += noise3(point * frequency) * amplitude;
-    frequency *= 2.01;
-    amplitude *= 0.6;
+    frequency *= 2.05;
+    amplitude *= 0.55;
   }
-  return total / 0.86;
-}
-
-fn rounded_aperture(uv_value: vec2f, centered: vec2f, edge_broad: f32, edge_detail: f32) -> f32 {
-  let round_distance = length(centered * vec2f(0.92, 1.08));
-  let broken_edge = 0.405 + (edge_broad - 0.5) * 0.085 + (edge_detail - 0.5) * 0.036;
-  let round_outer = 1.0 - smoothstep(broken_edge - 0.16, broken_edge + 0.12, round_distance);
-  let round_center = 1.0 - smoothstep(0.205, 0.295, round_distance);
-  let round_alpha = max(round_outer, round_center);
-  let border_distance = min(min(uv_value.x, 1.0 - uv_value.x), min(uv_value.y, 1.0 - uv_value.y));
-  return round_alpha * smoothstep(0.0, 0.052, border_distance);
-}
-
-fn bowl_aperture(uv_value: vec2f, edge_broad: f32, edge_detail: f32) -> f32 {
-  let downward = 1.0 - uv_value.y;
-  let opening = pow(smoothstep(0.015, 0.92, downward), 0.68);
-  let half_width = mix(0.235, 0.6, opening);
-  let side_distance = abs(uv_value.x - 0.5) / half_width;
-  let stained_side = 0.93 + (edge_broad - 0.5) * 0.16 + (edge_detail - 0.5) * 0.07;
-  let side_alpha = 1.0 - smoothstep(stained_side - 0.18, stained_side + 0.16, side_distance);
-  let top_alpha = 1.0 - smoothstep(0.78, 1.01, uv_value.y + (edge_broad - 0.5) * 0.035);
-  let bottom_edge = 0.045 + (edge_broad - 0.5) * 0.055 + (edge_detail - 0.5) * 0.025;
-  let bottom_alpha = smoothstep(bottom_edge - 0.12, bottom_edge + 0.11, uv_value.y);
-  let border_distance = min(min(uv_value.x, 1.0 - uv_value.x), min(uv_value.y, 1.0 - uv_value.y));
-  return side_alpha * top_alpha * bottom_alpha * smoothstep(0.0, 0.052, border_distance);
+  return total / 0.85;
 }
 
 struct VertexOutput {
@@ -86,125 +61,96 @@ struct VertexOutput {
     vec2f(0.0, 1.0), vec2f(1.0, 1.0), vec2f(0.0, 0.0),
     vec2f(0.0, 0.0), vec2f(1.0, 1.0), vec2f(1.0, 0.0)
   );
-  let position = positions[vertex_index];
-  var output: VertexOutput;
-  output.position = vec4f(position, 0.0, 1.0);
-  output.uv_value = uvs[vertex_index];
-  return output;
+  var out: VertexOutput;
+  out.position = vec4f(positions[vertex_index], 0.0, 1.0);
+  out.uv_value = uvs[vertex_index];
+  return out;
 }
+
+fn linear_to_srgb_channel(channel: f32) -> f32 {
+  let clamped = clamp(channel, 0.0, 1.0);
+  if (clamped <= 0.0031308) {
+    return clamped * 12.92;
+  }
+  return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
+}
+
 fn linear_to_srgb(color: vec3f) -> vec3f {
-  let clamped = clamp(color, vec3f(0.0), vec3f(1.0));
-  let low = clamped * 12.92;
-  let high = 1.055 * pow(clamped, vec3f(1.0 / 2.4)) - 0.055;
-  return select(low, high, clamped > vec3f(0.0031308));
+  return vec3f(
+    linear_to_srgb_channel(color.r),
+    linear_to_srgb_channel(color.g),
+    linear_to_srgb_channel(color.b)
+  );
+}
+
+// Exact signed distance (in CSS pixels, negative inside) for a sanctuary arch / inverted-bowl:
+// semicircular dome of radius R crowning above y = base_y, sitting cleanly on a flat pedestal base.
+fn arch_sdf(p: vec2f, r: f32, half_h: f32) -> f32 {
+  // Arch center is at y = half_h - r; flat base is at y = -half_h
+  let arch_y = half_h - r;
+  let d_circle = length(vec2f(p.x, p.y - arch_y)) - r;
+  let d_top = max(d_circle, -half_h - p.y);
+  let q = abs(p) - vec2f(r, half_h);
+  let d_box = length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0);
+  // Above arch_y use the circle clipped by the flat pedestal base; below arch_y use the box
+  return select(d_box, d_top, p.y > arch_y);
 }
 
 @fragment fn fs_main(input: VertexOutput) -> @location(0) vec4f {
-  let uv_value = input.uv_value;
-  let effect_uv = vec2f(uv_value.x, 1.0 - uv_value.y);
-  let canvas_aspect = params.canvas_size.x / max(params.canvas_size.y, 1.0);
-  let image_aspect = params.image_size.x / max(params.image_size.y, 1.0);
-  let canvas_is_wider = canvas_aspect > image_aspect;
-  let cover_scale = select(
-    vec2f(canvas_aspect / image_aspect, 1.0),
-    vec2f(1.0, image_aspect / canvas_aspect),
-    canvas_is_wider,
-  );
-  let image_uv = (uv_value - 0.5) * cover_scale + 0.5;
-  let source_color = textureSample(image_texture, image_sampler, image_uv);
-  let centered = vec2f((effect_uv.x - 0.5) * canvas_aspect * 0.62, effect_uv.y - 0.48);
-  let edge_broad = sin(centered.x * 12.7 + centered.y * 7.1) * 0.5 + 0.5;
-  let edge_detail = sin(centered.x * 29.3 - centered.y * 18.1 + cos(centered.y * 11.7) * 0.72) * 0.5 + 0.5;
-  let base_aperture = select(
-    rounded_aperture(effect_uv, centered, edge_broad, edge_detail),
-    bowl_aperture(effect_uv, edge_broad, edge_detail),
-    params.variant > 0.5,
-  );
-  let round_distance = length(centered * vec2f(0.92, 1.08));
-  let broken_edge = 0.405 + (edge_broad - 0.5) * 0.085 + (edge_detail - 0.5) * 0.036;
-  let downward = 1.0 - effect_uv.y;
-  let opening = pow(smoothstep(0.015, 0.92, downward), 0.68);
-  let half_width = mix(0.235, 0.6, opening);
-  let side_distance = abs(effect_uv.x - 0.5) / half_width;
-  let stained_side = 0.93 + (edge_broad - 0.5) * 0.16 + (edge_detail - 0.5) * 0.07;
-  let bottom_edge = 0.045 + (edge_broad - 0.5) * 0.055 + (edge_detail - 0.5) * 0.025;
-  let border_distance = min(min(effect_uv.x, 1.0 - effect_uv.x), min(effect_uv.y, 1.0 - effect_uv.y));
+  let effect_uv = vec2f(input.uv_value.x, 1.0 - input.uv_value.y);
+  let canvas_aspect = max(params.canvas_size.x, 1.0) / max(params.canvas_size.y, 1.0);
+  let image_aspect = max(params.image_size.x, 1.0) / max(params.image_size.y, 1.0);
 
-  let fog_space = vec2f((effect_uv.x - 0.5) * canvas_aspect, effect_uv.y - 0.5);
-  let light_offset = vec2f((effect_uv.x - 0.78) * canvas_aspect * 0.55, (effect_uv.y - 0.72) * 0.95);
-  let light_reach = 1.0 - smoothstep(0.08, 0.92, length(light_offset));
-  let phase_alignment = pow(light_reach, 2.2) * 0.72 + 0.28;
-  let height_density = 0.38 + exp(effect_uv.y * -1.15) * 0.62;
-  let bank_noise = fractal_noise3(vec3f(
-    fog_space.x * 0.85 + params.time * 0.03,
-    fog_space.y * 1.05 - params.time * 0.012,
-    params.time * 0.008,
-  ));
-  let bank_envelope = smoothstep(0.32, 0.68, bank_noise) * 0.9 + 0.1;
+  var image_uv = input.uv_value;
+  if (image_aspect > canvas_aspect) {
+    let scale = canvas_aspect / image_aspect;
+    image_uv.x = (image_uv.x - 0.5) * scale + 0.5;
+  } else {
+    let scale = image_aspect / canvas_aspect;
+    image_uv.y = (image_uv.y - 0.5) * scale + 0.5;
+  }
+  let source_color = textureSample(image_texture, image_sampler, clamp(image_uv, vec2f(0.0), vec2f(1.0)));
 
-  var ray_transmittance = 1.0;
-  var scattered_light = vec3f(0.0);
-  for (var step_index = 0; step_index < 5; step_index += 1) {
-    let depth = (f32(step_index) + 0.5) / 5.0;
-    let volume_position = vec3f(
-      fog_space.x * 1.55 + depth * 0.14 + params.time * mix(0.028, 0.052, depth),
-      fog_space.y * 1.85 - depth * 0.06 - params.time * mix(0.012, 0.024, depth),
-      depth * 1.1 + params.time * mix(0.006, 0.014, depth),
-    );
-    let broad_noise = fractal_noise3(volume_position * vec3f(1.15, 1.35, 0.72));
-    let detail_noise = fractal_noise3(volume_position * vec3f(2.65, 2.2, 1.75) + vec3f(4.1, -2.7, 1.3));
-    let billows = broad_noise * 0.78 + detail_noise * 0.22;
-    let density = smoothstep(0.4, 0.7, billows) * height_density * (sin(depth * 3.14159265) * 0.24 + 0.76) * bank_envelope * mix(0.82, 1.18, depth);
-    let light_probe = noise3((volume_position + vec3f(0.18, 0.14, -0.08)) * vec3f(1.25, 1.35, 0.8));
-    let light_visibility = exp(-(density + light_probe * 0.6) * 0.85);
-    let direct_scatter = light_visibility * light_reach * phase_alignment;
-    let multiple_scatter = min(1.0, direct_scatter + density * 0.22);
-    let slice_color = mix(vec3f(0.64, 0.62, 0.59), vec3f(1.0, 0.91, 0.75), multiple_scatter);
-    let slice_alpha = 1.0 - exp(density * -0.27);
-    scattered_light += slice_color * slice_alpha * ray_transmittance;
-    ray_transmittance *= 1.0 - slice_alpha;
+  // Exact pixel-space centered coordinates (true 1:1 aspect ratio!)
+  let size = max(params.canvas_size, vec2f(1.0));
+  let p = (effect_uv - vec2f(0.5)) * size;
+  let min_side = min(size.x, size.y);
+
+  // Mode 0: True 1:1 circular medallion aperture
+  let circle_r = min_side * 0.43;
+  let sd_round = length(p) - circle_r;
+
+  // Mode 1: Poised sanctuary arch / inverted-bowl (wide dome + clean flat pedestal)
+  let arch_half_h = min_side * 0.42;
+  let arch_r = min(size.x * 0.34, arch_half_h * 1.45);
+  let sd_bowl = arch_sdf(p, arch_r, arch_half_h);
+
+  let sd = mix(sd_round, sd_bowl, clamp(params.variant, 0.0, 1.0));
+
+  // Crisp 1.5px anti-aliased outer clip: ZERO scene pixels ever bleed outside sd > 0!
+  let outer_alpha = 1.0 - smoothstep(-0.75, 0.75, sd);
+  if (outer_alpha <= 0.001) {
+    return vec4f(0.0);
   }
 
-  let volume_alpha = 1.0 - ray_transmittance;
-  let aperture_shift = (ray_transmittance - 0.55) * 0.12;
-  let moving_round_outer = 1.0 - smoothstep(
-    broken_edge - 0.16 + aperture_shift,
-    broken_edge + 0.12 + aperture_shift,
-    round_distance,
-  );
-  let round_center = 1.0 - smoothstep(0.205, 0.295, round_distance);
-  let moving_round_alpha = max(moving_round_outer, round_center);
-  let moving_side_alpha = 1.0 - smoothstep(
-    stained_side - 0.18 + aperture_shift,
-    stained_side + 0.16 + aperture_shift,
-    side_distance,
-  );
-  let moving_top_shift = aperture_shift * 0.45;
-  let moving_top_alpha = 1.0 - smoothstep(
-    0.78 + moving_top_shift,
-    1.01 + moving_top_shift,
-    effect_uv.y + (edge_broad - 0.5) * 0.035,
-  );
-  let moving_bottom_alpha = smoothstep(
-    bottom_edge - 0.12 - moving_top_shift,
-    bottom_edge + 0.11 - moving_top_shift,
-    effect_uv.y,
-  );
-  let moving_bowl_alpha = moving_side_alpha * moving_top_alpha * moving_bottom_alpha;
-  let moving_aperture = mix(moving_round_alpha, moving_bowl_alpha, params.variant) * smoothstep(0.0, 0.052, border_distance);
-  let aperture_alpha = base_aperture;
-  let revealed_aperture = mix(aperture_alpha, moving_aperture, 0.88);
+  // Subtle living atmospheric shimmer strictly inside the aperture interior
+  let t = params.time * 0.14;
+  let veil_noise = fractal_noise3(vec3f(effect_uv * vec2f(4.0, 3.6) + vec2f(t * 0.25, -t * 0.15), t * 0.2));
+  let inner_vignette = smoothstep(-28.0, -3.0, sd);
+  let interior_rgb = source_color.rgb + source_color.rgb * (inner_vignette * (veil_noise - 0.35) * 0.18);
 
-  let round_fog_outer = 1.0 - smoothstep(broken_edge + 0.08, broken_edge + 0.21, round_distance);
-  let bowl_fog_side = 1.0 - smoothstep(stained_side + 0.06, stained_side + 0.22, side_distance);
-  let bowl_fog_top = 1.0 - smoothstep(0.94, 1.08, effect_uv.y + (edge_broad - 0.5) * 0.025);
-  let bowl_fog_bottom = smoothstep(bottom_edge - 0.14, bottom_edge + 0.045, effect_uv.y);
-  let bowl_fog_outer = bowl_fog_side * bowl_fog_top * bowl_fog_bottom;
-  let fog_region = mix(round_fog_outer, bowl_fog_outer, params.variant) * smoothstep(0.0, 0.025, border_distance);
-  let image_alpha = revealed_aperture * source_color.a;
-  let fog_opacity = volume_alpha * fog_region * (1.0 - image_alpha) * 0.88;
-  let combined_alpha = min(1.0, image_alpha + fog_opacity);
-  let fog_color = scattered_light / max(volume_alpha, 0.0001);
-  let resolved_color = (source_color.rgb * image_alpha + fog_color * fog_opacity) / max(combined_alpha, 0.0001);
-  return vec4f(linear_to_srgb(resolved_color), combined_alpha);
+  // Uniform opaque champagne-gold machined bezel ring composited cleanly OVER the clipped interior
+  // spanning sd in [-2.6, +0.75], with an ultra-subtle inner dark hairline at sd in [-3.8, -2.4]
+  let ring_mask = smoothstep(-3.0, -1.8, sd);
+  let inner_groove = smoothstep(-4.4, -3.2, sd) * (1.0 - ring_mask);
+  let p_len = length(p);
+  let p_dir = select(vec2f(0.0, 1.0), p / p_len, p_len > 1e-4);
+  let bevel_angle = dot(p_dir, vec2f(-0.6, 0.8));
+  let rim_gold = mix(vec3f(0.68, 0.56, 0.36), vec3f(0.95, 0.85, 0.62), 0.5 + 0.5 * bevel_angle);
+
+  var composed = mix(interior_rgb, interior_rgb * 0.55, inner_groove * 0.55);
+  composed = mix(composed, rim_gold, ring_mask);
+
+  let final_alpha = clamp(outer_alpha * mix(source_color.a, 1.0, ring_mask), 0.0, 1.0);
+  return vec4f(linear_to_srgb(composed), final_alpha);
 }

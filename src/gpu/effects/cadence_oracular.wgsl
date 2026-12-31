@@ -1,68 +1,43 @@
 const cadence_oracular_slot = 13u;
 const cadence_oracular_padding = 64.0;
 
-// One reading of the line: 6 s across, 1.5 s resting at the right,
-// 3.5 s carried home, 1 s pause. Every turn is eased, so nothing wraps.
-fn cadence_oracular_lamp_position(beat: f32) -> f32 {
-  let t = fract(beat / 12.0) * 12.0;
-  return smoothstep(0.0, 6.0, t) - smoothstep(7.5, 11.0, t);
-}
-
 fn cadence_oracular_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   var out = ink;
-  let knobs = settings[cadence_oracular_slot];
-  let intensity = knobs.x;
-  let motion = knobs.y;
-  let speed = max(knobs.z, 0.001);
-  let accent = effect_color(cadence_oracular_slot);
-  let em = css_to_uv(vec2f(surface.z));
+  let intensity = settings[cadence_oracular_slot].x;
+  let motion = settings[cadence_oracular_slot].y;
+  let speed = max(settings[cadence_oracular_slot].z, 0.001);
+  let is_dark = dark_page(base.rgb);
+  let em_px = max(surface.z, 1.0);
+  let em = css_to_uv(vec2f(em_px));
   let css = uv * surface.xy;
-  let phrase_width = max(surface.x - 2.0 * cadence_oracular_padding, 1.0);
-  let dark_page = dark_page(base.rgb);
+  let phrase_w = max(surface.x - 2.0 * cadence_oracular_padding, 1.0);
+  let norm_x = clamp((css.x - cadence_oracular_padding) / phrase_w, 0.0, 1.0);
 
-  // Low motion fades the beam into one even lamplight; 0.2 is nearly still.
-  let contrast = smoothstep(0.1, 1.0, motion);
-  let lamp_x = cadence_oracular_padding + cadence_oracular_lamp_position(time * speed) * phrase_width;
-  let beam_width = max(phrase_width * 0.09, surface.z * 0.9);
-  let beam_distance = (css.x - lamp_x) / beam_width;
-  let beam = exp(-0.5 * beam_distance * beam_distance) * contrast;
-  // Paper rests dimmer so an ink-dark accent never smudges the letters.
-  let rest_level = mix(0.07, 0.12, dark_page);
-  let lamp_level = rest_level + (0.45 - rest_level) * beam + 0.1 * (1.0 - contrast);
+  // Traveling harmonic oracle crest sweeping smoothly across syllables
+  let phase = fract(time * speed * 0.22 + 0.32);
+  let crest_d = (norm_x - phase) / 0.22;
+  let crest = exp(-(crest_d * crest_d));
+  let harmonic = 0.5 + 0.5 * sin(norm_x * 10.0 - time * speed * 2.2 * clamp(motion, 0.2, 1.5));
+  let resonance = clamp(0.35 + 0.65 * crest + 0.25 * harmonic, 0.0, 1.2);
 
-  // Incense rises from the letters beneath it and thins out within 1.2 em.
-  let height_above = cadence_oracular_padding - css.y;
-  let rise_limit = min(surface.z * 1.2, cadence_oracular_padding - 8.0);
-  let rising = smoothstep(-0.35 * surface.z, 0.1 * surface.z, height_above);
-  let thinning = 1.0 - smoothstep(0.0, rise_limit, height_above);
+  let oracle_gold = mix(vec3f(0.80, 0.52, 0.10), vec3f(1.0, 0.82, 0.36), is_dark);
+  let oracle_ivory = mix(vec3f(0.62, 0.36, 0.04), vec3f(1.0, 0.96, 0.82), is_dark);
 
-  if (rising * thinning > 0.0) {
-    let source_depth = (clamp(height_above, 0.0, rise_limit) + 0.45 * surface.z) / max(surface.y, 1.0);
-    let source = clamp(soft_mask(uv + vec2f(0.0, source_depth), em * 0.5) * 2.2, 0.0, 1.0);
+  // Clearly legible ascending prophetic ghost-echoes rising above the active syllables!
+  let echo1_uv = uv + vec2f(0.0, (0.20 + 0.06 * harmonic) * em.y);
+  let echo2_uv = uv + vec2f(0.0, (0.42 + 0.10 * harmonic) * em.y);
+  let echo1 = soft_mask(echo1_uv, em * 0.055);
+  let echo2 = soft_mask(echo2_uv, em * 0.12);
 
-    if (source > 0.0) {
-      let drift = time * speed * 0.12 * clamp(motion, 0.0, 1.5);
-      let smoke_point = css / max(surface.z, 1.0);
-      let sway = 0.35 * ink_simplex(vec3f(smoke_point.x * 0.6, smoke_point.y * 0.5 + drift, drift * 0.3));
-      let smoke = ink_fbm(vec3f(smoke_point.x * 1.1 + sway, (smoke_point.y + drift) * 0.45, drift * 0.4));
-      let wisps = smoothstep(-0.15, 0.55, smoke);
-      let haze_color = mix(base.rgb, accent, 0.55);
-      out.behind = over_straight(out.behind, haze_color, 0.10 * intensity * wisps * source * rising * thinning);
-    }
-  }
+  out.behind = over_straight(out.behind, oracle_gold, clamp(echo2 * (0.24 + 0.34 * crest) * intensity, 0.0, 1.0));
+  out.behind = over_straight(out.behind, oracle_ivory, clamp(echo1 * (0.34 + 0.38 * crest) * intensity, 0.0, 1.0));
 
-  // The lamp pools a little wider than the halo where it passes.
-  out.behind = over_straight(out.behind, accent, soft_mask(uv, em * 0.75) * 0.16 * beam * intensity);
+  // Vertical liturgical light shafts rising behind the active oracle syllable
+  let shaft_y = (1.0 - smoothstep(0.38, 0.86, uv.y)) * smoothstep(0.12, 0.32, uv.y);
+  let shaft_noise = 0.6 + 0.4 * ink_simplex(vec3f(norm_x * 9.0, uv.y * 2.0 - time * 0.4, 1.7));
+  let halo = soft_mask(uv, em * 0.55);
+  out.behind = over_straight(out.behind, oracle_gold, clamp((halo * 0.45 + crest * shaft_y * shaft_noise * 0.26) * intensity, 0.0, 1.0));
 
-  let halo = soft_mask(uv, em * 0.32);
-  out.behind = over_straight(out.behind, accent, halo * lamp_level * intensity);
-
-  // The inscription's weight: a stone shadow on paper, a faint glow on dark.
-  let weight = soft_mask(uv - vec2f(0.0, em.y * 0.04), em * 0.1);
-  let weight_color = mix(base.rgb * 0.45, accent, dark_page);
-  out.behind = over_straight(out.behind, weight_color, weight * mix(0.18, 0.12, dark_page));
-
-  let lamp_white = mix(accent, vec3f(1.0), 0.5);
-  out.core_color = mix(out.core_color, lamp_white, 0.2 * beam * min(intensity, 1.5));
+  out.core_color = mix(out.core_color, oracle_ivory, crest * 0.48 * clamp(intensity, 0.0, 1.2));
   return out;
 }

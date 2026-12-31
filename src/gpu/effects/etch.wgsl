@@ -1,64 +1,53 @@
 const etch_slot = 9u;
-const etch_luma = vec3f(0.21, 0.72, 0.07);
-const etch_near_black = vec3f(0.035, 0.03, 0.028);
-const etch_warm_white = vec3f(1.0, 0.93, 0.8);
 
-// CSS space grows downward, so 225 degrees points up-left, toward the light.
 fn etch_light_dir(time: f32) -> vec2f {
   let motion = settings[etch_slot].y;
   let speed = max(settings[etch_slot].z, 0.001);
-  // Stone holds still; only motion above 0.4 lets the light swing, by 10 degrees at most.
-  let drift = smoothstep(0.4, 0.6, motion) * sin(time * speed * 6.2831853 / 24.0);
-  let angle = radians(225.0 + 10.0 * drift);
+  let drift = smoothstep(0.3, 0.6, motion) * sin(time * speed * 0.32);
+  let angle = radians(225.0 + 12.0 * drift);
   return vec2f(cos(angle), sin(angle));
-}
-
-// Coverage the neighbour has and this pixel lacks: a thin band just outside the glyph edge.
-fn etch_band(uv: vec2f, offset: vec2f, center: f32) -> f32 {
-  return clamp(sample_mask(uv + offset) - center, 0.0, 1.0);
 }
 
 fn etch_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   var out = ink;
   let intensity = settings[etch_slot].x;
   let em = surface.z;
+  let is_dark = dark_page(base.rgb);
   let light_dir = etch_light_dir(time);
-  let center = ink.glyph_alpha;
-
-  // The upper-left wall faces away from the light and the lower-right wall faces into it.
-  let near_step = css_to_uv(light_dir * (0.035 * em * intensity));
-  let far_step = near_step * 2.0;
-  let dark_page = dark_page(base.rgb);
-  let band_gain = clamp(0.55 + 0.45 * intensity, 0.5, 1.5);
-  let shadow_alpha = min(0.6 * band_gain, 0.9);
-  // A light glyph swallows a dim glint, so dark pages light the lower-right wall harder.
-  let light_alpha = min(mix(0.5, 0.75, dark_page) * band_gain, 0.9);
-
-  let dust = soft_mask(uv, css_to_uv(vec2f(em * 0.16)));
-  out.behind = over_straight(out.behind, base.rgb, dust * 0.12);
-  out.behind = over_straight(out.behind, etch_near_black, etch_band(uv, -far_step, center) * shadow_alpha * 0.5);
-  out.behind = over_straight(out.behind, etch_warm_white, etch_band(uv, far_step, center) * light_alpha * 0.5);
-  out.behind = over_straight(out.behind, etch_near_black, etch_band(uv, -near_step, center) * shadow_alpha);
-  out.behind = over_straight(out.behind, etch_warm_white, etch_band(uv, near_step, center) * light_alpha);
-
-  let base_luma = dot(base.rgb, etch_luma);
-  let on_paper = mix(vec3f(base_luma), base.rgb, 0.82) * 0.86;
-  let on_dark = mix(base.rgb, vec3f(0.9, 0.95, 1.0), 0.3);
-  var stone = mix(on_paper, on_dark, dark_page);
-
   let css = uv * surface.xy;
-  let speckle = hash21(floor(css)) - 0.5;
-  let mottle = ink_simplex(vec3f(css / max(em * 0.4, 1.0), 3.7));
-  stone *= 1.0 + speckle * 0.05 + mottle * 0.015;
 
-  // The top-left lip shades the cavity floor and the far side catches light. Only the
-  // lean of the blurred mask counts, so thin body strokes barely change and stay crisp.
-  let blur = css_to_uv(vec2f(5.0));
-  let lip = soft_mask(uv + css_to_uv(light_dir * (0.05 * em)), blur);
-  let lean = soft_mask(uv, blur) - lip;
-  let floor_shade = center * clamp(lean * 3.5, -0.15, 0.5);
-  stone *= 1.0 - floor_shade * clamp(intensity, 0.2, 1.5);
+  // Finite-difference chisel bevel outside AND inside the incised stroke
+  let step1 = css_to_uv(light_dir * max(1.3, 0.055 * em * intensity));
+  let step2 = step1 * 2.1;
+  let center = ink.glyph_alpha;
+  let upper_left_cut = clamp(sample_mask(uv - step1) - center, 0.0, 1.0)
+    + 0.5 * clamp(sample_mask(uv - step2) - center, 0.0, 1.0);
+  let lower_right_lip = clamp(sample_mask(uv + step1) - center, 0.0, 1.0)
+    + 0.5 * clamp(sample_mask(uv + step2) - center, 0.0, 1.0);
 
-  out.core_color = clamp(stone, vec3f(0.0), vec3f(1.0));
+  let dark_cut = vec3f(0.01, 0.01, 0.012);
+  let bright_lip = mix(vec3f(1.0, 0.99, 0.95), vec3f(0.95, 0.84, 0.62), is_dark);
+
+  // Subtle recessed engraving plate halo
+  let plate = soft_mask(uv, css_to_uv(vec2f(em * 0.14)));
+  out.behind = over_straight(out.behind, mix(vec3f(0.76, 0.72, 0.65), vec3f(0.02, 0.025, 0.03), is_dark), plate * 0.35 * intensity);
+  // Deep incised shadow lip (top-left) and crisp gleaming chiseled edge (bottom-right)
+  out.behind = over_straight(out.behind, dark_cut, clamp(upper_left_cut * 1.15, 0.0, 0.95));
+  out.behind = over_straight(out.behind, bright_lip, clamp(lower_right_lip * mix(0.92, 0.95, is_dark), 0.0, 0.95));
+
+  // Inside the glyph: carved inner bevel gradient + crisp diagonal burin cross-hatching!
+  let h_l = soft_mask(uv - step1 * 0.9, css_to_uv(vec2f(em * 0.04)));
+  let h_r = soft_mask(uv + step1 * 0.9, css_to_uv(vec2f(em * 0.04)));
+  let slope = clamp((h_l - h_r) * 3.2, -1.0, 1.0);
+
+  let hatch1 = sin((css.x + css.y * 0.9) * 2.15 + ink_simplex(vec3f(css * 0.08, 1.3)) * 1.2);
+  let hatch2 = sin((css.x - css.y * 0.9) * 2.15);
+  let burin = smoothstep(0.15, 0.82, hatch1) * 0.7 + smoothstep(0.45, 0.95, hatch2) * 0.3;
+  let grain = (hash21(floor(css)) - 0.5) * 0.12;
+
+  let metal_dark = mix(vec3f(0.18, 0.14, 0.10), vec3f(0.36, 0.34, 0.31), is_dark);
+  let metal_bright = mix(vec3f(0.68, 0.58, 0.44), vec3f(0.98, 0.92, 0.78), is_dark);
+  var carved = mix(metal_dark, metal_bright, clamp(0.45 + slope * 0.48 + (burin - 0.4) * 0.24 + grain, 0.0, 1.0));
+  out.core_color = mix(out.core_color, carved, clamp(0.88 * intensity, 0.0, 1.0));
   return out;
 }

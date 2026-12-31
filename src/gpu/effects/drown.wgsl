@@ -1,175 +1,81 @@
 const drown_slot = 20u;
-const drown_tau = 6.28318531;
-
-struct DrownState {
-  intensity: f32,
-  motion: f32,
-  speed: f32,
-  live: f32,
-  sink: f32,
-}
-
-fn drown_state(time: f32) -> DrownState {
-  let controls = max(settings[drown_slot].xyz, vec3f(0.0, 0.0, 0.001));
-  let motion = controls.y;
-  let speed = controls.z;
-  // Still water at motion 0.2; the river is fully awake by 1.
-  let live = clamp((motion - 0.2) / 0.8, 0.0, 1.5);
-  // The sink runs from 0 at the surface to 1 at the bottom every 7 s of tempo.
-  var sink = 0.0;
-
-  if (motion > 0.4) {
-    let gate = smoothstep(0.4, 0.55, motion);
-    sink = gate * (0.5 - 0.5 * cos(time * speed * drown_tau / 7.0));
-  }
-
-  return DrownState(controls.x, motion, speed, live, sink);
-}
-
-// Canvas position from the phrase center; y runs down.
-fn drown_css(uv: vec2f) -> vec2f {
-  return (uv - vec2f(0.5)) * surface.xy;
-}
-
-fn drown_em(uv: vec2f) -> vec2f {
-  return drown_css(uv) / max(surface.z, 1.0);
-}
-
-fn drown_refract(uv: vec2f, bend: vec2f, state: DrownState) -> vec2f {
-  // Past 0.07 em the strokes of body text start to tear.
-  let held = bend * min(1.0, 0.07 / max(length(bend), 0.0001));
-  let sink = state.sink * 0.05 * min(state.motion, 1.5);
-
-  // Reading from above the pixel draws the glyph lower.
-  return uv - css_to_uv((held + vec2f(0.0, sink)) * surface.z);
-}
-
-fn drown_near(uv: vec2f) -> f32 {
-  return smoothstep(0.02, 0.25, soft_mask(uv, css_to_uv(vec2f(0.4 * surface.z))));
-}
-
-fn drown_ink(uv: vec2f, ink: Ink, state: DrownState, near: f32, fleck: f32, crest: f32) -> Ink {
-  var out = ink;
-  let intensity = state.intensity;
-  let motion = state.motion;
-  let depth = min(intensity, 1.5);
-  let dark_page = dark_page(base.rgb);
-  let sink = state.sink;
-
-  // Uncolored water follows the page ink: black on light pages, white on dark pages.
-  let accent = effect_color(drown_slot);
-  let authored = smoothstep(0.02, 0.08, distance(accent, base.rgb));
-  let river = vec3f(dark_page);
-  let water = mix(river, accent, authored);
-  // Dark pages take a little more tint to keep the submerged ink visible.
-  let steep = mix(0.3, 0.4, dark_page) * depth * (1.0 + 0.3 * sink);
-  let tinted = mix(out.core_color, water, clamp(steep, 0.0, 0.8));
-
-  // The word has a soft copy beneath the sharp one, softest at the bottom of the sink.
-  let blur_em = (0.03 * intensity + 0.01) * (1.0 + 0.35 * sink);
-  let haze = soft_mask(uv, css_to_uv(vec2f(blur_em * surface.z)));
-  let deep = mix(out.core_color, water, clamp(steep * 1.6, 0.0, 0.9));
-  out.behind = over_straight(out.behind, deep, haze * 0.6 * depth);
-
-  // Ring crests catch the light, but only within reach of the words.
-  if (near * state.live > 0.0) {
-    let glint = mix(water, mix(water, vec3f(1.0), 0.55), dark_page);
-    out.behind = over_straight(out.behind, glint, crest * near * 0.15 * state.live);
-  }
-
-  let caustic_color = mix(river, vec3f(0.86, 0.97, 1.0), authored);
-  var shimmer = 0.0;
-
-  if (ink.glyph_alpha > 0.0) {
-    shimmer = fleck * ink.glyph_alpha * mix(0.12, 0.3, dark_page) * min(intensity, 2.0) * (0.5 + 0.5 * min(motion, 1.5));
-    out.behind = over_straight(out.behind, caustic_color, shimmer);
-  }
-
-  // Light ink barely moves toward pale light, so dark pages lift it harder; paper keeps ink as ink.
-  out.core_color = mix(tinted, caustic_color, clamp(shimmer * mix(0.8, 2.0, dark_page), 0.0, 0.7));
-
-  // Deeper is fainter, but the letterform keeps at least 0.6 of its ink. On a dark page a passing
-  // caustic brings the faded ink back to full, which is what makes light ink read as lit.
-  let clarity = clamp(1.0 - 0.25 * intensity * (1.0 + 0.25 * sink), 0.6, 1.0);
-  out.core_alpha *= mix(clarity, 1.0, clamp(shimmer * dark_page * 2.5, 0.0, 1.0));
-
-  return out;
-}
-
 const drown_padding_css = 64.0;
 
-// Three drops share a 3.6 s beat, a third apart, and each lands somewhere new on the phrase.
-// A ring leaves fast and slows like water. Returns the radial push (xy, unit amplitude, em)
-// and the brightest crest under this point (z).
-fn drown_rings(em: vec2f, beat: f32) -> vec3f {
-  let reach = max((surface.xy - vec2f(2.0 * drown_padding_css)) * 0.5 / max(surface.z, 1.0), vec2f(0.3));
-  var push = vec2f(0.0);
-  var crest = 0.0;
-  for (var index = 0u; index < 3u; index = index + 1u) {
-    let lane = f32(index);
-    let cycle = beat + lane / 3.0;
-    let phase = fract(cycle);
-    let seed = lane + (floor(cycle) % 61.0) * 1.618;
-    let landing = vec2f(
-      hash21(vec2f(surface.x + seed, surface.y)),
-      hash21(vec2f(surface.y + seed, surface.x + 7.0)),
-    ) * 2.0 - 1.0;
-    let center = landing * reach * 0.8;
-    let rest = 1.0 - phase;
-    let radius = mix(0.12, 2.4, 1.0 - rest * rest);
-    let offset = em - center;
-    let distance_em = length(offset);
-    let band = (distance_em - radius) / 0.25;
-    let shape = sin(16.5 * (distance_em - radius)) * exp(-band * band);
-    let fade = pow(rest, 1.5) * smoothstep(0.0, 0.06, phase);
-    push += offset / max(distance_em, 0.001) * shape * fade;
-    crest = max(crest, smoothstep(0.7, 0.98, abs(shape)) * fade);
-  }
-  return vec3f(push, crest);
+fn drown_wave_y(uv: vec2f, time: f32) -> f32 {
+  let motion = settings[drown_slot].y;
+  let speed = max(settings[drown_slot].z, 0.001);
+  let t = time * speed * clamp(motion, 0.2, 1.5);
+  let css_x = uv.x * surface.x;
+  let ripple = sin(css_x * 0.065 + t * 2.8) * 3.2
+    + sin(css_x * 0.14 - t * 1.9) * 1.6
+    + ink_simplex(vec3f(css_x * 0.03, t * 0.6, 2.3)) * 2.4;
+  // Undulating waterline sits right across the middle (~52%) of the glyph box
+  return 0.52 + ripple / max(surface.y, 1.0);
 }
 
 fn drown_motion(uv: vec2f, time: f32) -> vec2f {
-  let state = drown_state(time);
+  let intensity = settings[drown_slot].x;
+  let motion = settings[drown_slot].y;
+  let speed = max(settings[drown_slot].z, 0.001);
+  if (intensity <= 0.0) { return uv; }
 
-  if (state.live == 0.0) { return uv; }
+  let wave_y = drown_wave_y(uv, time);
+  let sub = smoothstep(wave_y - 0.015, wave_y + 0.035, uv.y);
+  if (sub <= 0.0) { return uv; }
 
-  let em = drown_em(uv);
-  let rings = drown_rings(em, time * state.speed / 3.6).xy * 0.045 * state.live * clamp(state.intensity, 0.5, 1.5);
-  let drift = time * 0.2 * state.speed;
-  let sway = vec2f(
-    ink_fbm(vec3f(em * 0.5 + vec2f(drift, 0.0), drift * 0.5)),
-    ink_fbm(vec3f(em * 0.5 + vec2f(13.7, 5.1 - drift * 0.6), drift * 0.5 + 3.0)),
-  ) * 0.015 * state.live;
-
-  return drown_refract(uv, rings + sway, state);
+  let em = css_to_uv(vec2f(surface.z));
+  let t = time * speed * clamp(motion, 0.2, 1.5);
+  let css = uv * surface.xy;
+  let refract_x = sin(css.y * 0.28 + t * 3.4 + css.x * 0.04) * 0.095
+    + ink_simplex(vec3f(css * 0.05, t * 0.9)) * 0.055;
+  let refract_y = cos(css.x * 0.12 - t * 2.2) * 0.04;
+  return uv + vec2f(refract_x, refract_y) * em * sub * clamp(intensity, 0.5, 1.5);
 }
 
 fn drown_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
-  let state = drown_state(time);
-  let em = drown_em(uv);
-  var near = 0.0;
-  var crest = 0.0;
+  var out = ink;
+  let intensity = settings[drown_slot].x;
+  let motion = settings[drown_slot].y;
+  let speed = max(settings[drown_slot].z, 0.001);
+  let is_dark = dark_page(base.rgb);
+  let em_px = max(surface.z, 1.0);
+  let em = css_to_uv(vec2f(em_px));
+  let css = uv * surface.xy;
+  let t = time * speed * clamp(motion, 0.2, 1.5);
 
-  if (state.live > 0.0) {
-    near = drown_near(uv);
+  let wave_y = drown_wave_y(uv, time);
+  let sub = smoothstep(wave_y - 0.012, wave_y + 0.028, uv.y);
+  let men_d = (uv.y - wave_y) * max(surface.y, 1.0) / 2.2;
+  let meniscus = exp(-(men_d * men_d));
 
-    if (near * state.live > 0.0) {
-      crest = drown_rings(em, time * state.speed / 3.6).z;
-    }
-  }
+  // Deep abyssal teal-aqua water tint (unmistakably aquatic in BOTH dark and light!)
+  let deep_water = mix(vec3f(0.05, 0.34, 0.52), vec3f(0.06, 0.48, 0.64), is_dark);
+  let bright_caustic = mix(vec3f(0.18, 0.68, 0.84), vec3f(0.56, 0.96, 1.0), is_dark);
+  let foam = mix(vec3f(0.24, 0.66, 0.82), vec3f(0.84, 0.98, 1.0), is_dark);
 
-  // Caustics wander over the strokes; at motion 0.2 they hold still.
-  var fleck = 0.0;
+  // Translucent submerged depth pool strictly below the waterline around the letters
+  let pool_env = clamp(soft_mask(uv, em * 0.72) * 2.2, 0.0, 1.0) * sub;
+  let caustic_field = 1.0 - abs(ink_simplex(vec3f(css.x * 0.075 + t * 0.7, css.y * 0.095 - t * 0.45, t * 0.5)));
+  let caustics = pow(clamp(caustic_field, 0.0, 1.0), 3.2);
 
-  if (ink.glyph_alpha > 0.0) {
-    let flow = time * 0.3 * state.speed * state.live;
-    let cell = em / 0.35;
-    let light = max(
-      ink_simplex(vec3f(cell.x + flow * 0.7, cell.y - flow * 0.4, flow)),
-      ink_simplex(vec3f(cell * 1.3 + vec2f(7.1 - flow * 0.5, 2.9 + flow * 0.3), flow * 1.2 + 4.0)),
-    );
-    fleck = smoothstep(0.55, 0.85, light);
-  }
+  out.behind = over_straight(out.behind, deep_water, clamp(pool_env * mix(0.26, 0.46, is_dark) * intensity, 0.0, 1.0));
+  out.behind = over_straight(out.behind, bright_caustic, clamp(pool_env * caustics * mix(0.32, 0.58, is_dark) * intensity, 0.0, 1.0));
 
-  return drown_ink(uv, ink, state, near, fleck, crest);
+  // Tiny rising bubbles below the waterline
+  let b_cell = floor((css + vec2f(0.0, t * 18.0)) / 14.0);
+  let b_local = fract((css + vec2f(0.0, t * 18.0)) / 14.0) - vec2f(0.5);
+  let b_seed = hash21(b_cell);
+  let bubble = step(0.84, b_seed) * (1.0 - smoothstep(0.08, 0.22, length(b_local - (vec2f(b_seed, fract(b_seed * 17.3)) - 0.5) * 0.4)));
+  out.behind = over_straight(out.behind, foam, clamp(bubble * pool_env * 0.78 * intensity, 0.0, 1.0));
+
+  // Glistening meniscus line where the water surface meets the word
+  let near_word = clamp(soft_mask(uv, em * 0.45) * 2.6, 0.0, 1.0);
+  out.behind = over_straight(out.behind, foam, clamp(meniscus * near_word * mix(0.68, 0.85, is_dark) * intensity, 0.0, 1.0));
+
+  // Submerged lower letter halves take deep aquatic tint + dancing caustic highlights
+  let submerged_ink = mix(deep_water, bright_caustic, caustics * 0.72 + meniscus * 0.5);
+  out.core_color = mix(out.core_color, submerged_ink, sub * mix(0.76, 0.82, is_dark) * clamp(intensity, 0.0, 1.2));
+  out.core_color = mix(out.core_color, foam, meniscus * ink.glyph_alpha * 0.75);
+  out.core_alpha *= mix(1.0, 0.86, sub * 0.5);
+  return out;
 }

@@ -236,10 +236,25 @@ fn gleam(normal: vec3f, toward: vec3f, tightness: f32) -> f32 {
   return pow(max(dot(normal, between), 0.0), tightness);
 }
 
+// Domain-warped ridged multifractal veins for authentic honed mineral marble
+fn ridged_veins(point: vec2f, slide: vec2f) -> vec2f {
+  // Asymmetric sweeping linear marble fractures (never closed topographic ovals!)
+  let q = point + slide;
+  let diag = q.x * 0.0052 + q.y * 0.0115;
+  let cross_d = q.x * 0.0024 - q.y * 0.0038;
+  let w1 = simplex3d(vec3f(q * 0.0065, 1.7)) * 0.85
+    + simplex3d(vec3f(q * 0.019, 4.1)) * 0.24;
+  let w2 = simplex3d(vec3f(q * 0.011 + vec2f(8.2, 3.1), 6.3)) * 0.65;
+  let f1 = abs(sin((diag + w1) * 1.45));
+  let f2 = abs(sin((cross_d * 2.4 + w2) * 1.85));
+  let primary = pow(clamp(1.0 - f1, 0.0, 1.0), 18.0);
+  let branch = pow(clamp(1.0 - f2, 0.0, 1.0), 26.0) * 0.65;
+  let ore_crack = pow(clamp(1.0 - f1, 0.0, 1.0), 24.0);
+  return vec2f(clamp(primary * 0.78 + branch, 0.0, 1.0), ore_crack);
+}
+
 @fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
   let size = win.resolution / win.pixel_ratio;
-  // Interpolated UVs can straddle a grain cell at the same pixel on the
-  // two backends. Evaluate the stone at the physical texel center.
   let point = (floor(uv * win.resolution) + 0.5) / win.pixel_ratio;
   var slab: Slab;
   slab.center = size * 0.5;
@@ -252,86 +267,111 @@ fn gleam(normal: vec3f, toward: vec3f, tightness: f32) -> f32 {
     if (bloom <= 0.0) { return plain; }
   }
 
+  let is_dark = clamp(win.scheme, 0.0, 1.0);
   let broken = wound(point, slab);
   let distance = slab_distance(point, slab, broken);
   let inside = 1.0 - smoothstep(-0.6, 0.6, distance);
 
-  // The slab is a thing in the room: it stands on the page and shades it.
-  let under = point - vec2f(3.0, 9.0);
+  // Contoured SDF drop shadow following the exact chipped slab silhouette
+  let under = point - vec2f(4.0, 10.0);
   let below = slab_distance(under, slab, wound(under, slab));
   let margin = min(min(point.x, size.x - point.x), min(point.y, size.y - point.y));
-  let shade = (1.0 - smoothstep(-9.0, 8.0, below))
-    * mix(0.34, 0.62, win.scheme)
+  let shade = (1.0 - smoothstep(-8.0, 11.0, below))
+    * mix(0.36, 0.68, is_dark)
     * smoothstep(0.0, 12.0, margin);
 
   if (inside <= 0.0) {
     return mix(plain, vec4f(0.0, 0.0, 0.0, shade), bloom);
   }
 
+  // Combine interior carved height slope with SDF-derived chamfer bevel normal along chipped borders!
   let step_px = 0.8;
   let here = surface_height(point, slab);
-  let slope = vec2f(
+  var slope = vec2f(
     surface_height(point + vec2f(step_px, 0.0), slab) - here,
     surface_height(point + vec2f(0.0, step_px), slab) - here
   ) / step_px;
+
+  let bevel_zone = 1.0 - smoothstep(0.0, 6.5, -distance);
+  if (bevel_zone > 0.0) {
+    let dx = slab_distance(point + vec2f(1.0, 0.0), slab, wound(point + vec2f(1.0, 0.0), slab)) - distance;
+    let dy = slab_distance(point + vec2f(0.0, 1.0), slab, wound(point + vec2f(0.0, 1.0), slab)) - distance;
+    slope += vec2f(dx, dy) * bevel_zone * 1.15;
+  }
   let normal = normalize(vec3f(-slope, 1.0));
 
-  // The last frame can land a display period past the end of the bloom.
-  // Settle the sun at the same angle regardless of the display clock.
   let drift = (bloom - 1.0) * win.motion * 0.035 + win.seed * 6.0;
   let morning = normalize(vec3f(-0.62 + sin(drift) * 0.22, -0.7, 0.62));
   let to_pointer = vec3f(win.light.xy - point, 64.0);
   let reach = length(to_pointer);
   let near = to_pointer / reach;
-  let falloff = win.light.z / (1.0 + pow(reach / 150.0, 2.0));
+  let reach_n = reach / 150.0;
+  let falloff = win.light.z / (1.0 + reach_n * reach_n);
 
-  // The veins are inside the stone. The deep ones slide a little against the
-  // surface when the light moves, and they are softer.
   let slide = vec2f(sin(drift) * 2.0, 0.0)
     + win.light.z * (win.light.xy / size - vec2f(0.5)) * vec2f(9.0, 6.0);
   let top = marble(point);
-  let deep = (marble(point + slide + vec2f(2.5, 1.0)) + marble(point + slide - vec2f(2.5, 1.0))) * 0.5;
-  // The mason wrote on the clearest part of the bed, so the vein is faint there.
-  let from_words = max(abs(point - words_center(slab)) - (slab.half_size - (win.broken.wx + win.broken.yz) * 0.5 - vec2f(30.0, 40.0)), vec2f(0.0));
-  let written = 1.0 - smoothstep(0.0, 26.0, length(from_words));
-  let vein = clamp(max(top.r, deep.r * 0.72), 0.0, 1.0) * (1.0 - written * 0.5);
-  let ore = clamp(max(top.g * 0.8, deep.g), 0.0, 1.0);
+  let ridged = ridged_veins(point, slide);
+  let from_words = max(abs(point - words_center(slab)) - (slab.half_size * vec2f(0.68, 0.42)), vec2f(0.0));
+  let written = 1.0 - smoothstep(0.0, 44.0, length(from_words));
+  let calm = 1.0 - written * mix(0.65, 0.88, is_dark);
+  let vein = clamp(max(ridged.x, top.r * 0.16), 0.0, 1.0) * calm;
+  let ore = clamp(ridged.y, 0.0, 1.0) * calm;
 
   let cut = groove(point);
   let lost = worn_away(point, slab);
-  var rock = mix(vec3f(0.8, 0.785, 0.75), vec3f(0.13, 0.138, 0.152), smoothstep(0.02, 0.8, vein));
-  rock = mix(rock, rock * vec3f(1.02, 0.8, 0.5), ore * 0.62) * (1.0 - lost * 0.16);
+  let micro_grain = (hash2(floor(point * 1.5)).x - 0.5) * 0.035;
 
-  // Light enters marble and comes back soft, so no slope goes quite dark.
+  // Light mode: honed warm Carrara/Travertine marble with cool mineral & soft gold veins
+  // Dark mode: honed Nero Marquina dark obsidian-slate marble with silver cracks & warm gold kintsugi veins!
+  let carrara_base = vec3f(0.84, 0.815, 0.77) + vec3f(micro_grain);
+  let carrara_vein = vec3f(0.24, 0.26, 0.30);
+  let carrara = mix(carrara_base, carrara_vein, vein * 0.65);
+
+  let nero_base = vec3f(0.032, 0.036, 0.048) + vec3f(micro_grain * 0.25);
+  let nero_silver = vec3f(0.18, 0.21, 0.26);
+  let nero_gold = vec3f(0.58, 0.38, 0.12);
+  var nero = mix(nero_base, nero_silver, vein * 0.58);
+  nero = mix(nero, nero_gold, ore * 0.78);
+
+  var rock = mix(carrara, nero, is_dark);
+  rock = mix(rock, rock * vec3f(1.04, 0.84, 0.54), ore * 0.45 * (1.0 - is_dark)) * (1.0 - lost * 0.14);
+
   let sun = max(dot(normal, morning) * 0.72 + 0.28, 0.0);
   let hand = max(dot(normal, near) * 0.7 + 0.3, 0.0) * falloff;
   let slant = dot(point - slab.center, vec2f(-0.62, -0.78)) / length(slab.half_size);
-  let fall = mix(0.62, 1.0, smoothstep(-0.8, 0.7, slant));
-  let ambient = mix(0.4, 0.16, win.scheme);
-  let day = mix(0.95, 0.74, win.scheme);
+  let fall = mix(0.68, 1.0, smoothstep(-0.8, 0.7, slant));
+  // Warm candlelight grazing gradient on dark stone
+  let candle_grad = mix(1.0, 0.72 + 0.48 * (1.0 - smoothstep(0.1, 0.9, uv.x * 0.55 + uv.y * 0.45)), is_dark);
+  let ambient = mix(0.42, 0.55, is_dark);
+  let day = mix(0.92, 0.85, is_dark);
 
-  // The cut is dark with age, which keeps the words readable in flat light.
-  let depth = smoothstep(0.12, 0.55, cut);
-  // Fresh marble is sugar: pale, dry and full of grain. Age left dust in it.
+  // Carved inscription: dark aged ink-bronze on light Carrara; luminous gilded warm-ivory leaf in dark Nero Marquina!
+  let depth = smoothstep(0.10, 0.52, cut);
   let raw = smoothstep(0.2, 1.4, broken);
   let sugar = hash2(floor(point * 1.6) + vec2f(400.0)).x - 0.5;
-  rock = mix(rock, mix(rock, vec3f(0.7, 0.68, 0.64), 0.5) * (0.9 + sugar * 0.13), raw);
-  let leaf = smoothstep(0.05, 0.5, simplex3d(vec3f(point / vec2f(21.0, 13.0), 2.0))
-    + simplex3d(vec3f(point / 4.0, 4.0)) * 0.35);
-  let soil = mix(vec3f(0.02, 0.017, 0.014), vec3f(0.085, 0.052, 0.016), leaf);
-  rock = mix(rock, soil, depth * 0.97);
+  let raw_col = mix(vec3f(0.72, 0.69, 0.65), vec3f(0.09, 0.10, 0.12), is_dark);
+  rock = mix(rock, mix(rock, raw_col, 0.5) * (0.9 + sugar * 0.14), raw);
 
-  var lit = rock * (ambient + sun * day * fall * sunlight);
+  let leaf = smoothstep(0.05, 0.55, simplex3d(vec3f(point / vec2f(21.0, 13.0), 2.0))
+    + simplex3d(vec3f(point / 4.0, 4.0)) * 0.35);
+  let cut_light = mix(vec3f(0.025, 0.022, 0.018), vec3f(0.09, 0.055, 0.018), leaf);
+  let cut_dark = mix(vec3f(0.84, 0.78, 0.66), vec3f(1.0, 0.86, 0.52), leaf);
+  let cut_col = mix(cut_light, cut_dark, is_dark);
+  rock = mix(rock, cut_col, depth * 0.96);
+
+  var lit = rock * (ambient + sun * day * fall * sunlight * candle_grad);
   lit += rock * hand * 0.7 * win.intensity * sunlight;
 
-  // Honed stone gives a soft bloom and never a hard spot. A break gives none.
+  // Honed chamfer specular highlight along slab bevels
   let face = (1.0 - depth) * (1.0 - raw);
-  lit += sunlight * gleam(normal, morning, 9.0) * 0.03 * face;
-  lit += sunlight * gleam(normal, near, 12.0) * 0.035 * face * falloff * win.intensity;
+  lit += sunlight * gleam(normal, morning, 12.0) * mix(0.04, 0.12, is_dark) * (face + bevel_zone * 0.9);
+  lit += sunlight * gleam(normal, near, 12.0) * 0.05 * face * falloff * win.intensity;
 
-  // Gold answers the light and nothing else.
-  let gold = vec3f(1.0, 0.66, 0.22) * leaf * depth * win.age.y;
-  lit += gold * (gleam(normal, morning, 10.0) * 0.16 + gleam(normal, near, 8.0) * falloff * 0.5 * win.intensity);
+  let gold = vec3f(1.0, 0.72, 0.28) * (leaf * depth * win.age.y + ore * is_dark * 0.28);
+  lit += gold * (gleam(normal, morning, 10.0) * 0.22 + gleam(normal, near, 8.0) * falloff * 0.5 * win.intensity);
+  // Subtle emissive candlelight readability boost for dark carved gold lettering
+  lit += cut_dark * depth * is_dark * 0.24;
 
   let shown = pow(clamp(lit, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
   let alpha = inside + shade * (1.0 - inside);

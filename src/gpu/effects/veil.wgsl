@@ -5,54 +5,34 @@ fn veil_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let intensity = settings[veil_slot].x;
   let motion = settings[veil_slot].y;
   let speed = max(settings[veil_slot].z, 0.001);
-  let accent = effect_color(veil_slot);
-  let unit = css_to_uv(vec2f(surface.z, surface.z));
-  let em = (uv - vec2f(0.5)) * surface.xy / max(surface.z, 1.0);
-  let frost = clamp(intensity, 0.0, 1.6);
-  let reach = clamp(sqrt(max(intensity, 0.0)), 0.5, 2.0);
-  let dark_page = dark_page(base.rgb);
+  let is_dark = dark_page(base.rgb);
+  let em_px = max(surface.z, 1.0);
+  let em = css_to_uv(vec2f(em_px));
+  let place = (uv * surface.xy) / em_px;
+  let drift = time * speed * 0.35 * clamp(motion, 0.25, 1.5);
 
-  // Paper frosts toward an accent-kissed white; dark pages toward a cool one.
-  let tint = accent / max(max(accent.r, max(accent.g, accent.b)), 0.05);
-  let veil_white = mix(mix(vec3f(1.0), tint, 0.3), mix(vec3f(0.84, 0.9, 1.0), tint, 0.22), dark_page);
+  // Flowing diagonal/vertical silk drapery folds billowing smoothly across the letters
+  let billow = ink_fbm(vec3f(place.x * 0.75 - drift * 0.5, place.y * 0.55 + drift * 0.2, drift * 0.22));
+  let fold_wave = sin(place.x * 3.8 + place.y * 1.4 + billow * 3.6 - drift * 1.3);
+  let ridge = pow(max(0.5 + 0.5 * fold_wave, 0.0), 2.6);
+  let trough = 1.0 - ridge;
 
-  // Wide, low-y-frequency curtain; motion 0.2 flattens it to an even frost.
-  let drift = time * speed * 0.08;
-  let sway = clamp((motion - 0.2) / 0.8, 0.0, 1.5);
-  var thickness = 0.5;
+  // Gently refract glyph sampling along the silk fold slope
+  let refract_uv = uv + vec2f(fold_wave * 0.032, billow * 0.025) * em * clamp(intensity, 0.0, 1.2);
+  let veiled_soft = soft_mask(refract_uv, em * (0.06 + 0.08 * ridge));
 
-  if (sway > 0.0) {
-    let curtain = ink_fbm(vec3f(em.x * 0.35 - drift * 0.6, em.y * 1.1 - drift, drift * 0.7));
-    thickness = clamp(0.5 + (0.5 - smoothstep(-0.32, 0.32, curtain)) * sway, 0.0, 1.0);
-  }
+  // Soft bounding envelope so the silk curtain hugs the phrase gracefully
+  let envelope = clamp(soft_mask(uv, em * 0.85) * 2.4, 0.0, 1.0);
+  let silk_dark = mix(vec3f(0.58, 0.64, 0.78), vec3f(0.92, 0.96, 1.0), ridge);
+  let silk_light = mix(vec3f(0.16, 0.22, 0.34), vec3f(0.46, 0.52, 0.66), ridge);
+  let silk_col = mix(silk_light, silk_dark, is_dark);
 
-  // Washing dark ink toward paper costs contrast faster, so paper frosts lighter.
-  let wash_range = mix(vec2f(0.12, 0.4), vec2f(0.15, 0.55), dark_page);
-  let wash = clamp(frost * mix(wash_range.x, wash_range.y, thickness), 0.0, mix(0.42, 0.8, dark_page));
-  let washed = mix(out.core_color, veil_white, wash);
+  // Behind: luminous gossamer curtain folds catching moonlight
+  out.behind = over_straight(out.behind, silk_col, envelope * (0.16 + 0.46 * ridge) * intensity);
+  out.behind = over_straight(out.behind, mix(base.rgb, silk_col, 0.5), veiled_soft * (0.28 + 0.35 * ridge) * intensity);
 
-  let pool = clamp(soft_mask(uv, unit * (0.7 * reach)) * 2.2, 0.0, 1.0);
-  let bloom = mix(mix(accent, tint, 0.5), mix(veil_white, tint, 0.6), dark_page);
-  out.behind = over_straight(out.behind, bloom, pool * 0.12 * min(frost, 1.2));
-
-  // Light on glass: a soft diagonal band crossing the phrase every ~11 s.
-  let half_width = surface.x / max(surface.z, 1.0) * 0.5 + 3.0;
-  let sweep = fract(time * speed / 11.0);
-  let band_center = mix(-half_width, half_width, sweep);
-  let band = 1.0 - smoothstep(0.0, 1.6, abs(em.x + em.y * 0.6 - band_center));
-  let sheen = band * band;
-  let sheen_color = mix(vec3f(1.0), tint, 0.5);
-  out.behind = over_straight(out.behind, sheen_color, sheen * smoothstep(0.02, 0.4, pool) * 0.12 * frost);
-
-  let milk_radius = unit * (mix(0.045, 0.12, thickness) * min(reach, 1.2));
-  let milk = soft_mask(uv, milk_radius) * mix(0.35, 0.72, thickness) * min(frost, 1.0) * mix(0.8, 1.0, dark_page);
-  out.behind = over_straight(out.behind, washed, milk);
-
-  // Sheen lifts light ink toward white, but only tints dark ink on paper.
-  let sheen_lift = mix(tint * 0.5, sheen_color, dark_page);
-  out.core_color = min(mix(washed, sheen_lift, sheen * 0.16 * min(frost, 1.0)), vec3f(1.0));
-  let clarity_floor = mix(0.72, 0.6, dark_page);
-  let clarity = 1.0 - frost * mix(0.05, 0.34, thickness);
-  out.core_alpha *= clamp(clarity, clarity_floor, 1.0);
+  // Foreground: peer through the translucent silk fold crests!
+  out.core_color = mix(out.core_color, silk_col, (0.18 + 0.44 * ridge) * clamp(intensity, 0.0, 1.2));
+  out.core_alpha *= clamp(mix(0.88, 0.54, ridge * clamp(intensity, 0.0, 1.2)), 0.45, 1.0);
   return out;
 }

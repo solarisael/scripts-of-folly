@@ -1,54 +1,49 @@
 folly-terminal {
-  --folly_terminal_halo_radius: 3rem;
+  --folly_terminal_margin: 18px;
   --folly_terminal_scheme: 0;
-
-  position: relative;
-  isolation: isolate;
   display: block;
-  min-width: 0;
-  margin-block: clamp(2rem, 6vw, 4rem);
+  position: relative;
+  overflow: visible;
 }
 
 folly-terminal > .folly-terminal-canvas {
-  position: absolute;
-  z-index: 0;
-  inset-block: -4rem;
-  inset-inline: -4rem;
   display: block;
-  width: calc(100% + 8rem);
-  height: calc(100% + 8rem);
-  pointer-events: none;
   visibility: hidden;
+  position: absolute;
+  inset: calc(var(--folly_terminal_margin) * -1);
+  width: calc(100% + (var(--folly_terminal_margin) * 2));
+  height: calc(100% + (var(--folly_terminal_margin) * 2));
+  pointer-events: none;
+  z-index: 0;
+}
+
+folly-terminal > .sol__block_fx_terminal {
+  position: relative;
+  z-index: 1;
 }
 
 folly-terminal[data-folly-terminal-renderer="vgpu"] > .folly-terminal-canvas {
   visibility: visible;
 }
 
-folly-terminal > .sol__block_fx_terminal {
-  position: relative;
-  z-index: 1;
-  min-width: 0;
-  margin: 0;
+folly-terminal[data-folly-terminal-renderer="vgpu"] > .sol__block_fx_terminal {
+  border-color: transparent !important;
 }
 
 folly-terminal[data-folly-terminal-renderer="vgpu"] > .sol__block_fx_terminal,
-folly-terminal[data-folly-terminal-renderer="vgpu"]
-  > .sol__block_fx_terminal
-  * {
-  animation: none !important;
+folly-terminal[data-folly-terminal-renderer="vgpu"] > .sol__block_fx_terminal * {
   background: transparent !important;
-  background-image: none !important;
   box-shadow: none !important;
-  filter: none !important;
-  text-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
-folly-terminal[data-folly-terminal-renderer="vgpu"]
-  > .sol__block_fx_terminal::before,
-folly-terminal[data-folly-terminal-renderer="vgpu"]
-  > .sol__block_fx_terminal::after {
+folly-terminal[data-folly-terminal-renderer="vgpu"] > .sol__block_fx_terminal::before,
+folly-terminal[data-folly-terminal-renderer="vgpu"] > .sol__block_fx_terminal::after,
+folly-terminal[data-folly-terminal-renderer="vgpu"] > .sol__block_fx_terminal *::before,
+folly-terminal[data-folly-terminal-renderer="vgpu"] > .sol__block_fx_terminal *::after {
   content: none !important;
+  display: none !important;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -57,15 +52,22 @@ folly-terminal[data-folly-terminal-renderer="vgpu"]
   }
 }
 
-@media (max-width: 768px) {
-  folly-terminal {
-    margin-block: 2.5rem;
-  }
+:root[data-site-scheme="dark"] folly-terminal,
+:root[data-theme="dark"] folly-terminal,
+[data-site-scheme="dark"] folly-terminal,
+[data-theme="dark"] folly-terminal {
+  --folly_terminal_scheme: 1;
+}
 
+:root[data-site-scheme="light"] folly-terminal,
+:root[data-theme="light"] folly-terminal,
+[data-site-scheme="light"] folly-terminal,
+[data-theme="light"] folly-terminal {
+  --folly_terminal_scheme: 0;
+}
+
+@media (forced-colors: active) {
   folly-terminal > .folly-terminal-canvas {
-    inset-block: -3rem;
-    inset-inline: -2rem;
-    width: calc(100% + 4rem);
-    height: calc(100% + 6rem);
+    display: none !important;
   }
 }

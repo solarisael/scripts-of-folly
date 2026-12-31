@@ -21,21 +21,23 @@ fn grain(cell: vec2u) -> f32 {
 }
 
 fn stain_at(point: vec2f) -> f32 {
-  let cell = vec2u(floor(point));
-  let t = fract(point);
+  let p = floor(point);
+  let cell = vec2u(p);
+  let t = point - p;
   let s = t * t * (3.0 - 2.0 * t);
   return mix(mix(grain(cell), grain(cell + vec2u(1, 0)), s.x),
              mix(grain(cell + vec2u(0, 1)), grain(cell + vec2u(1)), s.x), s.y);
 }
 
-// Soot at 0, gold, then a hot line at 1. Never dark on dark paper.
-fn ember(heat: f32) -> vec3f {
-  let night = burn.dark != 0u;
-  let soot = select(mix(vec3f(0.2, 0.1, 0.05), burn.ink.rgb, 0.12), vec3f(0.42, 0.11, 0.03), night);
-  let gold = select(vec3f(0.72, 0.42, 0.15), vec3f(0.93, 0.71, 0.3), night);
-  let hot = select(vec3f(0.96, 0.74, 0.38), vec3f(1.0, 0.94, 0.74), night);
-  let warm = mix(soot, gold, smoothstep(0.35, 0.78, heat));
-  return mix(warm, hot, smoothstep(0.8, 1.0, heat));
+fn ember(h: f32) -> vec3f {
+  let n = burn.dark != 0u;
+  let c = select(vec3f(0.14, 0.065, 0.025), vec3f(0.20, 0.06, 0.018), n);
+  let s = select(vec3f(0.68, 0.16, 0.03), vec3f(0.86, 0.24, 0.04), n);
+  let g = select(vec3f(0.98, 0.54, 0.12), vec3f(1.0, 0.68, 0.20), n);
+  let w = select(vec3f(1.0, 0.94, 0.72), vec3f(1.0, 0.97, 0.84), n);
+  let a = mix(c, s, smoothstep(0.18, 0.50, h));
+  let b = mix(a, g, smoothstep(0.48, 0.78, h));
+  return mix(b, w, smoothstep(0.76, 0.98, h));
 }
 
 // A complex product adds angles.
@@ -60,16 +62,16 @@ fn through_edge(point: vec2f, reach: f32, rim: f32) -> f32 {
 
 // A band on the front. Its opaque core hides the cut of the old page.
 fn through(point: vec2f, reach: f32, rim: f32, aa: f32) -> vec4f {
-  let edge = through_edge(point, reach, rim);
-  let stain = stain_at(point * 0.045 + vec2f(9, 3));
-  let fine = stain_at(point * 0.21 + vec2f(5, 17));
-  let core = max(2.0 * aa, 0.55 * rim);
-  let scorch = 1.0 - smoothstep(core, core + rim * (1.0 + 1.4 * stain), -edge);
-  let flake = 1.0 - smoothstep(core, core + rim * (0.4 + fine), edge);
-  let alpha = select(scorch, flake, edge > 0.0);
-  let depth = edge / rim + 0.7 * (stain - 0.5) + 0.3 * (fine - 0.5);
-  let heat = select(1.0 - smoothstep(0.0, 1.6, -depth), 1.0 - 0.5 * smoothstep(0.0, 1.2, depth), depth > 0.0);
-  return vec4f(ember(heat) * alpha, alpha);
+  let r = max(rim, 1e-4);
+  let edge = through_edge(point, reach, r);
+  let s = stain_at(point * 0.045 + vec2f(9, 3));
+  let f = stain_at(point * 0.21 + vec2f(5, 17));
+  let e = edge + (f - 0.5) * r * 0.22;
+  let c = max(1.8 * aa, 0.44 * r);
+  let a = select(1.0 - smoothstep(c, c + r * (0.52 + 0.68 * s), -e), 1.0 - smoothstep(c, c + r * (0.34 + 0.56 * f), e), e > 0.0);
+  let d = e / (r * 0.75) + 0.45 * (s - 0.5) + 0.25 * (f - 0.5);
+  let h = select(1.0 - smoothstep(0.0, 1.35, -d), 1.0 - 0.55 * smoothstep(0.0, 1.0, d), d > 0.0);
+  return vec4f(ember(clamp(h + (s - 0.5) * 0.2, 0.0, 1.0)) * a, a);
 }
 
 @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {

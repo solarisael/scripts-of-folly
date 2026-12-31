@@ -96,14 +96,14 @@
   background:
     linear-gradient(
       140deg,
-      color-mix(in oklch, currentColor 8%, transparent),
+      color-mix(in oklch, currentColor 6%, transparent),
       color-mix(
         in oklch,
-        var(--site_style_accent, currentColor) 10%,
+        var(--site_style_accent, currentColor) 8%,
         transparent
       )
     ),
-    color-mix(in oklch, black 62%, transparent);
+    color-mix(in oklch, #f7f1e3 92%, var(--site_style_accent, #c49a3c) 8%);
 }
 
 .sol__block_fx_stat_screen ul,
@@ -121,7 +121,7 @@
       transparent
     );
   border-radius: 0.5rem;
-  background: color-mix(in oklch, black 44%, transparent);
+  background: color-mix(in oklch, currentColor 8%, transparent);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
 }
@@ -139,12 +139,12 @@
       color-mix(
         in oklch,
         var(--site_style_accent, currentColor)
-          calc(16% + (14% * var(--block_fx_glow_strength))),
+          calc(14% + (12% * var(--block_fx_glow_strength))),
         transparent
       ),
       transparent
     ),
-    color-mix(in oklch, black 62%, transparent);
+    color-mix(in oklch, #f7f1e3 94%, var(--site_style_accent, #c49a3c) 6%);
 }
 
 .sol__block_fx_game_screen > :where(h1, h2, h3, h4, h5, h6, p:first-of-type) {
@@ -203,12 +203,137 @@
       color-mix(
         in oklch,
         var(--site_style_accent, currentColor)
+          calc(12% + (8% * var(--block_fx_glow_strength))),
+        transparent
+      ),
+      transparent
+    ),
+    #f7f1e3;
+}
+
+@media (prefers-color-scheme: dark) {
+  .sol__block_fx_stat_screen {
+    background:
+      linear-gradient(
+        140deg,
+        color-mix(in oklch, currentColor 8%, transparent),
+        color-mix(in oklch, var(--site_style_accent, currentColor) 10%, transparent)
+      ),
+      color-mix(in oklch, #0b0d14 92%, var(--site_style_accent, #f5b041) 8%);
+  }
+
+  .sol__block_fx_game_screen {
+    background:
+      radial-gradient(
+        140% 100% at 100% 0,
+        color-mix(in oklch, var(--site_style_accent, currentColor) calc(16% + (14% * var(--block_fx_glow_strength))), transparent),
+        transparent
+      ),
+      color-mix(in oklch, #0b0d14 92%, var(--site_style_accent, #f5b041) 8%);
+  }
+
+  .sol__block_fx_skill_popup {
+    background:
+      radial-gradient(
+        140% 100% at 50% 0,
+        color-mix(
+          in oklch,
+          var(--site_style_accent, currentColor)
+            calc(22% + (14% * var(--block_fx_glow_strength))),
+          transparent
+        ),
+        transparent
+      ),
+      color-mix(in oklch, #0a0c13 92%, transparent);
+  }
+}
+
+:root[data-site-scheme="dark"] .sol__block_fx_stat_screen,
+:root[data-theme="dark"] .sol__block_fx_stat_screen,
+[data-site-scheme="dark"] .sol__block_fx_stat_screen,
+[data-theme="dark"] .sol__block_fx_stat_screen {
+  background:
+    linear-gradient(
+      140deg,
+      color-mix(in oklch, currentColor 8%, transparent),
+      color-mix(in oklch, var(--site_style_accent, currentColor) 10%, transparent)
+    ),
+    color-mix(in oklch, #0b0d14 92%, var(--site_style_accent, #f5b041) 8%);
+}
+
+:root[data-site-scheme="dark"] .sol__block_fx_game_screen,
+:root[data-theme="dark"] .sol__block_fx_game_screen,
+[data-site-scheme="dark"] .sol__block_fx_game_screen,
+[data-theme="dark"] .sol__block_fx_game_screen {
+  background:
+    radial-gradient(
+      140% 100% at 100% 0,
+      color-mix(in oklch, var(--site_style_accent, currentColor) calc(16% + (14% * var(--block_fx_glow_strength))), transparent),
+      transparent
+    ),
+    color-mix(in oklch, #0b0d14 92%, var(--site_style_accent, #f5b041) 8%);
+}
+
+:root[data-site-scheme="dark"] .sol__block_fx_skill_popup,
+:root[data-theme="dark"] .sol__block_fx_skill_popup,
+[data-site-scheme="dark"] .sol__block_fx_skill_popup,
+[data-theme="dark"] .sol__block_fx_skill_popup {
+  background:
+    radial-gradient(
+      140% 100% at 50% 0,
+      color-mix(
+        in oklch,
+        var(--site_style_accent, currentColor)
           calc(22% + (14% * var(--block_fx_glow_strength))),
         transparent
       ),
       transparent
     ),
-    color-mix(in oklch, black 62%, transparent);
+    color-mix(in oklch, #0a0c13 92%, transparent);
+}
+
+:root[data-site-scheme="light"] .sol__block_fx_stat_screen,
+:root[data-theme="light"] .sol__block_fx_stat_screen,
+[data-site-scheme="light"] .sol__block_fx_stat_screen,
+[data-theme="light"] .sol__block_fx_stat_screen {
+  background:
+    linear-gradient(
+      140deg,
+      color-mix(in oklch, currentColor 6%, transparent),
+      color-mix(in oklch, var(--site_style_accent, currentColor) 8%, transparent)
+    ),
+    color-mix(in oklch, #f7f1e3 92%, var(--site_style_accent, #c49a3c) 8%);
+}
+
+:root[data-site-scheme="light"] .sol__block_fx_game_screen,
+:root[data-theme="light"] .sol__block_fx_game_screen,
+[data-site-scheme="light"] .sol__block_fx_game_screen,
+[data-theme="light"] .sol__block_fx_game_screen {
+  background:
+    radial-gradient(
+      140% 100% at 100% 0,
+      color-mix(in oklch, var(--site_style_accent, currentColor) calc(14% + (12% * var(--block_fx_glow_strength))), transparent),
+      transparent
+    ),
+    color-mix(in oklch, #f7f1e3 94%, var(--site_style_accent, #c49a3c) 6%);
+}
+
+:root[data-site-scheme="light"] .sol__block_fx_skill_popup,
+:root[data-theme="light"] .sol__block_fx_skill_popup,
+[data-site-scheme="light"] .sol__block_fx_skill_popup,
+[data-theme="light"] .sol__block_fx_skill_popup {
+  background:
+    radial-gradient(
+      140% 100% at 50% 0,
+      color-mix(
+        in oklch,
+        var(--site_style_accent, currentColor)
+          calc(12% + (8% * var(--block_fx_glow_strength))),
+        transparent
+      ),
+      transparent
+    ),
+    #f7f1e3;
 }
 
 /* Glow pulse lives on ::before — box-shadow animation never runs on the host, avoids paint thrash */

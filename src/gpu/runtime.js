@@ -81,7 +81,7 @@ function make_panel_capture(element) {
     padding: 0,
     rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
     font_size: Number.parseFloat(style.fontSize) || 16,
-    base_color: "rgb(0, 0, 0)",
+    base_color: style.color || "rgb(0, 0, 0)",
   };
 }
 
