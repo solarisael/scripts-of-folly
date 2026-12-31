@@ -69,10 +69,15 @@ export function create_spatial_acoustics(world_api, opts = {}) {
 
     if (ctx) {
       if (ctx.state === "closed") {
+        for (const node of voices.values()) stop_and_disconnect(node);
+        voices.clear();
+        try { master?.disconnect(); } catch {}
         ctx = null;
         master = null;
       } else {
-        if (ctx.state !== "running") Promise.resolve(ctx.resume?.()).catch(() => {});
+        if (ctx.state !== "running") {
+          try { Promise.resolve(ctx.resume?.()).catch(() => {}); } catch {}
+        }
         return true;
       }
     }
@@ -112,7 +117,7 @@ export function create_spatial_acoustics(world_api, opts = {}) {
       if (!running) continue;
 
       const base_hz = clamp_finite(voice.base_hz, 20, max_hz, 110);
-      const harmonic_hz = clamp_finite(voice.harmonic_hz, 20, max_hz, base_hz * 1.5);
+      const harmonic_hz = clamp_finite(voice.harmonic_hz, 20, max_hz, Math.min(max_hz, base_hz * 1.5));
       const cutoff_hz = clamp_finite(voice.cutoff_hz, 40, max_hz, 640);
       const warmth = clamp_finite(voice.warmth, 0, 1, 0.5);
       const harm_gain = 0.15 + 0.3 * warmth;

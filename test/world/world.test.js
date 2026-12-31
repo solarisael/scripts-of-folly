@@ -249,8 +249,25 @@ describe("Pillar 5: folly-world WASM host, LOD rings, optics & spatial acoustics
     expect(ctx.oscillators[0].stopped).toBe(1);
     expect(ctx.oscillators[1].stopped).toBe(1);
 
+    // Closed AudioContext recovery clears stale voices and spawns fresh oscillators on new context
+    const hi_id_2 = 16_777_216;
+    world.register_region({ id: hi_id_2, center: [10, 0, -10], radius: 2, lod0: 30, lod1: 90, lod2: 200, voice: { base_hz: 110 } });
+    world.register_region({ id: hi_id, center: [10, 0, -10], radius: 2, lod0: 30, lod1: 90, lod2: 200, voice: { base_hz: 110 } });
+    world.tick(2300);
+    const ids = world.acoustics.step(2300, false).map((v) => v.region_id);
+    expect(ids).toEqual([hi_id_2, hi_id]);
+    expect(world.acoustics.active_voice_nodes).toBe(2);
+
+    ctx.state = "closed";
+    expect(world.acoustics.unlock()).toBe(true);
+    expect(instances.length).toBe(2);
+    expect(world.acoustics.active_voice_nodes).toBe(0);
+    world.tick(2400);
+    expect(world.acoustics.active_voice_nodes).toBe(2);
+    expect(instances[1].oscillators.length).toBe(4);
+
     // Rejecting close() on dispose does not cause unhandled rejection
     world.dispose();
-    expect(ctx.closes).toBe(1);
+    expect(instances[1].closes).toBe(1);
   });
 });

@@ -19,8 +19,8 @@ function decode_base64(encoded) {
 }
 
 const valid_id = (id) => Number.isInteger(id) && id > 0 && id <= 0xffffffff;
-const valid_vec3 = (v) => Array.isArray(v) && v.length >= 3 && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
-const valid_vec2 = (v) => Array.isArray(v) && v.length >= 2 && Number.isFinite(v[0]) && Number.isFinite(v[1]);
+const valid_vec3 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length >= 3 && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
+const valid_vec2 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length >= 2 && Number.isFinite(v[0]) && Number.isFinite(v[1]);
 const clamp_uint = (v, max) => (Number.isFinite(v) ? Math.min(max, Math.max(0, Math.floor(v))) : 0);
 
 export function load_world_engine() {
@@ -153,7 +153,7 @@ export function create_world_host(options = {}) {
     return Boolean(api.world_fly_to(
       position[0], position[1], position[2],
       target[0], target[1], target[2],
-      duration_ms, clamp_uint(travel_kind, WORLD_TRAVEL.BOUNDED), now_ms, reduced_motion ? 1 : 0,
+      duration_ms, (Number.isInteger(travel_kind) && travel_kind >= 0 && travel_kind <= WORLD_TRAVEL.BOUNDED ? travel_kind : WORLD_TRAVEL.FLIGHT), now_ms, reduced_motion ? 1 : 0,
     ));
   }
 

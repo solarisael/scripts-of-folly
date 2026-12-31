@@ -26,8 +26,8 @@ export function gaussian_chain_sizes(width, height, downsample = 0) {
 }
 
 export function gaussian_uniforms(plan, width, height, axis = "x") {
-  const w = safe_pos(width, 1);
-  const h = safe_pos(height, 1);
+  const w = Math.max(1, safe_pos(width, 1));
+  const h = Math.max(1, safe_pos(height, 1));
   const dir = axis === "y" ? [0, 1 / h] : [1 / w, 0];
   const taps = [
     [0, 0, 0, 0],
@@ -58,14 +58,14 @@ export function gaussian_uniforms(plan, width, height, axis = "x") {
 }
 
 export function bokeh_uniforms(plan, width, height) {
-  const w = safe_pos(width, 1);
-  const h = safe_pos(height, 1);
+  const w = Math.max(1, safe_pos(width, 1));
+  const h = Math.max(1, safe_pos(height, 1));
   const focus_dist = safe_pos(plan?.focus_dist, 10);
   const aperture = Math.min(2, safe_nonneg(plan?.aperture, 0));
   const max_coc = Math.min(40, safe_nonneg(plan?.max_coc, 0));
   const sample_count = Math.min(64, Math.max(16, Math.floor(safe_pos(plan?.sample_count, 32))));
-  const highlight_gain = safe_nonneg(plan?.highlight_gain, 1.6);
-  const near_scale = safe_nonneg(plan?.near_scale, 1.15);
+  const highlight_gain = Math.min(16, safe_nonneg(plan?.highlight_gain, 1.6));
+  const near_scale = Math.min(4, safe_nonneg(plan?.near_scale, 1.15));
 
   return {
     lens: [1 / w, 1 / h, focus_dist, aperture],
