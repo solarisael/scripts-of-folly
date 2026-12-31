@@ -3,41 +3,10 @@ import {
   materializeRichInlineLineRange,
   walkRichInlineLineRanges,
 } from "@chenglou/pretext/rich-inline";
-
-const MIN_SHAPED_LINE_WIDTH_RATIO = 0.34;
-
-const chalice_width_ratio = (progress) => {
-  if (progress < 0.16) return 0.9;
-  if (progress < 0.56) return 0.9 - ((progress - 0.16) / 0.4) * 0.34;
-  if (progress < 0.82) return 0.34;
-
-  return 0.34 + ((progress - 0.82) / 0.18) * 0.42;
-};
-
-const shaped_width_ratio = ({ shape, lineIndex, lineCount }) => {
-  if (lineCount <= 1) return 1;
-
-  const progress = lineIndex / (lineCount - 1);
-
-  if (shape === "diamond")
-    return 0.38 + 0.62 * (1 - Math.abs(progress - 0.5) * 2);
-  if (shape === "hourglass") return 0.42 + 0.58 * Math.abs(progress - 0.5) * 2;
-  if (shape === "chalice") return chalice_width_ratio(progress);
-  if (shape === "vessel") {
-    const shoulder = Math.sin(progress * Math.PI);
-
-    return 0.5 + 0.5 * shoulder * (1 - 0.24 * progress);
-  }
-
-  return 1;
-};
+import { shaped_line_width as wasm_shaped_line_width } from "./wasm.js";
 
 const shaped_line_width = ({ shape, width, lineIndex, lineCount }) =>
-  width *
-  Math.max(
-    MIN_SHAPED_LINE_WIDTH_RATIO,
-    Math.min(1, shaped_width_ratio({ shape, width, lineIndex, lineCount })),
-  );
+  wasm_shaped_line_width(shape, width, lineIndex, lineCount);
 
 const cursor_is_forward = (before, after) =>
   !before ||

@@ -1,15 +1,12 @@
 import { create_renderer } from "./renderer.js";
 import { gpu_lifecycle } from "../gpu/admission.js";
 import {
+  owner_intersects_viewport,
   observe_effect_visibility,
   observe_effect_size,
   disconnect_effect_observers,
 } from "./visibility.js";
-import {
-  minimum_frame_interval,
-  create_frame_state,
-  advance_frame_clock,
-} from "./frame_state.js";
+import { create_vision_state } from "./wasm.js";
 
 const reduced_motion_query = "(prefers-reduced-motion: reduce)";
 
@@ -63,11 +60,29 @@ export const create_gpu_effect_runtime = async ({
   let current_image_height = image_height;
   let size_dirty = false;
   let previous_limit;
-  let minimum_frame_ms = minimum_frame_interval(60);
-  let deadline = null;
 
   const motion = globalThis.window?.matchMedia?.(reduced_motion_query);
-  const state = create_frame_state(owner, motion?.matches === true);
+  const initial_doc_visible =
+    !globalThis.document || document.visibilityState !== "hidden";
+  const initial_owner_visible = owner_intersects_viewport(owner);
+  const controller = create_vision_state({
+    max_fps: 60,
+    motion_reduced: motion?.matches === true,
+    owner_visible: initial_owner_visible,
+    doc_visible: initial_doc_visible,
+  });
+  const state = {
+    disposed: false,
+    document_visible: initial_doc_visible,
+    first_frame_rendered: false,
+    frame: null,
+    intersection_observer: null,
+    motion_reduced: motion?.matches === true,
+    owner_visible: initial_owner_visible,
+    rendering: false,
+    resize_observer: null,
+    size: { width: 0, height: 0, dpr: 0 },
+  };
   const listener_cleanups = [];
   const alive = () =>
     !state.disposed && !signal?.aborted && owner?.isConnected !== false;
@@ -98,7 +113,7 @@ export const create_gpu_effect_runtime = async ({
       typeof (canvas.ownerDocument?.defaultView ?? globalThis).requestAnimationFrame !== "function"
     )
       return;
-    if (state.motion_reduced && !state.needs_render) return;
+    if (!controller.should_schedule()) return;
 
     state.frame = frames.requestFrame(draw_frame);
   };
@@ -110,10 +125,9 @@ export const create_gpu_effect_runtime = async ({
       return;
     }
 
+    controller.set_visibility(state.owner_visible, state.document_visible);
     if (!active()) {
       cancel_frame();
-      state.last_frame_time = null;
-      deadline = null;
 
       return;
     }
@@ -128,7 +142,7 @@ export const create_gpu_effect_runtime = async ({
       return;
     }
 
-    state.needs_render = true;
+    controller.invalidate();
     request_frame();
   };
 
@@ -203,11 +217,12 @@ export const create_gpu_effect_runtime = async ({
     state.frame = null;
 
     if (!active() || !renderer) {
-      state.last_frame_time = null;
-      deadline = null;
+      controller.pause();
 
       return;
     }
+
+    if (!Number.isFinite(frame_time) || frame_time < 0) return;
 
     if (!state.motion_reduced) {
       const limit = typeof maximum_frame_rate === "function"
@@ -216,26 +231,16 @@ export const create_gpu_effect_runtime = async ({
 
       if (limit !== previous_limit) {
         previous_limit = limit;
-        minimum_frame_ms = minimum_frame_interval(read_frame_rate(limit));
-        deadline = null;
-      }
-
-      if (minimum_frame_ms > 0) {
-        if (deadline === null) deadline = frame_time;
-
-        if (frame_time + 0.25 < deadline) {
-          request_frame();
-
-          return;
-        }
-        deadline +=
-          Math.max(1, Math.floor((frame_time - deadline) / minimum_frame_ms) + 1) *
-          minimum_frame_ms;
+        controller.set_rate(read_frame_rate(limit));
       }
     }
 
-    advance_frame_clock(state, frame_time);
-    state.needs_render = false;
+    if (!controller.step_frame(frame_time)) {
+      request_frame();
+
+      return;
+    }
+
     state.rendering = true;
 
     try {
@@ -261,7 +266,7 @@ export const create_gpu_effect_runtime = async ({
       const drawing_renderer = renderer;
       await drawing_renderer.render(
         handle,
-        state.motion_reduced ? 0 : state.elapsed_ms / 1000,
+        state.motion_reduced ? 0 : controller.elapsed_ms() / 1000,
       );
 
       if (!alive()) {
@@ -303,8 +308,7 @@ export const create_gpu_effect_runtime = async ({
 
     const listener = () => {
       state.motion_reduced = motion.matches === true;
-      state.last_frame_time = null;
-      deadline = null;
+      controller.set_motion_reduced(state.motion_reduced);
       invalidate();
     };
 
@@ -318,7 +322,10 @@ export const create_gpu_effect_runtime = async ({
       listener_cleanups.push(() => motion.removeListener(listener));
     }
 
-    if (motion) state.motion_reduced = motion.matches;
+    if (motion) {
+      state.motion_reduced = motion.matches === true;
+      controller.set_motion_reduced(state.motion_reduced);
+    }
 
     request_frame();
 

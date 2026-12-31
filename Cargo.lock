@@ -56,6 +56,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "folly-pretext"
+version = "0.1.0"
+dependencies = [
+ "dlmalloc",
+ "spin",
+]
+
+[[package]]
 name = "folly-runtime"
 version = "0.1.0"
 dependencies = [
@@ -63,6 +71,21 @@ dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "folly-terminal"
+version = "0.1.0"
+dependencies = [
+ "dlmalloc",
+ "spin",
+]
+
+[[package]]
+name = "folly-vision"
+version = "0.1.0"
+dependencies = [
+ "spin",
 ]
 
 [[package]]

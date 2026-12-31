@@ -1,6 +1,3 @@
-// The vision banner shader. Both legs run it: vgpu runs it prepared, and the
-// WebGL2 leg runs its naga GLSL; scripts/build_glsl.js generates both.
-export const BANNER_WGSL = /* wgsl */ `
 import { pcg3d } from "../core/noise.wgsl";
 
 struct Params {
@@ -211,4 +208,3 @@ fn linear_to_srgb(color: vec3f) -> vec3f {
   let resolved_color = (source_color.rgb * image_alpha + fog_color * fog_opacity) / max(combined_alpha, 0.0001);
   return vec4f(linear_to_srgb(resolved_color), combined_alpha);
 }
-`;

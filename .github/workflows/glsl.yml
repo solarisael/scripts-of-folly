@@ -41,10 +41,13 @@ jobs:
           bun run check:terminal-shader
           bun run check:playbook-shaders
           bun run check:atlas-shader
+          bun run check:burn-shader
+          bun run check:optics-shaders
+          bun run check:vision-shader
       - name: Install the pinned Rust toolchain and WebAssembly target
         run: rustup toolchain install --no-self-update
       - name: Check the generated ABI, inline engine and compressed size
-        run: bun run engine:check
+        run: bun run engine:check && bun run world:check && bun run features:check
       - name: Test the compiler, reader and engine
         run: cargo test --locked --workspace
       - name: Cache wasm-bindgen

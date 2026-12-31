@@ -87,16 +87,18 @@ export const BURN_SHADER = {
   shader: "src/transitions/wgsl.generated.js", glsl: "src/transitions/glsl.generated.js",
 };
 
+export const VISION_SHADER = {
+  source: "src/vision/banner.wgsl",
+  name: "banner",
+  shader: "src/vision/wgsl.generated.js",
+  glsl: "src/vision/glsl.generated.js",
+};
+
 const SHADERS = [
   ...TEXT_SHADERS,
   ATLAS_SHADER,
   BURN_SHADER,
-  {
-    source: "src/vision/wgsl.js",
-    name: "BANNER_WGSL",
-    shader: "src/vision/wgsl.generated.js",
-    glsl: "src/vision/glsl.generated.js",
-  },
+  VISION_SHADER,
   {
     source: "src/scene/scene.wgsl",
     name: "scene",

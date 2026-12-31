@@ -1,13 +1,7 @@
 import { open_gpu } from "../gpu/open_gpu.js";
 import terminal_source from "./terminal_shader.js";
 import { build_glyph_atlas } from "./glyph_atlas.js";
-
-const PIXEL_TIERS = [
-  { area: 1000000, budget: 98304 },
-  { area: 3000000, budget: 163840 },
-  { area: 8500000, budget: 262144 },
-  { area: Infinity, budget: 524288 },
-];
+import { compute_terminal_surface, TERMINAL_PRESSURE } from "./wasm.js";
 
 const normalize_glyphs = (glyphs) => {
   if (!Array.isArray(glyphs) || glyphs.length === 0) {
@@ -51,26 +45,8 @@ const load_glyph_fonts = async (requests) => {
   await document.fonts.ready;
 };
 
-const terminal_pixel_budget = (resolution) => {
-  const width = Math.max(resolution[0], 1);
-  const height = Math.max(resolution[1], 1);
-  const area = width * height;
-  const tier = PIXEL_TIERS.find((candidate) => area <= candidate.area);
-
-  return Math.min(area, tier.budget);
-};
-
-const resize_surface = (surface, resolution, pixel_budget) => {
-  const width = Math.max(resolution[0], 1);
-  const height = Math.max(resolution[1], 1);
-  const scale = Math.min(
-    1,
-    Math.sqrt(pixel_budget / (width * height)),
-    pixel_budget / width,
-    pixel_budget / height,
-  );
-  const render_width = Math.max(1, Math.floor(width * scale));
-  const render_height = Math.max(1, Math.floor(height * scale));
+const resize_surface = (surface, resolution, pressure = TERMINAL_PRESSURE.NONE) => {
+  const { width: render_width, height: render_height } = compute_terminal_surface(resolution, pressure);
 
   if (surface.size[0] !== render_width || surface.size[1] !== render_height) {
     surface.resize([render_width, render_height]);
@@ -214,6 +190,7 @@ export const create_terminal_gpu = async (
 
     let last_width = 0;
     let last_height = 0;
+    let last_pressure = null;
 
     return {
       rune_count: atlas.entries.size,
@@ -221,15 +198,13 @@ export const create_terminal_gpu = async (
         if (disposed) throw new Error("The Terminal renderer is disposed.");
 
         const [width, height] = values.resolution;
+        const pressure = values.pressure ?? TERMINAL_PRESSURE.NONE;
 
-        if (width !== last_width || height !== last_height) {
-          resize_surface(
-            surface,
-            values.resolution,
-            terminal_pixel_budget(values.resolution),
-          );
+        if (width !== last_width || height !== last_height || pressure !== last_pressure) {
+          resize_surface(surface, values.resolution, pressure);
           last_width = width;
           last_height = height;
+          last_pressure = pressure;
         }
 
         shader.set({ window: values });

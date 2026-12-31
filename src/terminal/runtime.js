@@ -1,6 +1,7 @@
 import { gpu_lifecycle } from "../gpu/admission.js";
 import { watch_display } from "../gpu/display_watch.js";
 import { effect_seed, read_visual_intensity } from "../gpu/parameters.js";
+import { create_terminal_clock } from "./wasm.js";
 
 const PANEL_SELECTOR = ".sol__block_fx_terminal";
 const TERMINAL_ELEMENT = "folly-terminal";
@@ -109,8 +110,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   };
   let backend = null;
   let animation_frame = 0;
-  let last_frame = null;
-  let elapsed = 0;
+  const clock = create_terminal_clock();
   let opening = null;
   let disposed = false;
   let failed = false;
@@ -128,7 +128,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
     if (animation_frame) frames.cancelFrame(animation_frame);
 
     animation_frame = 0;
-    last_frame = null;
+    clock.pause();
     frame_gate.reset();
   };
 
@@ -184,11 +184,7 @@ export const create_terminal_runtime = (host, canvas, options = {}) => {
   };
 
   const update_time = (now) => {
-    if (!motion_query.matches && last_frame !== null) {
-      elapsed += now - last_frame;
-    }
-    last_frame = now;
-    values.time = motion_query.matches ? 0 : elapsed / 1000;
+    values.time = clock.step(now, { reduced_motion: motion_query.matches });
   };
 
   const request = () => {

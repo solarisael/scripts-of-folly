@@ -1,3 +1,4 @@
+import { create_pretext_transition_planner } from "./wasm.js";
 import { gpu_lifecycle } from "../gpu/admission.js";
 import { capture_text } from "../gpu/text_capture.js";
 import { create_renderer, dispose_renderer } from "../gpu/renderer.js";
@@ -311,30 +312,30 @@ export function create_shader_transition(
 
     const phase_duration = Math.max(0, Number(duration) || 0) * multiplier;
     const phase_stagger = Math.max(0, Number(stagger) || 0) * multiplier;
-    const total = phase_duration + phase_stagger * (items.length - 1);
-    const start = view.performance.now();
-
-    // The turn of each fragment in the stagger. A well takes the nearest
-    // fragment first; the other motions go in text order.
-    const turns = items.map((_, index) => index);
-
-    if (well) {
-      const origin = root.getBoundingClientRect();
-      const distances = items.map((item) => {
-        const bounds = item.fragment.getBoundingClientRect();
-
-        return Math.hypot(
-          bounds.left + bounds.width / 2 - origin.left - well[0],
-          bounds.top + bounds.height / 2 - origin.top - well[1],
-        );
+    const origin = well ? root.getBoundingClientRect() : null;
+    const centers = items.map((item) => {
+      if (!origin) return [0, 0];
+      const bounds = item.fragment.getBoundingClientRect();
+      return [
+        bounds.left + bounds.width / 2 - origin.left,
+        bounds.top + bounds.height / 2 - origin.top,
+      ];
+    });
+    let planner;
+    try {
+      planner = create_pretext_transition_planner({
+        duration: phase_duration,
+        stagger: phase_stagger,
+        phase,
+        well,
+        centers,
       });
-      const nearest_first = turns.toSorted(
-        (a, b) => distances[a] - distances[b],
-      );
-      nearest_first.forEach((index, turn) => {
-        turns[index] = turn;
-      });
+    } catch (error) {
+      restore_items();
+      throw error;
     }
+    const total = planner.total_ms;
+    const start = view.performance.now();
 
     return new Promise((resolve, reject) => {
       let frame = 0;
@@ -380,16 +381,8 @@ export function create_shader_transition(
         }
 
         const elapsed = now - start;
-        const progress_for = (index) => {
-          const wait = turns[index] * phase_stagger;
-          const local =
-            phase_duration > 0
-              ? Math.min(1, Math.max(0, (elapsed - wait) / phase_duration))
-              : Number(elapsed >= wait);
-          const eased = local * local * (3 - 2 * local);
-
-          return phase === "out" ? eased : 1 - eased;
-        };
+        const { progress } = planner.step(elapsed);
+        const progress_for = (index) => progress[index] ?? 0;
 
         try {
           in_flight = render_frame(progress_for, effect, travel, well);

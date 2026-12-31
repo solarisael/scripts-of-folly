@@ -1,3 +1,5 @@
+import { compute_viewport_breakout } from "./wasm.js";
+
 const sync_viewport_breakout = (banner) => {
   if (!banner.classList.contains("sol__vision_banner_page_top")) return;
 
@@ -6,11 +8,14 @@ const sync_viewport_breakout = (banner) => {
       banner.style.getPropertyValue("--vision-viewport-shift"),
     ) || 0;
   const banner_rect = banner.getBoundingClientRect();
-  const unshifted_left = banner_rect.left - current_shift;
-  const centered_left = (window.innerWidth - banner_rect.width) * 0.5;
-  const next_shift = centered_left - unshifted_left;
+  const next_shift = compute_viewport_breakout(
+    banner_rect.left,
+    banner_rect.width,
+    current_shift,
+    window.innerWidth,
+  );
 
-  if (Math.abs(next_shift - current_shift) > 0.5) {
+  if (next_shift !== null) {
     banner.style.setProperty(
       "--vision-viewport-shift",
       `${next_shift.toFixed(2)}px`,

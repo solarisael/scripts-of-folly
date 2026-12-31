@@ -1,0 +1,11 @@
+[package]
+name = "folly-vision"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex"] }

@@ -1,4 +1,5 @@
-const MAX_DIMENSION = 4096;
+import { MAX_ATLAS_DIMENSION, pack_atlas_rects } from "../pretext/atlas_packer.js";
+const MAX_DIMENSION = MAX_ATLAS_DIMENSION;
 const METRICS = [
   "width",
   "fontBoundingBoxAscent",
@@ -124,52 +125,17 @@ const measure_glyphs = (requests, scale) => {
   });
 };
 
-const place_shelves = (glyphs, width) => {
-  let x = 0;
-  let y = 0;
-  let shelf_height = 0;
-  for (const glyph of glyphs) {
-    if (x + glyph.width > width) {
-      y += shelf_height;
-      x = 0;
-      shelf_height = 0;
-    }
-
-    if (y + glyph.height > MAX_DIMENSION) return null;
-
-    glyph.x = x;
-    glyph.y = y;
-    x += glyph.width;
-    shelf_height = Math.max(shelf_height, glyph.height);
-  }
-
-  return { width, height: Math.max(1, y + shelf_height) };
-};
-
 const pack_glyphs = (glyphs) => {
-  const ordered = glyphs.slice().sort((a, b) => b.height - a.height);
-  let area = 0;
-  let widest = 1;
-  for (const glyph of ordered) {
-    area += glyph.width * glyph.height;
-    widest = Math.max(widest, glyph.width);
-  }
-  let width = Math.min(
+  const packed = pack_atlas_rects(
+    glyphs.map(({ width, height }) => ({ width, height })),
     MAX_DIMENSION,
-    Math.max(widest, Math.ceil(Math.sqrt(area))),
   );
-
-  while (true) {
-    const packed = place_shelves(ordered, width);
-
-    if (packed) return packed;
-    if (width === MAX_DIMENSION) {
-      throw new Error(
-        `The ${glyphs.length} glyphs cannot fit in a ${MAX_DIMENSION} × ${MAX_DIMENSION} shelf-packed atlas.`,
-      );
-    }
-    width = Math.min(MAX_DIMENSION, width * 2);
+  for (let i = 0; i < glyphs.length; i++) {
+    glyphs[i].x = packed.rects[i].x;
+    glyphs[i].y = packed.rects[i].y;
   }
+
+  return { width: packed.width, height: packed.height };
 };
 
 const paint_glyph = (context, glyph, channel, scale) => {
