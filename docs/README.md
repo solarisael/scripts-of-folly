@@ -23,6 +23,8 @@ The reader remembers the discovery. The renderer only receives the text and its 
 | See how one effect is made, and copy it | [Plaque playbook](../src/playbooks/plaque/README.md) |
 | Reveal a page or replace a sentence | [Transitions](transitions.md) |
 | Prepare nearby pages and restore a parked page on Back | [Zone streaming](zones.md) |
+| Keep the pages that the reader left and burn through to the next | [Shadow zones](zones.md#keep-the-zones-in-the-document) |
+| Limit GPU memory, cap a frame rate or show a loading thread | [Document engine](engine.md#how-much-gpu-memory-can-the-page-hold) |
 | Repeat a measurement or diagnose a pause | [Performance and verification](performance.md) |
 | Check JavaScript and WGSL rules | [Lint checks](lint.md) |
 

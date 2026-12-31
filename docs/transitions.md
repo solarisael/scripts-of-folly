@@ -5,6 +5,7 @@
 Use a page transition when the router replaces a page. Use a Pretext transition when a passage replaces one sentence.
 Neither operation requires a shader to be ready before the content changes.
 For static pages, the [zone router](zones.md) runs the page transition for you. It skips the animation on a cached Back or Forward visit.
+With [shadow isolation](zones.md#keep-the-zones-in-the-document) and the burn mode, a cached visit burns too.
 
 ## Reveal a page
 
@@ -57,8 +58,45 @@ You can supply both painters. Only `burn` uses `open_burn_painter`. Only `ink` u
 Size the backing store in `draw(frame)`. The frame gives the origin (`origin_x`, `origin_y`) and current viewport size (`view_width`, `view_height`) in CSS pixels.
 The frame includes an unsigned integer `seed` and `paper` and `ink` RGBA arrays with values from 0 to 1.
 For `mode` 0, draw transparent pixels at `progress` 0 and opaque paper at 1. For `mode` 1, reverse these endpoints.
+`mode` 2 is the band of a [direct burn](#burn-the-old-page-away).
 `clear()` must set all pixels to transparent black immediately. The controller calls it before it hides the canvas.
 Both transition events report `detail.mode` as `burn` and `detail.painter` as `gpu`, `soft` or `host`.
+
+The rim and the ragged edge grow with the short side of the viewport, in CSS pixels.
+The rim is 2.4% of it, from 18 to 44. The ragged edge is 5.5% of it, from 36 to 96.
+Import `edge_sizes(view_width, view_height)` from `scripts-of-folly/transitions/burn` to get both sizes for a custom painter.
+On dark paper the edge goes from a deep ember through gold to a line that is almost white. On light paper it stays darker than the paper.
+
+### Burn the old page away
+
+A direct burn has one beat and no paper. Use it when the new page can be in the document under the old page.
+Pass `through` to `run`. The controller calls `through.begin()`, then `change`, in the same call and before the first frame.
+`change` must put the new page under the old page and keep the old page on top.
+
+```js
+await transition.run(() => show_new_page_under(old_page), {
+  origin: [0.5, 0.35],
+  through: {
+    begin() { old_page.inert = true; },
+    frame(frame) { old_page.style.clipPath = through_clip(frame, left, top); },
+    done() { old_page.remove(); },
+  },
+});
+```
+
+`frame(frame)` runs for each drawn frame. `through_clip(frame, left, top)` from `scripts-of-folly/transitions/burn` returns a `clip-path` that removes the burned part of an element.
+`left` and `top` give the viewport position of the element. The canvas draws a band of fire on the same line and nothing else.
+`done()` runs one time when the burn ends, also after a cancel, a new transition, device loss or a hidden page.
+In the other modes and with reduced motion, the controller calls only `change`. Then the host must put the old page away itself.
+
+The burn lasts `through_ms` (default 580 ms). The frame has `mode` 2 (`TRANSITION_MODE.THROUGH`).
+A custom burn painter must draw a band on `through_front(frame)`, from the same module, for this mode, transparent at `progress` 0 and 1.
+The band must be opaque on the line, because the line is where the old page ends.
+
+`on_transition_start({ mode, direct, origin })` runs when a burn starts. `origin` is in CSS pixels.
+Supply `burn_chrome(frame)` to burn fixed elements of the host, such as a side menu, with the page.
+It runs for each frame of a direct burn. Set `element.style.clipPath = frame.clip(left, top)`. It runs with `null` when the burn ends.
+With `burn_chrome`, the canvas has a default `z_index` of 70 so that it is above the chrome.
 
 ### Join a transition that the router owns
 

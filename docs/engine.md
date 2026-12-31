@@ -81,9 +81,56 @@ After the DOM swap, commit the token to start the reveal. Remove the cover on `H
 A new request during the reveal closes the opening before the next swap.
 Device loss, page hide or an engine stop cancels the transition.
 Hiding the document cancels it in every phase, even if a swap is in progress.
+
+A [direct burn](transitions.md#burn-the-old-page-away) starts with `transition_start_reveal`. It has one beat in the `THROUGH` mode.
+It never requests `SWAP`, because the new page is already in the document. It ends with `HIDE`.
+A direct burn takes the canvas from a paper burn in any phase. A paper cover that starts during a direct burn grows from nothing.
 While the document is hidden or the page is in the back-forward cache, a start returns `0` and a commit returns `HIDE`.
 Run the change without drawing when the token is `0`.
 A stopped engine refuses new starts. Device loss alone does not prevent a new start.
+
+## How much GPU memory can the page hold?
+
+The [governor](../crates/folly-engine/src/vram.rs) counts GPU bytes that its clients report. It does not measure the driver.
+Import `create_vram_governor` from `scripts-of-folly/gpu/vram`. It reads the limits of the adapter or the WebGL2 context, `navigator.deviceMemory` and a mobile check.
+From these it selects a tier. No single limit fits all devices.
+
+| Tier | When | Soft floor | Hard ceiling |
+| --- | --- | ---: | ---: |
+| `CONSTRAINED` | Mobile, 4 GB of memory or less, or a buffer limit of 256 MiB or less | 64 MiB | 256 MiB |
+| `DESKTOP` | All other devices | 128 MiB | 512 MiB |
+| `DISCRETE` | Not constrained, and a buffer limit of 1 GiB or more or 16 GB of memory or more | 256 MiB | 1024 MiB |
+
+`set_pressure` keeps three quarters of both limits at `MODERATE` and half at `CRITICAL`.
+`reserve(bytes, { zone, priority, visible, on_evict })` returns a lease, or `null` above the ceiling.
+Before it refuses, the governor evicts hidden leases to make room. A lease that is visible is never a victim.
+Above the floor, `tick(now)` evicts hidden leases until the total is at the floor. Then it waits 2500 ms, unless the pressure is critical.
+The order is lowest priority first, then the lease that was visible longest ago.
+`on_evict` must free the memory synchronously. The governor releases the lease after the callback.
+Zone occlusion hides all the leases of a zone. The renderer reports visibility again after the zone wakes.
+Device loss, a stop and a page hide that is not for the back-forward cache drop all leases without callbacks.
+
+## Pace a consumer and share a breath
+
+`create_frame_pacer()` from `scripts-of-folly/gpu/frame-pacer` caps one consumer of a display clock. Up to 64 consumers have independent caps.
+Call `pacer.due(now, max_fps, resizing)` in each display tick and draw on `true`. `Infinity` follows the display.
+A late tick does not move the cadence. A resize pauses the consumer, and the next tick is due at once.
+
+`create_breath({ period_ms })` gives a phase from 0 to 1 and back, one time in each period. It has no state.
+All consumers that pass the same clock get the same phase. Reduced motion holds 0.5.
+`resonance(distance, near, far)` is 1 inside the near radius and 0 beyond the far radius, for motion or sound that depends on distance.
+
+## What is the page waiting for?
+
+The [loading kernel](../crates/folly-engine/src/loading.rs) tracks tasks by kind: document, page, GPU, text, fonts and image.
+Import `create_loading` from `scripts-of-folly/loading`. `watch(kind, promise)` opens a task and closes it when the promise settles.
+Call `tick(now)` once per frame. It returns `{ state, progress, visible, label, bottleneck, pending }`.
+
+The thread stays hidden for the first 1000 ms of a load. The label shows after 2000 ms. A visible thread stays for 700 ms or more.
+Estimates alone fill the thread to 0.90. Real completions fill it to 0.98. Only the finish reaches 1.
+The finish takes 420 ms, and the fill reaches 1 after 380 ms of it. A task holds the load for 10 s at most, and a GPU task for 3 s from the start of the load.
+Hidden time does not count. The kernel learns a duration for each kind with a weight of 0.3. `persist()` saves these estimates.
+The same module gives the numbers of the ink reveal, its sigils and its contours, so that a host canvas only draws them.
 
 ## Change the engine
 
