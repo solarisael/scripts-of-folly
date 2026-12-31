@@ -170,6 +170,17 @@ describe("Pillar 6: folly-pretext lazy WASM", () => {
     const zero = instant.step(0);
     expect(zero.running).toBe(false);
     expect(zero.progress[0]).toBe(1);
+
+    // True Euclidean distance: diagonal (200, 200) (~141.4px) fires before axis (260, 100) (160px)
+    const diag = create_pretext_transition_planner({
+      duration: 100,
+      stagger: 50,
+      phase: "out",
+      well: [100, 100],
+      centers: [[260, 100], [200, 200]],
+    });
+    const dMid = diag.step(50);
+    expect(dMid.progress[1]).toBeGreaterThan(dMid.progress[0]);
   });
 });
 
@@ -287,7 +298,14 @@ describe("Pillar 6: folly-terminal lazy WASM & runtime wiring", () => {
       const fake_api = {
         surface: () => surface,
         sampler: () => ({}),
-        effect: () => ({ compile: async () => {}, set() {} }),
+        effect: () => ({
+          compile: async () => {},
+          set({ window }) {
+            if (Object.hasOwn(window, "pressure")) {
+              throw new Error("field pressure is not declared by the layout");
+            }
+          },
+        }),
         frame: (_, fn) => fn({ pass() {} }),
       };
 

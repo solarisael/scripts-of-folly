@@ -197,17 +197,17 @@ export const create_terminal_gpu = async (
       render(values) {
         if (disposed) throw new Error("The Terminal renderer is disposed.");
 
-        const [width, height] = values.resolution;
-        const pressure = values.pressure ?? TERMINAL_PRESSURE.NONE;
+        const { pressure = TERMINAL_PRESSURE.NONE, ...window_values } = values;
+        const [width, height] = window_values.resolution;
 
         if (width !== last_width || height !== last_height || pressure !== last_pressure) {
-          resize_surface(surface, values.resolution, pressure);
+          resize_surface(surface, window_values.resolution, pressure);
           last_width = width;
           last_height = height;
           last_pressure = pressure;
         }
 
-        shader.set({ window: values });
+        shader.set({ window: window_values });
         api.frame(gpu, (frame) => frame.pass(surface, shader));
 
         return gpu.settled();

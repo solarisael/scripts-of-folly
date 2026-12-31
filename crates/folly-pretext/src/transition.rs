@@ -12,8 +12,12 @@ fn hypot_scaled(dx: f64, dy: f64) -> f64 {
     }
     let rx = ax / m;
     let ry = ay / m;
-    // Compare monotonic distance-like score without squaring unscaled huge coords
-    m * (rx * rx + ry * ry)
+    let s = rx * rx + ry * ry; // in [1.0, 2.0]
+    let mut r = 0.5 * (1.0 + s);
+    for _ in 0..5 {
+        r = 0.5 * (r + s / r);
+    }
+    (m * 0.5) * r
 }
 
 pub struct TransitionState {
@@ -101,8 +105,8 @@ impl TransitionState {
                 .iter()
                 .enumerate()
                 .map(|(i, &(cx, cy))| {
-                    let dx = cx - self.well_x;
-                    let dy = cy - self.well_y;
+                    let dx = cx * 0.5 - self.well_x * 0.5;
+                    let dy = cy * 0.5 - self.well_y * 0.5;
                     (i, hypot_scaled(dx, dy))
                 })
                 .collect();

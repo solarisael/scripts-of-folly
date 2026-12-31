@@ -250,5 +250,12 @@ mod audit_tests {
         p.pretext_transition_add(0.0, 0.0);
         assert_eq!(p.pretext_transition_step(f64::INFINITY), 0);
         assert_eq!(p.transition.progress_buf[0], 0.0);
+
+        // Diagonal (60, 60) at dist ~84.85 must fire before axis-aligned (100, 0) at dist 100
+        p.pretext_transition_reset(100.0, 50.0, 1, 1, 0.0, 0.0);
+        p.pretext_transition_add(100.0, 0.0);
+        p.pretext_transition_add(60.0, 60.0);
+        p.pretext_transition_step(50.0);
+        assert!(p.transition.progress_buf[1] > p.transition.progress_buf[0]);
     }
 }
