@@ -1,9 +1,80 @@
+import { TRANSITION_MODE } from "../engine/abi.generated.js";
+
 // The 2D paper burn. It needs no GPU and no shader, so it draws the first
 // click and the clicks after the GPU painter fails. The GPU painter shares
-// the canvas fit and the edge sizes below.
+// the canvas fit, the edge sizes and the direct burn front below.
 export const RENDER_SCALE = 0.5;
-export const RIM = 14;
-export const RAGGED = 24;
+
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+
+// The glowing rim and the ragged edge grow with the short side of the
+// viewport, in CSS pixels. A fixed edge is a thin line on a large screen.
+export function edge_sizes(view_width, view_height) {
+  const short = Math.min(view_width, view_height);
+
+  return { rim: clamp(short * 0.024, 18, 44), ragged: clamp(short * 0.055, 36, 96) };
+}
+
+// The front of a direct burn (TRANSITION_MODE.THROUGH) is a closed curve
+// around the origin: a circle plus two sine lobes. paper_burn.wgsl draws
+// its glowing band on this curve, and `through_clip` cuts the old page
+// along it, so the two must use the same numbers.
+//
+// The shader text ships to the reader, so its notes are here. It gets the
+// lobes as sin(n * angle + phase) from powers of the unit direction, with
+// products only: z^3 and z^5 for z = cos(angle) + i sin(angle). The band
+// has nothing on either side of it. The old page is under its outer part,
+// where scorch creeps over it, and the new page is under its inner part,
+// where embers flake off. The core of the band is opaque, so it hides the
+// cut. Inside the core the hot line wanders with the stains, so the smooth
+// cut looks like torn, burning paper.
+const LOBES = [[3, 0.6], [5, 0.4]];
+const TAU = Math.PI * 2;
+
+// Each lobe turns by one byte of the seed.
+export const lobe_phase = (seed, i) => ((seed >>> (8 * i)) & 255) * (TAU / 256);
+
+// Returns the radius of the front at an angle, in CSS pixels. A radius of
+// zero or less means that the burn has not started in that direction.
+export function through_front(frame) {
+  const { seed } = frame;
+  const { rim, ragged } = edge_sizes(frame.view_width, frame.view_height);
+
+  const margin = 0.5 * ragged + 3 * rim;
+  const radius = frame.progress * (reach(frame) + 2 * margin) - margin;
+
+  return (angle) => {
+    let wobble = 0;
+    for (let i = 0; i < LOBES.length; i++) wobble += LOBES[i][1] * Math.sin(angle * LOBES[i][0] + lobe_phase(seed, i));
+
+    return radius + 0.5 * ragged * wobble;
+  };
+}
+
+const POINTS = 96;
+
+// A clip-path that removes the burned part of an element. `left` and `top`
+// are the viewport position of the element. The path keeps the viewport
+// and cuts the hole out of it with the even-odd rule.
+export function through_clip(frame, left = 0, top = 0) {
+  const front = through_front(frame);
+  const x = frame.origin_x - left, y = frame.origin_y - top;
+  let hole = "", open = false;
+
+  for (let i = 0; i <= POINTS; i++) {
+    const angle = (i % POINTS) * (TAU / POINTS);
+    const r = Math.max(0, front(angle));
+
+    open ||= r > 0;
+    hole += `,${(x + Math.cos(angle) * r).toFixed(1)}px ${(y + Math.sin(angle) * r).toFixed(1)}px`;
+  }
+
+  if (!open) return "none";
+
+  const l = -left, t = -top, r = frame.view_width - left, b = frame.view_height - top;
+
+  return `polygon(evenodd,${l}px ${t}px,${r}px ${t}px,${r}px ${b}px,${l}px ${b}px,${l}px ${t}px${hole})`;
+}
 
 export function canvas_fit(canvas, view) {
   const viewport = [1, 1];
@@ -39,11 +110,16 @@ export function output(canvas) {
 
 export const dark = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5;
 
-const reach = ([width, height], { origin_x, origin_y }) => Math.hypot(
-  Math.max(origin_x, width - origin_x), Math.max(origin_y, height - origin_y),
-);
+// The distance from the origin to the farthest corner of the viewport.
+function reach({ view_width, view_height, origin_x, origin_y }) {
+  return Math.hypot(
+    Math.max(origin_x, Math.max(1, view_width) - origin_x), Math.max(origin_y, Math.max(1, view_height) - origin_y),
+  );
+}
 
-function front(context, radius, origin_x, origin_y, seed) {
+const GOLD = { true: ["#6b1c08", "#edb54c", "#fff0bd"], false: ["#33190d", "#b86b26", "#f5bd61"] };
+
+function front(context, radius, origin_x, origin_y, seed, ragged) {
   let state = seed;
 
   context.beginPath();
@@ -51,7 +127,7 @@ function front(context, radius, origin_x, origin_y, seed) {
   for (let i = 0; i < 192; i++) {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     const angle = i * Math.PI / 96;
-    const r = Math.max(0, radius + (state >>> 24) * (RAGGED / 255) - RAGGED / 2);
+    const r = Math.max(0, radius + (state >>> 24) * (ragged / 255) - ragged / 2);
     const x = origin_x + Math.cos(angle) * r;
     const y = origin_y + Math.sin(angle) * r;
 
@@ -62,6 +138,30 @@ function front(context, radius, origin_x, origin_y, seed) {
   context.closePath();
 }
 
+// The band of a direct burn: soot, gold and a hot line on the front.
+function through(context, frame, rim, colors) {
+  const front = through_front(frame);
+  const { origin_x, origin_y } = frame;
+
+  context.beginPath();
+
+  for (let i = 0; i < POINTS; i++) {
+    const angle = i * (TAU / POINTS);
+    const r = Math.max(0, front(angle));
+
+    context.lineTo(origin_x + Math.cos(angle) * r, origin_y + Math.sin(angle) * r);
+  }
+
+  context.closePath();
+  context.lineJoin = "round";
+
+  [1.6, 0.7, 0.22].forEach((width, i) => {
+    context.strokeStyle = colors[i];
+    context.lineWidth = rim * width;
+    context.stroke();
+  });
+}
+
 export function create_soft_burn_painter(canvas, view) {
   const { context, clear } = output(canvas);
   const { fit, viewport } = canvas_fit(canvas, view);
@@ -70,7 +170,26 @@ export function create_soft_burn_painter(canvas, view) {
     const [width, height] = fit(frame);
     const { mode, progress, paper, origin_x, origin_y, seed } = frame;
 
+    const { rim, ragged } = edge_sizes(viewport[0], viewport[1]);
+    const colors = GOLD[dark(paper)];
+
     clear();
+
+    if (mode === TRANSITION_MODE.THROUGH) {
+      if (progress <= 0 || progress >= 1) return;
+
+      context.save();
+
+      try {
+        context.scale(width / viewport[0], height / viewport[1]);
+        through(context, frame, rim, colors);
+      } finally {
+        context.restore();
+      }
+
+      return;
+    }
+
     if (mode ? progress >= 1 : progress <= 0) return;
 
     const color = `rgb(${Math.round(paper[0] * 255)},${Math.round(paper[1] * 255)},${Math.round(paper[2] * 255)})`;
@@ -83,25 +202,25 @@ export function create_soft_burn_painter(canvas, view) {
 
     // Approximate the local burn at half erosion. Keep the grain fixed.
     const t = mode ? Math.max(0, Math.min(1, (progress - 0.15) / 0.75)) ** 2 : progress;
-    const margin = RIM + RAGGED / 2;
-    const radius = t * (reach(viewport, frame) + 2 * margin) - margin;
+    const margin = rim + ragged / 2;
+    const radius = t * (reach(frame) + 2 * margin) - margin;
 
     if (mode) context.fillRect(0, 0, width, height);
-    if (radius <= -RAGGED / 2) return;
+    if (radius <= -ragged / 2) return;
 
     context.save();
 
     try {
       context.scale(width / viewport[0], height / viewport[1]);
-      front(context, radius, origin_x, origin_y, seed);
+      front(context, radius, origin_x, origin_y, seed, ragged);
 
       if (mode) context.globalCompositeOperation = "destination-out";
       context.fill();
       if (mode) context.globalCompositeOperation = "source-over";
 
       context.lineJoin = "round";
-      context.strokeStyle = dark(paper) ? "#c8a96b" : "#a25e2a";
-      context.lineWidth = 3;
+      context.strokeStyle = colors[1];
+      context.lineWidth = Math.max(3, rim * 0.22);
       context.stroke();
     } finally {
       context.restore();

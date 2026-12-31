@@ -6,7 +6,8 @@ import { watch_browser } from "./browser.js";
 import { dispatcher } from "./dispatch.js";
 import { destination } from "./doors.js";
 import { key, names, uint } from "./names.js";
-import { discard, mount, park, release } from "./residency.js";
+import { release } from "./residency.js";
+import { rooms_for } from "./shadow.js";
 
 export { ZONE_RING };
 export { atlas_doors } from "./doors.js";
@@ -14,6 +15,11 @@ export { create_zone_preparer } from "./warm.js";
 
 // Install after the host has painted its static document. No boot, fetch or
 // history mutation on import. An unavailable engine leaves all links native.
+//
+// `isolation: "shadow"` gives each zone its own shadow root and keeps the
+// zones that the reader left in the document, occluded. With the burn
+// transition the old zone then burns away over the live new zone, also on
+// Back and Forward. Hooks: on_enter, on_occlude, on_resume, on_evict.
 export function create_zone_router(options = {}) {
   const { document: doc = globalThis.document, selector = "main", max_bytes = 0 } = options;
   const view = doc?.defaultView;
@@ -45,8 +51,8 @@ function connect(options, e, doc, active) {
   const restoration = view.history.scrollRestoration;
 
   const lifetime = new AbortController();
-  const gpu = gpu_lifecycle(doc);
   const transition = create_page_transition({ mode: options.mode, ...options.transition, document: doc });
+  const rooms = rooms_for(doc, options, api);
 
   let warmed = false;
 
@@ -61,8 +67,8 @@ function connect(options, e, doc, active) {
     }
   }
 
-  const commands = dispatcher(view, options, api, pages, urls, transition, {
-    change, error, idle: () => browser.request_idle(),
+  const commands = dispatcher(view, rooms.options, api, pages, urls, transition, {
+    change, error, rooms, active: () => active, idle: () => browser.request_idle(),
   });
 
   function hint(href, priority = 1) {
@@ -92,11 +98,11 @@ function connect(options, e, doc, active) {
     else view.location.assign(url);
   }
 
-  function swap(page, previous, frozen, restored, url) {
+  function swap(page, previous, frozen, restored, job) {
     function publish() {
       try {
         options.before_swap?.({
-          id: page.id, url, previous_root: previous.root, root: page.root, prepared: page.prepared, restored,
+          id: page.id, url: job.url, previous_root: previous.root, root: page.root, prepared: page.prepared, restored,
         });
       } catch (error) {
         const pictures = page.frozen;
@@ -106,7 +112,7 @@ function connect(options, e, doc, active) {
       } finally {
         // History already changed. Leave readable HTML unless the host left.
         if (!lifetime.signal.aborted) {
-          previous.root.replaceWith(page.root);
+          rooms.place(previous, page);
           doc.title = page.title;
         }
       }
@@ -119,12 +125,13 @@ function connect(options, e, doc, active) {
     frozen.detach();
     if (lifetime.signal.aborted) return;
 
-    gpu.swap(() => {
+    // One lifecycle for each document: the transition above uses it too.
+    gpu_lifecycle(doc).swap(() => {
       if (lifetime.signal.aborted) return;
 
       try {
         publish();
-        if (!lifetime.signal.aborted) mount(page, options, router, restored);
+        if (!lifetime.signal.aborted) rooms.enter(previous, page, job, restored, router);
       } finally {
         if (!lifetime.signal.aborted) browser.after_paint(page.root);
       }
@@ -134,10 +141,11 @@ function connect(options, e, doc, active) {
   function change(job) {
     const { id, token, url } = job;
     const page = job.page ?? pages.get(id);
-    const restored = api.zone_ring(id) === ZONE_RING.PARKED;
+    // Parked or occluded.
+    const restored = api.zone_ring(id) >= ZONE_RING.PARKED;
 
     const previous = active;
-    const frozen = previous !== page ? park(previous, view) : null;
+    const frozen = previous !== page ? rooms.hold(previous) : null;
 
     if (!api.zone_commit(id, token, frozen?.bytes ?? 0)) {
       release(frozen);
@@ -161,11 +169,11 @@ function connect(options, e, doc, active) {
     }
 
     job.page = undefined;
-    if (frozen) swap(page, previous, frozen, restored, url);
+    if (frozen) swap(page, previous, frozen, restored, job);
     if (lifetime.signal.aborted) return false;
 
     const scroll = job.pop && urls.get(id).scroll;
-    scroll_to_target(view, url, scroll);
+    scroll_to_target(view, url, scroll, target => rooms.find(page, target));
     if (frozen) options.on_change?.({ id, url, root: page.root, prepared: page.prepared, restored });
 
     return true;
@@ -180,7 +188,7 @@ function connect(options, e, doc, active) {
 
     if (restoration) view.history.scrollRestoration = restoration;
     commands.stop();
-    for (const page of pages.values()) discard(page);
+    rooms.dispose(active, pages.values());
 
     pages.clear();
     clear();
@@ -220,7 +228,7 @@ function connect(options, e, doc, active) {
   try {
     if (restoration) view.history.scrollRestoration = "manual";
     browser.after_paint(active.root);
-    mount(active, options, router, false);
+    rooms.start(active, router);
 
     return router;
   } catch (cause) {
@@ -229,7 +237,7 @@ function connect(options, e, doc, active) {
   }
 }
 
-function scroll_to_target(view, url, saved) {
+function scroll_to_target(view, url, saved, find) {
   const hash = new URL(url).hash;
   if (!hash) return saved ? view.scrollTo(...saved) : view.scrollTo(0, 0);
 
@@ -239,7 +247,7 @@ function scroll_to_target(view, url, saved) {
   try { target = decodeURIComponent(id); }
   catch { target = id; }
 
-  const element = view.document.getElementById(target);
+  const element = find(target);
   if (element) element.scrollIntoView();
   else view.scrollTo(0, 0);
 }

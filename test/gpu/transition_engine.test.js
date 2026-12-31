@@ -29,14 +29,14 @@ test("the inline engine exposes the transition ABI", () => {
   const { api } = engine({});
 
   for (const name of [
-    "start", "mark_ready", "tick", "commit_swap", "cancel", "phase", "progress",
+    "start", "start_reveal", "mark_ready", "tick", "commit_swap", "cancel", "phase", "progress",
     "mode", "origin_x", "origin_y", "seed", "token",
   ]) {
     expect(typeof api[`transition_${name}`]).toBe("function");
   }
 
   expect(phase).toEqual({ IDLE: 0, COVERING: 1, HOLDING: 2, SWAP_READY: 3, REVEALING: 4 });
-  expect(mode).toEqual({ COVER: 0, REVEAL: 1 });
+  expect(mode).toEqual({ COVER: 0, REVEAL: 1, THROUGH: 2 });
   expect(action).toEqual({ NONE: 0, DRAW: 1, SWAP: 2, HIDE: 4 });
 });
 

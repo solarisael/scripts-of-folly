@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { gpu_lifecycle } from "../src/gpu/admission.js";
 import { shared_gpu } from "../src/gpu/shared.js";
 import { open_burn_painter } from "../src/transitions/burn_painter.js";
-import { create_soft_burn_painter } from "../src/transitions/burn_soft.js";
+import { create_soft_burn_painter, edge_sizes, through_clip, through_front } from "../src/transitions/burn_soft.js";
 import { burn_surfaces } from "../src/transitions/burn_surfaces.js";
 
 const frame = {
@@ -54,13 +54,95 @@ test("the ragged front follows the click and cuts a hole only on reveal", () => 
   for (const mode of [0, 1]) {
     const { painter, points, calls } = fixture();
     painter.draw({ ...frame, mode, progress: 0.5 });
-    // The opposite corner is 800 px away. Cover travels linearly.
+    // The opposite corner is 800 px away. Cover travels linearly. At this
+    // size the rim is 18 px and the front is ragged by 36 px.
     const radii = points.map(([x, y]) => Math.hypot(x, y));
-    expect(Math.min(...radii)).toBeGreaterThan(mode ? 140 : 387);
-    expect(Math.max(...radii)).toBeLessThan(mode ? 180 : 413);
-    expect(Math.max(...radii) - Math.min(...radii)).toBeGreaterThan(15);
+    expect(Math.min(...radii)).toBeGreaterThan(mode ? 135 : 381);
+    expect(Math.max(...radii)).toBeLessThan(mode ? 173 : 419);
+    expect(Math.max(...radii) - Math.min(...radii)).toBeGreaterThan(24);
     expect(calls.at(-2)).toEqual(["fill", mode ? "destination-out" : undefined]);
-    expect(calls.at(-1)).toEqual(["stroke", "#c8a96b"]);
+    expect(calls.at(-1)).toEqual(["stroke", "#edb54c"]);
+  }
+});
+
+test("the rim and the ragged edge scale with the short side between their limits", () => {
+  expect(edge_sizes(640, 480)).toEqual({ rim: 18, ragged: 36 });
+  expect(edge_sizes(5120, 2880)).toEqual({ rim: 44, ragged: 96 });
+
+  // An ultrawide desktop: more than twice the old fixed 14 px line.
+  const { rim, ragged } = edge_sizes(3416, 1305);
+  expect(rim).toBeCloseTo(31.32, 5);
+  expect(ragged).toBeCloseTo(71.775, 5);
+  expect(edge_sizes(1305, 3416)).toEqual({ rim, ragged });
+});
+
+const wide = { ...frame, origin_x: 1200, origin_y: 500, view_width: 3416, view_height: 1305, mode: 2 };
+
+function hole(clip) {
+  const points = clip.slice("polygon(evenodd,".length, -1).split(",")
+    .map(point => point.split(" ").map(value => Number(value.slice(0, -2))));
+
+  return { viewport: points.slice(0, 5), hole: points.slice(5) };
+}
+
+test("a direct burn cuts the old page on the front that the painters draw", () => {
+  expect(through_clip({ ...wide, progress: 0 })).toBe("none");
+
+  const picture = { ...wide, progress: 0.4 };
+  const front = through_front(picture);
+  const { viewport, hole: points } = hole(through_clip(picture));
+
+  expect(viewport).toEqual([[0, 0], [3416, 0], [3416, 1305], [0, 1305], [0, 0]]);
+  expect(points).toHaveLength(97);
+  expect(points.at(-1)).toEqual(points[0]);
+
+  // Farthest corner 2216 + 805 = 2357.6 px; margin 3 rims + half the rag.
+  const middle = 0.4 * (Math.hypot(2216, 805) + 2 * 129.8475) - 129.8475;
+  const radii = points.map(([x, y]) => Math.hypot(x - 1200, y - 500));
+
+  points.forEach(([x, y], i) => {
+    const angle = Math.atan2(y - 500, x - 1200);
+
+    expect(Math.abs(radii[i] - front(angle))).toBeLessThan(0.2);
+    expect(Math.abs(radii[i] - middle)).toBeLessThanOrEqual(71.775 / 2 + 0.1);
+  });
+  expect(Math.max(...radii) - Math.min(...radii)).toBeGreaterThan(40);
+
+  // A different seed turns the lobes, so two burns do not look the same.
+  expect(through_clip({ ...picture, seed: 0x01020304 })).not.toBe(through_clip(picture));
+});
+
+test("the cut moves with the element and ends past every corner", () => {
+  const picture = { ...wide, progress: 0.4 };
+  const moved = hole(through_clip(picture, 300, -40));
+  const fixed = hole(through_clip(picture));
+
+  expect(moved.viewport).toEqual([[-300, 40], [3116, 40], [3116, 1345], [-300, 1345], [-300, 40]]);
+  moved.hole.forEach(([x, y], i) => {
+    expect(x).toBeCloseTo(fixed.hole[i][0] - 300, 5);
+    expect(y).toBeCloseTo(fixed.hole[i][1] + 40, 5);
+  });
+
+  // At the end the whole band is outside the viewport.
+  const front = through_front({ ...wide, progress: 1 });
+  for (let i = 0; i < 360; i++)
+    expect(front(i * Math.PI / 180)).toBeGreaterThan(Math.hypot(2216, 805) + 3 * 31.32 - 0.01);
+});
+
+test("the 2D painter draws a direct burn as a band and never as paper", () => {
+  for (const [progress, strokes] of [[0, 0], [0.4, 3], [1, 0]]) {
+    const { painter, points, calls } = fixture();
+    painter.draw({ ...wide, progress });
+
+    expect(calls.filter(([name]) => name === "paper" || name === "fill")).toEqual([]);
+    expect(calls.filter(([name]) => name === "stroke")).toEqual(
+      [["stroke", "#6b1c08"], ["stroke", "#edb54c"], ["stroke", "#fff0bd"]].slice(0, strokes));
+
+    if (!strokes) continue;
+
+    const front = through_front({ ...wide, progress });
+    for (const [x, y] of points)
+      expect(Math.hypot(x - 1200, y - 500)).toBeCloseTo(front(Math.atan2(y - 500, x - 1200)), 6);
   }
 });
 
@@ -223,6 +305,16 @@ test("WebGPU transfers each completed bitmap without a 2D copy or a redundant re
   expect(canvas.transfers[0]).toBe(state.frames[0]);
   expect(state.burn.viewport).toEqual([640, 480]);
   expect(state.burn.pixel).toEqual([2, 2]);
+  expect([state.burn.rim, state.burn.ragged]).toEqual([18, 36]);
+
+  painter.draw({ ...full, view_width: 3416, view_height: 1305, mode: 2 });
+  expect(state.burn.mode).toBe(2);
+  expect(state.burn.rim).toBeCloseTo(31.32, 5);
+  expect(state.burn.ragged).toBeCloseTo(71.775, 5);
+  canvas.sizes.length = 0;
+  canvas.transfers.length = 0;
+  state.frames.length = 0;
+  painter.draw(full);
 
   painter.draw(full);
   painter.draw({ ...full, view_width: 751 });

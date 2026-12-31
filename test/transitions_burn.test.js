@@ -694,3 +694,200 @@ test("join skips the native animation and removes a waiting cover", async () => 
   expect(b.api.transition_phase()).toBe(phase.IDLE);
   b.transition.dispose();
 });
+
+// The layers of a direct burn, as a zone router supplies them.
+function layers() {
+  const calls = [];
+
+  return {
+    calls,
+    begin() { calls.push("begin"); },
+    frame(frame) { calls.push(frame.progress); },
+    done() { calls.push("done"); },
+  };
+}
+
+test("a direct burn changes the page at once and burns the old page with no paper", async () => {
+  const starts = [], chrome = [];
+  const b = book({
+    through_ms: 200, on_transition_start: detail => starts.push(detail), burn_chrome: frame => chrome.push(frame),
+  });
+  const { api, transition, tick, draws, events, writes, clears } = b;
+  const old = layers();
+  let changed = 0;
+
+  await transition.warm();
+  draws.length = 0;
+
+  const done = transition.run(() => { changed++; expect(old.calls).toEqual(["begin"]); }, { origin: [0.25, 0.5], through: old });
+
+  // Back and Forward need the new page live before the listener returns.
+  expect(changed).toBe(1);
+  await Promise.resolve();
+
+  expect([api.transition_phase(), api.transition_mode()]).toEqual([phase.REVEALING, mode.THROUGH]);
+  expect(starts).toEqual([{ mode: "burn", direct: true, origin: [200, 300] }]);
+  expect(events).toEqual([["started", { mode: "burn", painter: "host", direct: true }]]);
+  expect(draws).toHaveLength(1);
+  expect(draws[0]).toMatchObject({ mode: mode.THROUGH, progress: 0, origin_x: 200, origin_y: 300 });
+  expect(old.calls).toEqual(["begin", 0]);
+
+  // The burn is above the chrome of a host that burns its chrome.
+  expect(writes).toContainEqual(["zIndex", "70"]);
+  expect(chrome[0].clip()).toBe("none");
+
+  for (const time of [50, 100, 150]) await tick(time);
+
+  const seen = draws.map(frame => frame.progress);
+  expect(seen).toEqual([0, 0.15625, 0.5, 0.84375]);
+  expect(draws.every(frame => frame.mode === mode.THROUGH)).toBe(true);
+  expect(old.calls).toEqual(["begin", ...seen]);
+  expect(chrome.map(frame => frame.progress)).toEqual(seen);
+  expect(chrome[2].clip(10, 20)).toStartWith("polygon(evenodd,-10px -20px,790px -20px,");
+  expect(b.host.blank).toBe(false);
+
+  await tick(200);
+  await done;
+
+  expect(old.calls).toEqual(["begin", ...seen, "done"]);
+  expect(chrome.at(-1)).toBeNull();
+  expect(api.transition_phase()).toBe(phase.IDLE);
+  expect(b.host.blank).toBe(true);
+  expect(b.host.style.display).toBe("none");
+  expect(clears.at(-1)).toBe("block");
+  expect(events.at(-1)).toEqual(["finished", { mode: "burn", painter: "host", direct: true }]);
+  expect(b.frames.size).toBe(0);
+});
+
+test("a newer direct burn, a paper cover and a cancel each put the old page away once", async () => {
+  for (const next of ["through", "lead", "cancel"]) {
+    const b = book({ through_ms: 200 });
+    const { api, transition, tick } = b;
+    const first = layers(), second = layers();
+
+    const done = transition.run(() => {}, { through: first });
+    await Promise.resolve();
+    await tick(50);
+    const token = api.transition_token();
+
+    if (next === "through") transition.run(() => {}, { through: second });
+    else if (next === "lead") transition.lead([0.5, 0.5]);
+    else transition.cancel();
+
+    expect(first.calls).toEqual(["begin", 0, 0.15625, "done"]);
+    await done;
+    await tick(100);
+    expect(first.calls.filter(call => call === "done")).toHaveLength(1);
+    expect(api.transition_tick(token, 100)).toBe(0);
+
+    if (next === "through") {
+      expect(second.calls).toEqual(["begin", 0, 0.15625]);
+      expect(api.transition_mode()).toBe(mode.THROUGH);
+    } else if (next === "lead") {
+      expect([api.transition_phase(), api.transition_mode()]).toEqual([phase.COVERING, mode.COVER]);
+      expect(api.transition_progress()).toBe(0.5);
+    } else {
+      expect(api.transition_phase()).toBe(phase.IDLE);
+      expect(b.host.style.display).toBe("none");
+    }
+
+    transition.dispose();
+    if (next === "through") expect(second.calls.at(-1)).toBe("done");
+  }
+});
+
+test("a navigation that arrives during the change of a direct burn ends it before the first frame", async () => {
+  const b = book({ through_ms: 200 });
+  const { api, transition } = b;
+  const first = layers(), second = layers();
+  const gate = Promise.withResolvers();
+
+  const done = transition.run(() => gate.promise, { through: first });
+  expect(first.calls).toEqual(["begin"]);
+
+  const next = transition.run(() => {}, { through: second });
+  expect(first.calls).toEqual(["begin", "done"]);
+
+  gate.resolve();
+  await done;
+  await Promise.resolve();
+
+  expect(first.calls).toEqual(["begin", "done"]);
+  expect(second.calls).toEqual(["begin", 0]);
+  expect(api.transition_phase()).toBe(phase.REVEALING);
+
+  transition.dispose();
+  await next;
+});
+
+test("a failed change, a hidden document and device loss never leave the old page on top", async () => {
+  const failed = book({ through_ms: 200 });
+  const old = layers();
+
+  await expect(failed.transition.run(() => { throw new Error("mount failed"); }, { through: old })).rejects.toThrow("mount failed");
+  expect(old.calls).toEqual(["begin", "done"]);
+  expect(failed.api.transition_phase()).toBe(phase.IDLE);
+  expect(failed.events).toEqual([]);
+
+  const hidden = book({ through_ms: 200, hidden: true });
+  const unseen = layers();
+  let changed = 0;
+
+  await hidden.transition.run(() => { changed++; }, { through: unseen });
+  expect(changed).toBe(1);
+  expect(unseen.calls).toEqual(["begin", "done"]);
+  expect(hidden.draws).toEqual([]);
+
+  for (const event of ["lost", "hide", "stop"]) {
+    const b = book({ through_ms: 200 });
+    const layer = layers();
+    const done = b.transition.run(() => {}, { through: layer });
+
+    await Promise.resolve();
+    await b.tick(50);
+
+    if (event === "lost") engine(b.doc).lost(new Error("lost"));
+    else if (event === "hide") b.doc.defaultView.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    else gpu_lifecycle(b.doc).stop();
+
+    await done;
+    expect(layer.calls).toEqual(["begin", 0, 0.15625, "done"]);
+    expect(b.host.style.display).toBe("none");
+    expect(b.frames.size).toBe(0);
+  }
+});
+
+test("a failed painter gives the rest of a direct burn to the 2D band", async () => {
+  const b = book({ through_ms: 200 });
+  const old = layers();
+
+  await b.transition.warm();
+  const done = b.transition.run(() => {}, { through: old });
+
+  await Promise.resolve();
+  b.fail();
+  await b.tick(50);
+  await b.tick(100);
+
+  expect(old.calls).toEqual(["begin", 0, 0.15625, 0.5]);
+  expect(b.releases).toBe(1);
+  expect(b.fills).toEqual([]); // a band has no paper
+
+  await b.tick(150);
+  await b.tick(200);
+  await done;
+  expect(old.calls.at(-1)).toBe("done");
+});
+
+test("reduced motion and the other modes change the page and leave the layers alone", async () => {
+  for (const options of [{ reduced: true }, { mode: () => "off" }]) {
+    const b = book(options);
+    const old = layers();
+    let changed = 0;
+
+    await b.transition.run(() => { changed++; }, { through: old });
+    expect(changed).toBe(1);
+    expect(old.calls).toEqual([]);
+    expect(b.draws).toEqual([]);
+  }
+});

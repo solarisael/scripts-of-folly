@@ -13,6 +13,8 @@ pub const TRANSITION_ACTION_HIDE: u32 = 4;
 
 pub const TRANSITION_MODE_COVER: u32 = 0;
 pub const TRANSITION_MODE_REVEAL: u32 = 1;
+// One beat with no paper: the old page burns away over the live new page.
+pub const TRANSITION_MODE_THROUGH: u32 = 2;
 
 #[derive(Default)]
 #[cfg_attr(test, derive(Clone, Debug, PartialEq))]
@@ -123,9 +125,26 @@ impl State {
             }
             TRANSITION_PHASE_HOLDING | TRANSITION_PHASE_SWAP_READY => self.contour(TRANSITION_PHASE_HOLDING, 1.0),
 
-            TRANSITION_PHASE_REVEALING => self.close(cover_ms, now),
+            // Only a paper reveal has a hole to close.
+            TRANSITION_PHASE_REVEALING if self.mode == TRANSITION_MODE_REVEAL => self.close(cover_ms, now),
             _ => self.cover(cover_ms, now),
         }
+
+        self.serial
+    }
+
+    // The new page is already live under the old one. No paper, no swap:
+    // the single beat starts at once and ends the transition.
+    fn reveal(&mut self, origin: (f32, f32), reveal_ms: f64, now: f64) -> u32 {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.ready = false;
+
+        self.next_origin = origin;
+        self.reveal_ms = reveal_ms;
+
+        self.contour(TRANSITION_PHASE_REVEALING, 0.0);
+        self.mode = TRANSITION_MODE_THROUGH;
+        self.beat(reveal_ms, now);
 
         self.serial
     }
@@ -183,6 +202,10 @@ engine_api! {
         if self.stopped || self.hidden { return 0; }
 
         self.transition.start((coordinate(origin_x), coordinate(origin_y)), cover_ms, reveal_ms, now_ms)
+    }
+    fn transition_start_reveal(&mut self, origin_x: f32, origin_y: f32, reveal_ms: f64, now_ms: f64) -> u32 {
+        if self.stopped || self.hidden { return 0; }
+        self.transition.reveal((coordinate(origin_x), coordinate(origin_y)), reveal_ms, now_ms)
     }
     fn transition_mark_ready(&mut self, token: u32) -> u32 {
         let state = &mut self.transition;
@@ -743,5 +766,203 @@ mod tests {
             assert!((last..=1.0).contains(&p));
             last = p;
         }
+    }
+}
+
+#[cfg(test)]
+mod through {
+    use super::{
+        TRANSITION_ACTION_DRAW as DRAW, TRANSITION_ACTION_HIDE as HIDE, TRANSITION_ACTION_NONE as NONE,
+        TRANSITION_ACTION_SWAP as SWAP, TRANSITION_MODE_COVER as COVER, TRANSITION_MODE_THROUGH as THROUGH,
+        TRANSITION_PHASE_COVERING as COVERING, TRANSITION_PHASE_HOLDING as HOLDING, TRANSITION_PHASE_IDLE as IDLE,
+        TRANSITION_PHASE_REVEALING as REVEALING,
+    };
+    use crate::DocumentEngine;
+
+    fn idle(e: &mut DocumentEngine, old: u32) {
+        assert_eq!(e.transition_phase(), IDLE);
+        assert_eq!(e.transition_token(), 0);
+        assert_eq!(e.transition_tick(old, 1e6), NONE);
+        assert_eq!(e.transition_cancel(old), NONE);
+    }
+
+    #[test]
+    fn a_direct_reveal_is_one_monotone_beat_with_no_cover_and_no_swap() {
+        let mut e = DocumentEngine::new();
+        let t = e.transition_start_reveal(120.0, 80.0, 580.0, 1000.0);
+
+        assert_ne!(t, 0);
+        assert_eq!((e.transition_phase(), e.transition_mode(), e.transition_progress()), (REVEALING, THROUGH, 0.0));
+        assert_eq!((e.transition_origin_x(), e.transition_origin_y()), (120.0, 80.0));
+        assert_eq!(e.transition_token(), t);
+
+        // The page under the burn is already live. Nothing waits for it.
+        assert_eq!(e.transition_mark_ready(t), NONE);
+        assert_eq!(e.transition_commit_swap(t, 1000.0), NONE);
+
+        let seed = e.transition_seed();
+        let mut last = 0.0;
+        for ms in (1008..1580).step_by(8) {
+            assert_eq!(e.transition_tick(t, f64::from(ms)), DRAW);
+            let p = e.transition_progress();
+
+            assert!(p >= last && p < 1.0, "{last} -> {p} at {ms}");
+            assert_eq!((e.transition_phase(), e.transition_mode(), e.transition_seed()), (REVEALING, THROUGH, seed));
+            last = p;
+        }
+
+        assert_eq!(e.transition_tick(t, 1290.0), DRAW); // a backward tick adds no time
+        assert!(last > 0.99);
+        assert_eq!(e.transition_tick(t, 1870.0), HIDE);
+        assert_eq!(e.transition_progress(), 1.0);
+        idle(&mut e, t);
+    }
+
+    #[test]
+    fn half_the_beat_is_half_the_burn() {
+        let mut e = DocumentEngine::new();
+        let t = e.transition_start_reveal(0.0, 0.0, 400.0, 0.0);
+
+        for (now, expected) in [(100.0, 0.15625), (200.0, 0.5), (300.0, 0.84375)] {
+            assert_eq!(e.transition_tick(t, now), DRAW);
+            assert_eq!(e.transition_progress(), expected);
+        }
+    }
+
+    #[test]
+    fn a_direct_reveal_takes_the_canvas_from_every_paper_phase() {
+        for stage in 0..4 {
+            let mut e = DocumentEngine::new();
+            let old = e.transition_start(1.0, 2.0, 100.0, 100.0, 0.0);
+
+            if stage >= 1 { e.transition_tick(old, 100.0); }
+            if stage >= 2 { e.transition_mark_ready(old); }
+            if stage >= 3 {
+                e.transition_commit_swap(old, 100.0);
+                e.transition_tick(old, 150.0);
+            }
+
+            let before = e.transition_seed();
+            let t = e.transition_start_reveal(9.0, 8.0, 200.0, 150.0);
+
+            assert!(t > old);
+            assert_eq!((e.transition_phase(), e.transition_mode(), e.transition_progress()), (REVEALING, THROUGH, 0.0));
+            assert_eq!((e.transition_origin_x(), e.transition_origin_y()), (9.0, 8.0));
+            assert_ne!(e.transition_seed(), before);
+
+            for stale in [e.transition_tick(old, 160.0), e.transition_mark_ready(old), e.transition_commit_swap(old, 160.0), e.transition_cancel(old)] {
+                assert_eq!(stale, NONE);
+            }
+            assert_eq!(e.transition_tick(t, 250.0), DRAW);
+            assert_eq!(e.transition_progress(), 0.5);
+        }
+    }
+
+    #[test]
+    fn a_second_direct_reveal_starts_again_from_its_own_origin() {
+        let mut e = DocumentEngine::new();
+        let old = e.transition_start_reveal(1.0, 2.0, 200.0, 0.0);
+        e.transition_tick(old, 100.0);
+
+        let t = e.transition_start_reveal(3.0, 4.0, 200.0, 100.0);
+        assert_eq!((e.transition_progress(), e.transition_origin_x()), (0.0, 3.0));
+        assert_eq!(e.transition_tick(old, 150.0), NONE);
+        assert_eq!(e.transition_tick(t, 200.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.5);
+        assert_eq!(e.transition_tick(t, 300.0), HIDE);
+        idle(&mut e, t);
+    }
+
+    #[test]
+    fn a_paper_cover_over_a_direct_reveal_starts_a_new_contour() {
+        let mut e = DocumentEngine::new();
+        let old = e.transition_start_reveal(1.0, 2.0, 200.0, 0.0);
+        e.transition_tick(old, 100.0);
+        let seed = e.transition_seed();
+
+        // There is no hole in paper to close. The cover grows from nothing.
+        let t = e.transition_start(5.0, 6.0, 100.0, 100.0, 100.0);
+        assert_eq!((e.transition_phase(), e.transition_mode(), e.transition_progress()), (COVERING, COVER, 0.0));
+        assert_eq!((e.transition_origin_x(), e.transition_origin_y()), (5.0, 6.0));
+        assert_ne!(e.transition_seed(), seed);
+
+        assert_eq!(e.transition_tick(old, 150.0), NONE);
+        assert_eq!(e.transition_tick(t, 150.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.5);
+        assert_eq!(e.transition_tick(t, 200.0), DRAW);
+        assert_eq!(e.transition_phase(), HOLDING);
+        assert_eq!(e.transition_mark_ready(t), SWAP);
+    }
+
+    #[test]
+    fn interruptions_retire_a_direct_reveal_and_a_hidden_document_refuses_one() {
+        for event in 0..5 {
+            let mut e = DocumentEngine::new();
+            let t = e.transition_start_reveal(1.0, 2.0, 200.0, 0.0);
+            e.transition_tick(t, 50.0);
+
+            match event {
+                0 => { e.on_device_lost(); }
+                1 => e.engine_stop(),
+                2 => e.page_hide(true),
+                3 => e.page_hide(false),
+                _ => e.visibility_changed(true),
+            }
+
+            idle(&mut e, t);
+            assert_eq!(e.transition_progress(), 0.15625);
+            assert_eq!(e.transition_start_reveal(1.0, 2.0, 200.0, 60.0) == 0, matches!(event, 1 | 2 | 4));
+        }
+
+        // A route swap keeps the beat: the host mounts the new page inside one.
+        let mut e = DocumentEngine::new();
+        let t = e.transition_start_reveal(1.0, 2.0, 200.0, 0.0);
+        e.route_swap();
+        e.route_swapped();
+        assert_eq!(e.transition_tick(t, 100.0), DRAW);
+        assert_eq!(e.transition_progress(), 0.5);
+    }
+
+    #[test]
+    fn bad_clocks_durations_and_coordinates_end_the_beat_without_a_trap() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let mut e = DocumentEngine::new();
+            let t = e.transition_start_reveal(f32::NAN, f32::INFINITY, 200.0, bad);
+            assert_eq!((e.transition_origin_x(), e.transition_origin_y()), (0.0, 0.0));
+            assert_eq!(e.transition_tick(t, 0.0), HIDE);
+            idle(&mut e, t);
+
+            let t = e.transition_start_reveal(1.0, 2.0, bad, 0.0);
+            assert_eq!(e.transition_tick(t, 0.0), HIDE);
+            idle(&mut e, t);
+
+            let t = e.transition_start_reveal(1.0, 2.0, 200.0, 0.0);
+            assert_eq!(e.transition_tick(t, bad), HIDE);
+            idle(&mut e, t);
+        }
+
+        let mut e = DocumentEngine::new();
+        let t = e.transition_start_reveal(1.0, 2.0, 0.0, 0.0);
+        assert_eq!(e.transition_tick(t, 0.0), HIDE);
+    }
+
+    #[test]
+    fn a_hitch_is_clamped_and_a_stall_ends_the_beat() {
+        let mut e = DocumentEngine::new();
+        let t = e.transition_start_reveal(0.0, 0.0, 400.0, 2000.0);
+
+        assert_eq!(e.transition_tick(t, 2900.0), DRAW); // 900 ms counts as 100 ms
+        assert_eq!(e.transition_progress(), 0.15625);
+        assert_eq!(e.transition_tick(t, 4000.0), HIDE); // a stall past 1 s
+        idle(&mut e, t);
+    }
+
+    #[test]
+    fn the_token_skips_zero_at_the_wrap() {
+        let mut e = DocumentEngine::new();
+        e.transition.serial = u32::MAX - 1;
+
+        assert_eq!(e.transition_start_reveal(0.0, 0.0, 10.0, 0.0), u32::MAX);
+        assert_eq!(e.transition_start_reveal(0.0, 0.0, 10.0, 0.0), 1);
     }
 }

@@ -158,7 +158,7 @@ export function watch_browser(doc, api, signal, hooks) {
   }
 
   function approach(event) {
-    const link = event.target?.closest?.("a[href]");
+    const link = (event.composedPath?.()[0] ?? event.target)?.closest?.("a[href]");
     const url = link && link_url(doc, link);
     if (url) hint(url, 3);
   }

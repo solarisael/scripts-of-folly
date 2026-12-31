@@ -88,7 +88,7 @@ export function burn_surfaces(doc, z_index, open_burn_painter) {
   function can_change(frame) {
     if (visible !== soft || !visible) return true;
 
-    return frame.mode === TRANSITION_MODE.REVEAL ? frame.progress <= 0 : frame.progress >= 1;
+    return frame.mode === TRANSITION_MODE.COVER ? frame.progress >= 1 : frame.progress <= 0;
   }
 
   function draw_primary(frame) {

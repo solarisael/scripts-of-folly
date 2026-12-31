@@ -85,9 +85,11 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     job.burn = transition.mode() === "burn";
   }
 
+  // A direct burn has no paper to lead with. The old zone stays until the
+  // new one is ready under it.
   function lead(job) {
     claim(job);
-    transition.lead(job.origin);
+    if (!(hooks.rooms.direct && job.burn)) transition.lead(job.origin);
   }
 
   function apply(job) {
@@ -118,7 +120,10 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
   }
 
   function ready(job) {
-    if (job.pop && !job.page) {
+    const through = transition.mode() === "burn" ? hooks.rooms.layers(job, hooks.active()) : undefined;
+
+    // A direct burn changes the page before its first await.
+    if (job.pop && !job.page && !through) {
       // A cached root must be live before the popstate listener returns.
       owner = 0;
       transition.cancel();
@@ -127,7 +132,7 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
     }
 
     claim(job);
-    transition.run(() => apply(job), { origin: job.origin }).catch(error => failed(job, error));
+    transition.run(() => apply(job), { origin: job.origin, through }).catch(error => failed(job, error));
   }
 
   function dispatch(action, id, token) {
@@ -153,6 +158,7 @@ export function dispatcher(view, options, api, pages, urls, transition, hooks) {
       case ZONE_ACTION.EVICT: {
         const page = pages.get(id);
         pages.delete(id);
+        hooks.rooms.evict(page);
         discard(page);
         break;
       }

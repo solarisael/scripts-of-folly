@@ -611,3 +611,75 @@ fn stale_epochs_and_stopped_routers_cannot_reuse_a_request() {
     assert!(!e.zone_start(1, 1, 1, 1, 0.0));
 }
 
+
+#[test]
+fn occlusion_marks_a_parked_zone_and_keeps_its_budget_and_order() {
+    let mut e = DocumentEngine::new();
+    assert!(e.zone_start(1, 2, 0, 0, 0.0));
+
+    let go = |e: &mut DocumentEngine, id: u32| {
+        let token = e.zone_navigate(id);
+        loop {
+            match e.zone_next() {
+                ZONE_ACTION_FETCH => assert!(e.zone_fetched(id, token, 10.0)),
+                ZONE_ACTION_READY => break,
+                ZONE_ACTION_EVICT => {}
+                other => panic!("unexpected action {other}"),
+            }
+        }
+        assert!(e.zone_commit(id, token, 10.0));
+    };
+
+    // Only a parked zone can be occluded.
+    for id in [0, 1, 2, 99] {
+        assert!(!e.zone_set_occluded(id, true));
+    }
+
+    go(&mut e, 2);
+    assert_eq!(e.zone_ring(1), ZONE_RING_PARKED);
+    assert!(e.zone_set_occluded(1, true));
+    assert_eq!(e.zone_ring(1), ZONE_RING_OCCLUDED);
+    assert!(e.zone_known(1) && e.zone_visited(1));
+
+    assert!(e.zone_set_occluded(1, false));
+    assert_eq!(e.zone_ring(1), ZONE_RING_PARKED);
+    assert!(e.zone_set_occluded(1, true));
+
+    // A swap and a BFCache freeze keep the room. The freeze refuses changes.
+    e.route_swap();
+    e.route_swapped();
+    e.page_hide(true);
+    assert!(!e.zone_set_occluded(1, false));
+    e.page_show();
+    assert_eq!(e.zone_ring(1), ZONE_RING_OCCLUDED);
+
+    // The return needs no fetch, and the active zone is never occluded.
+    let token = e.zone_navigate(1);
+    assert_eq!(e.zone_next(), ZONE_ACTION_READY);
+    assert!(e.zone_commit(1, token, 10.0));
+    assert_eq!((e.zone_ring(1), e.zone_ring(2)), (ZONE_RING_ACTIVE, ZONE_RING_PARKED));
+    assert!(!e.zone_set_occluded(1, true));
+
+    // Occluded and parked zones share one limit. The oldest goes first.
+    assert!(e.zone_set_occluded(2, true));
+    go(&mut e, 3);
+    assert!(e.zone_set_occluded(1, true));
+    let token = e.zone_navigate(4);
+    assert_eq!(e.zone_next(), ZONE_ACTION_FETCH);
+    assert!(e.zone_fetched(4, token, 10.0));
+    assert_eq!(e.zone_next(), ZONE_ACTION_READY);
+    assert!(e.zone_commit(4, token, 10.0));
+    assert_eq!((e.zone_next(), e.zone_action_id()), (ZONE_ACTION_EVICT, 2));
+    assert_eq!(e.zone_ring(2), ZONE_RING_COLD);
+    assert_eq!((e.zone_ring(1), e.zone_ring(3)), (ZONE_RING_OCCLUDED, ZONE_RING_PARKED));
+
+    // Device loss evicts the occluded room with the others.
+    e.on_device_lost();
+    let mut evicted = alloc::vec::Vec::new();
+    while e.zone_next() == ZONE_ACTION_EVICT {
+        evicted.push(e.zone_action_id());
+    }
+    evicted.sort_unstable();
+    assert_eq!(evicted, [1, 3]);
+    assert!(!e.zone_set_occluded(1, false));
+}

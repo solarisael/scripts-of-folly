@@ -9,7 +9,7 @@ const freeze = (value) => {
 
 export default /* @__PURE__ */ freeze({
   "version": 2,
-  "wgsl": "struct _vgsl_c0ec43f9__Burn {\n  viewport: vec2f,\n  origin: vec2f,\n  progress: f32,\n  mode: u32,\n  seed: u32,\n  dark: u32,\n  pixel: vec2f, // CSS pixels per sample\n  ragged: f32,\n  rim: f32,\n  paper: vec4f,\n  ink: vec4f,\n};\n@group(0) @binding(0) var<uniform> burn: _vgsl_c0ec43f9__Burn;\n\nfn _vgsl_c0ec43f9__grain(cell: vec2u) -> f32 {\n  return f32(_vgsl_e496e3fd__pcg3d(vec3u(cell, burn.seed)).x >> 8u) * (1.0 / 16777216.0);\n}\n\nfn _vgsl_c0ec43f9__stain_at(point: vec2f) -> f32 {\n  let cell = vec2u(floor(point));\n  let t = fract(point);\n  let s = t * t * (3.0 - 2.0 * t);\n  return mix(mix(_vgsl_c0ec43f9__grain(cell), _vgsl_c0ec43f9__grain(cell + vec2u(1, 0)), s.x),\n             mix(_vgsl_c0ec43f9__grain(cell + vec2u(0, 1)), _vgsl_c0ec43f9__grain(cell + vec2u(1)), s.x), s.y);\n}\n\n@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {\n  let reveal = burn.mode == 1u;\n  let p = burn.progress;\n  let paper = vec4f(burn.paper.rgb, 1.0);\n  if (p <= 0.0) { return select(vec4f(0), paper, reveal); }\n  if (p >= 1.0) { return select(paper, vec4f(0), reveal); }\n\n  let point = position.xy * burn.pixel;\n  let stain = _vgsl_c0ec43f9__stain_at(point * 0.045 + vec2f(9, 3));\n  let reach = max(length(max(burn.origin, burn.viewport - burn.origin)), 1e-4);\n  let distance = length(point - burn.origin) + (stain - 0.5) * burn.ragged;\n  let rim = max(burn.rim, 1e-4);\n  let margin = 0.5 * burn.ragged + rim;\n  let radius = mix(-margin, reach + margin, p);\n  let edge = radius - distance;\n  let aa = max(max(burn.pixel.x, burn.pixel.y), 1e-4);\n  var alpha = smoothstep(-aa, aa, edge);\n  var heat = 1.0 - smoothstep(0.0, rim, edge);\n  if (reveal) {\n    // The last corner gets a quarter beat to break up. Low stains go first.\n    let delay = sqrt(clamp(distance / reach, 0.0, 1.0)) * 0.75;\n    let front = clamp((p - delay) * 4.0, 0.0, 1.0);\n    let retract = 1.0 - smoothstep(0.0, 0.58, front);\n    let erosion = 0.65 * stain + 0.35 * _vgsl_c0ec43f9__stain_at(point * 0.39);\n    let dissolve = smoothstep(0.22, 1.0, front) - erosion * 0.72;\n    let retained = 1.0 - smoothstep(0.08, 0.28, dissolve);\n    alpha = retained;\n    heat = (1.0 - retract) * smoothstep(-0.21, 0.12, dissolve);\n  }\n  let gilt = select(vec3f(162, 94, 42), vec3f(200, 169, 107), burn.dark != 0u) / 255.0;\n  let charred = mix(vec3f(0.24, 0.12, 0.06), burn.ink.rgb, 0.12);\n  let scorch = mix(charred, gilt, smoothstep(0.55, 1.0, heat));\n  let color = mix(burn.paper.rgb, scorch, heat);\n  // The canvas takes premultiplied samples.\n  return vec4f(color * alpha, alpha);\n}\n\n// Noise that gives the same value on WebGPU and on WebGL2, because it hashes\n// integers. fract(sin(x) * 43758.5) does not: at p = an effect size the dot is\n// ~84 000, one fp32 rounding step apart between shader compilers, and the sin\n// amplifies that into a different phase.\n\n/*\npcg3d and the simplex functions include code adapted from @vgpu/wgsl-std 0.4.1.\nThey stay on that version's lattice, which the site's portal ink shares.\n\nMIT License\nCopyright (c) 2025 Vercel, Inc.\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n*/\n\n fn _vgsl_e496e3fd__pcg3d(value: vec3u) -> vec3u {\n  var hashed = value * 1664525u + 1013904223u;\n  hashed.x = hashed.x + hashed.y * hashed.z;\n  hashed.y = hashed.y + hashed.z * hashed.x;\n  hashed.z = hashed.z + hashed.x * hashed.y;\n  hashed = hashed ^ (hashed >> vec3u(16u));\n  hashed.x = hashed.x + hashed.y * hashed.z;\n  hashed.y = hashed.y + hashed.z * hashed.x;\n  hashed.z = hashed.z + hashed.x * hashed.y;\n  hashed = hashed ^ (hashed >> vec3u(16u));\n  return hashed;\n}\n\n// A value in [0, 1) for a point, on a grid of 1/64.\n \n\n\n\n\n\n// Simplex noise, from about -1 to 1.\n \n\n// Three octaves of the simplex noise.\n \n",
+  "wgsl": "struct _vgsl_c0ec43f9__Burn {\n  viewport: vec2f,\n  origin: vec2f,\n  progress: f32,\n  mode: u32, // 2 is a direct burn\n  seed: u32,\n  dark: u32,\n  pixel: vec2f, // CSS pixels per sample\n  ragged: f32,\n  rim: f32,\n  paper: vec4f,\n  ink: vec4f,\n  lobes: vec4f, // cos and sin of two phases\n};\n@group(0) @binding(0) var<uniform> burn: _vgsl_c0ec43f9__Burn;\n\nfn _vgsl_c0ec43f9__grain(cell: vec2u) -> f32 {\n  return f32(_vgsl_e496e3fd__pcg3d(vec3u(cell, burn.seed)).x >> 8u) * (1.0 / 16777216.0);\n}\n\nfn _vgsl_c0ec43f9__stain_at(point: vec2f) -> f32 {\n  let cell = vec2u(floor(point));\n  let t = fract(point);\n  let s = t * t * (3.0 - 2.0 * t);\n  return mix(mix(_vgsl_c0ec43f9__grain(cell), _vgsl_c0ec43f9__grain(cell + vec2u(1, 0)), s.x),\n             mix(_vgsl_c0ec43f9__grain(cell + vec2u(0, 1)), _vgsl_c0ec43f9__grain(cell + vec2u(1)), s.x), s.y);\n}\n\n// Soot at 0, gold, then a hot line at 1. Never dark on dark paper.\nfn _vgsl_c0ec43f9__ember(heat: f32) -> vec3f {\n  let night = burn.dark != 0u;\n  let soot = select(mix(vec3f(0.2, 0.1, 0.05), burn.ink.rgb, 0.12), vec3f(0.42, 0.11, 0.03), night);\n  let gold = select(vec3f(0.72, 0.42, 0.15), vec3f(0.93, 0.71, 0.3), night);\n  let hot = select(vec3f(0.96, 0.74, 0.38), vec3f(1.0, 0.94, 0.74), night);\n  let warm = mix(soot, gold, smoothstep(0.35, 0.78, heat));\n  return mix(warm, hot, smoothstep(0.8, 1.0, heat));\n}\n\n// A complex product adds angles.\nfn _vgsl_c0ec43f9__turn(a: vec2f, b: vec2f) -> vec2f {\n  return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);\n}\n\n// Keep equal to through_front in burn_soft.js.\nfn _vgsl_c0ec43f9__through_edge(point: vec2f, reach: f32, rim: f32) -> f32 {\n  let offset = point - burn.origin;\n  let far = length(offset);\n  let z1 = offset / max(far, 1e-4);\n  let z2 = _vgsl_c0ec43f9__turn(z1, z1);\n  let z3 = _vgsl_c0ec43f9__turn(z2, z1);\n  let z5 = _vgsl_c0ec43f9__turn(z3, z2);\n  let wobble = 0.6 * dot(z3.yx, burn.lobes.xy) + 0.4 * dot(z5.yx, burn.lobes.zw);\n  let margin = 0.5 * burn.ragged + 3.0 * rim;\n  let radius = mix(-margin, reach + margin, burn.progress);\n  return radius + 0.5 * burn.ragged * wobble - far;\n}\n\n// A band on the front. Its opaque core hides the cut of the old page.\nfn _vgsl_c0ec43f9__through(point: vec2f, reach: f32, rim: f32, aa: f32) -> vec4f {\n  let edge = _vgsl_c0ec43f9__through_edge(point, reach, rim);\n  let stain = _vgsl_c0ec43f9__stain_at(point * 0.045 + vec2f(9, 3));\n  let fine = _vgsl_c0ec43f9__stain_at(point * 0.21 + vec2f(5, 17));\n  let core = max(2.0 * aa, 0.55 * rim);\n  let scorch = 1.0 - smoothstep(core, core + rim * (1.0 + 1.4 * stain), -edge);\n  let flake = 1.0 - smoothstep(core, core + rim * (0.4 + fine), edge);\n  let alpha = select(scorch, flake, edge > 0.0);\n  let depth = edge / rim + 0.7 * (stain - 0.5) + 0.3 * (fine - 0.5);\n  let heat = select(1.0 - smoothstep(0.0, 1.6, -depth), 1.0 - 0.5 * smoothstep(0.0, 1.2, depth), depth > 0.0);\n  return vec4f(_vgsl_c0ec43f9__ember(heat) * alpha, alpha);\n}\n\n@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {\n  let through_page = burn.mode == 2u;\n  let reveal = burn.mode == 1u;\n  let p = burn.progress;\n  let paper = vec4f(burn.paper.rgb, 1.0);\n  let empty = p <= 0.0 || p >= 1.0;\n  if (through_page && empty) { return vec4f(0); }\n  if (p <= 0.0) { return select(vec4f(0), paper, reveal); }\n  if (p >= 1.0) { return select(paper, vec4f(0), reveal); }\n\n  let point = position.xy * burn.pixel;\n  let reach = max(length(max(burn.origin, burn.viewport - burn.origin)), 1e-4);\n  let rim = max(burn.rim, 1e-4);\n  let aa = max(max(burn.pixel.x, burn.pixel.y), 1e-4);\n  if (through_page) { return _vgsl_c0ec43f9__through(point, reach, rim, aa); }\n\n  let stain = _vgsl_c0ec43f9__stain_at(point * 0.045 + vec2f(9, 3));\n  let distance = length(point - burn.origin) + (stain - 0.5) * burn.ragged;\n  let margin = 0.5 * burn.ragged + rim;\n  let radius = mix(-margin, reach + margin, p);\n  let edge = radius - distance;\n  var alpha = smoothstep(-aa, aa, edge);\n  var heat = 1.0 - smoothstep(0.0, rim, edge);\n  if (reveal) {\n    // The last corner gets a quarter beat to break up. Low stains go first.\n    let delay = sqrt(clamp(distance / reach, 0.0, 1.0)) * 0.75;\n    let front = clamp((p - delay) * 4.0, 0.0, 1.0);\n    let retract = 1.0 - smoothstep(0.0, 0.58, front);\n    let erosion = 0.65 * stain + 0.35 * _vgsl_c0ec43f9__stain_at(point * 0.39);\n    let dissolve = smoothstep(0.22, 1.0, front) - erosion * 0.72;\n    let retained = 1.0 - smoothstep(0.08, 0.28, dissolve);\n    alpha = retained;\n    heat = (1.0 - retract) * smoothstep(-0.21, 0.12, dissolve);\n  }\n  let color = mix(burn.paper.rgb, _vgsl_c0ec43f9__ember(heat), smoothstep(0.0, 0.4, heat));\n  // The canvas takes premultiplied samples.\n  return vec4f(color * alpha, alpha);\n}\n\n// Noise that gives the same value on WebGPU and on WebGL2, because it hashes\n// integers. fract(sin(x) * 43758.5) does not: at p = an effect size the dot is\n// ~84 000, one fp32 rounding step apart between shader compilers, and the sin\n// amplifies that into a different phase.\n\n/*\npcg3d and the simplex functions include code adapted from @vgpu/wgsl-std 0.4.1.\nThey stay on that version's lattice, which the site's portal ink shares.\n\nMIT License\nCopyright (c) 2025 Vercel, Inc.\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n*/\n\n fn _vgsl_e496e3fd__pcg3d(value: vec3u) -> vec3u {\n  var hashed = value * 1664525u + 1013904223u;\n  hashed.x = hashed.x + hashed.y * hashed.z;\n  hashed.y = hashed.y + hashed.z * hashed.x;\n  hashed.z = hashed.z + hashed.x * hashed.y;\n  hashed = hashed ^ (hashed >> vec3u(16u));\n  hashed.x = hashed.x + hashed.y * hashed.z;\n  hashed.y = hashed.y + hashed.z * hashed.x;\n  hashed.z = hashed.z + hashed.x * hashed.y;\n  hashed = hashed ^ (hashed >> vec3u(16u));\n  return hashed;\n}\n\n// A value in [0, 1) for a point, on a grid of 1/64.\n \n\n\n\n\n\n// Simplex noise, from about -1 to 1.\n \n\n// Three octaves of the simplex noise.\n \n",
   "reflection": {
     "bindings": [
       {
@@ -124,6 +124,17 @@ export default /* @__PURE__ */ freeze({
                   "name": "f32"
                 }
               }
+            },
+            {
+              "name": "lobes",
+              "type": {
+                "kind": "vector",
+                "width": 4,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              }
             }
           ]
         },
@@ -137,7 +148,7 @@ export default /* @__PURE__ */ freeze({
             "mangledName": "_vgsl_c0ec43f9___vgsl_c0ec43f9__Burn"
           },
           "align": 16,
-          "size": 80,
+          "size": 96,
           "members": [
             {
               "name": "viewport",
@@ -409,6 +420,35 @@ export default /* @__PURE__ */ freeze({
                 "align": 16,
                 "size": 16
               }
+            },
+            {
+              "name": "lobes",
+              "offset": 80,
+              "align": 16,
+              "size": 16,
+              "type": {
+                "kind": "vector",
+                "width": 4,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              },
+              "layout": {
+                "name": "lobes",
+                "mangledName": "lobes",
+                "layoutMode": "wgsl-host-shareable-v1",
+                "type": {
+                  "kind": "vector",
+                  "width": 4,
+                  "element": {
+                    "kind": "scalar",
+                    "name": "f32"
+                  }
+                },
+                "align": 16,
+                "size": 16
+              }
             }
           ]
         },
@@ -417,7 +457,7 @@ export default /* @__PURE__ */ freeze({
           "buffer": {
             "type": "uniform",
             "hasDynamicOffset": false,
-            "minBindingSize": 80
+            "minBindingSize": 96
           }
         }
       }
@@ -540,6 +580,17 @@ export default /* @__PURE__ */ freeze({
                 "name": "f32"
               }
             }
+          },
+          {
+            "name": "lobes",
+            "type": {
+              "kind": "vector",
+              "width": 4,
+              "element": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            }
           }
         ]
       }
@@ -555,7 +606,7 @@ export default /* @__PURE__ */ freeze({
           "mangledName": "_vgsl_c0ec43f9___vgsl_c0ec43f9__Burn"
         },
         "align": 16,
-        "size": 80,
+        "size": 96,
         "members": [
           {
             "name": "viewport",
@@ -827,11 +878,40 @@ export default /* @__PURE__ */ freeze({
               "align": 16,
               "size": 16
             }
+          },
+          {
+            "name": "lobes",
+            "offset": 80,
+            "align": 16,
+            "size": 16,
+            "type": {
+              "kind": "vector",
+              "width": 4,
+              "element": {
+                "kind": "scalar",
+                "name": "f32"
+              }
+            },
+            "layout": {
+              "name": "lobes",
+              "mangledName": "lobes",
+              "layoutMode": "wgsl-host-shareable-v1",
+              "type": {
+                "kind": "vector",
+                "width": 4,
+                "element": {
+                  "kind": "scalar",
+                  "name": "f32"
+                }
+              },
+              "align": 16,
+              "size": 16
+            }
           }
         ]
       }
     ]
   },
-  "sourceChecksum": "fnv1a64-utf16le-v1:7ff22618f4c28de3",
+  "sourceChecksum": "fnv1a64-utf16le-v1:d9f16256848cc016",
   "producer": "@vgpu/wgsl/prepare-v2"
 });

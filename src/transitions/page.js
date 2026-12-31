@@ -5,7 +5,10 @@ import { colors_of } from "./colors.js";
 
 // One controller for every mode. "burn" covers the live page with paper and
 // burns through it to the new page: the document engine drives it, and it
-// needs no View Transition. The ring controller keeps "ink", "fade" and
+// needs no View Transition. `on_transition_start({ direct, origin })` runs
+// when a burn starts. `burn_chrome(frame)` runs for each frame of a direct
+// burn, and with null when it ends: `frame.clip(left, top)` is a clip-path
+// that burns an element of the host with the page. The ring controller keeps "ink", "fade" and
 // "off". Reduced motion always means "off". So does a burn without an engine:
 // the change then runs at once.
 export function page_transition(create_ring, options = {}) {
@@ -39,7 +42,10 @@ export function page_transition(create_ring, options = {}) {
     document: doc, frames: gpu_lifecycle(doc), emit,
     colors: options.colors ?? (() => colors_of(doc.body ?? doc.documentElement)),
     cover_ms: options.cover_ms ?? 220, reveal_ms: options.reveal_ms ?? 340,
-    z_index: options.z_index ?? 50, open_burn_painter,
+    through_ms: options.through_ms ?? 580, open_burn_painter,
+    // A host that burns its chrome needs the burn over the chrome.
+    z_index: options.z_index ?? (options.burn_chrome ? 70 : 50),
+    on_start: options.on_transition_start, burn_chrome: options.burn_chrome,
   });
 
   function dispose() {
@@ -92,7 +98,10 @@ export function page_transition(create_ring, options = {}) {
       }
 
       ring.cancel();
-      return burner().run(change, at.origin);
+
+      // `through` holds the layers of a direct burn: the old page burns
+      // away over the new one, and `change` runs before the first await.
+      return at.through ? burner().through(change, at.origin, at.through) : burner().run(change, at.origin);
     },
 
     // A burn has no native animation to join. The ring skips it.

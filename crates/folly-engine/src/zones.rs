@@ -8,6 +8,9 @@ pub const ZONE_RING_PREFETCHING: u32 = 1;
 pub const ZONE_RING_WARM: u32 = 2;
 pub const ZONE_RING_ACTIVE: u32 = 3;
 pub const ZONE_RING_PARKED: u32 = 4;
+// A parked zone that the host keeps in the document, hidden and inert. It
+// has the budget and the eviction order of a parked zone.
+pub const ZONE_RING_OCCLUDED: u32 = 5;
 
 pub const ZONE_ACTION_FETCH: u32 = 1;
 pub const ZONE_ACTION_CANCEL: u32 = 2;
@@ -29,6 +32,7 @@ struct Entry {
     id: u32,
     ring: u32,
     bytes: u64,
+    occluded: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -280,6 +284,14 @@ engine_api! {
         self.zones.commit(id, token, self.route.epoch(), parked_bytes)
     }
     fn zone_ring(&mut self, id: u32) -> u32 { self.zones.ring(id) }
+    fn zone_set_occluded(&mut self, id: u32, occluded: bool) -> bool {
+        if self.persisted { return false; }
+        let Some(entry) = self.zones.cache.iter_mut().find(|entry| entry.id == id && entry.ring == ZONE_RING_PARKED)
+        else { return false };
+
+        entry.occluded = occluded;
+        true
+    }
     fn zone_known(&mut self, id: u32) -> bool {
         let zones = &self.zones;
         zones.visited.contains(&id) || zones.ring(id) != ZONE_RING_COLD

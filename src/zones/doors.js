@@ -33,7 +33,8 @@ export function click_url(doc, event) {
   if (event.defaultPrevented || event.cancelable === false || event.button !== 0 ||
       event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return null;
 
-  const target = event.target;
+  // The document sees the host of a shadow zone, not the link inside it.
+  const target = event.composedPath?.()[0] ?? event.target;
   const anchor = target?.closest?.("a[href]");
 
   if (!anchor || target.isContentEditable ||

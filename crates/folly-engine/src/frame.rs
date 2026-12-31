@@ -1,5 +1,7 @@
 use crate::Event;
 
+mod pacer;
+
 pub const FRAME_ACTION_NONE: u32 = 0;
 pub const FRAME_ACTION_TICK: u32 = 1;
 pub const FRAME_ACTION_TIMER: u32 = 2;
@@ -107,6 +109,7 @@ pub struct State {
     gap: f64,
     period: f64,
     refresh: Refresh,
+    pacer: pacer::State,
 }
 
 fn next_generation(current: u32) -> u32 {
@@ -131,6 +134,7 @@ impl State {
             gap: 0.0,
             period: DEFAULT_REFRESH_MS,
             refresh: Refresh::new(),
+            pacer: pacer::State::default(),
         }
     }
 
@@ -339,6 +343,10 @@ impl State {
         };
 
         self.pending |= actions;
+
+        if event == Event::Stop {
+            self.pacer.clear();
+        }
     }
 }
 

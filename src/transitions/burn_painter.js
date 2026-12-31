@@ -1,6 +1,6 @@
 import { open_gpu } from "../gpu/open_gpu.js";
 import { shader_module } from "../webgl2/shader_module.js";
-import { canvas_fit, dark, output, RAGGED, RIM } from "./burn_soft.js";
+import { canvas_fit, dark, edge_sizes, lobe_phase, output } from "./burn_soft.js";
 import { FRAG } from "./glsl.generated.js";
 import paper_burn from "./wgsl.generated.js";
 
@@ -11,11 +11,17 @@ const shader = shader_module(paper_burn, { frag: FRAG });
 // The uniform block of paper_burn.wgsl.
 const uniforms = (viewport) => ({
   viewport, origin: [0, 0], progress: 0, mode: 0, seed: 0, dark: 0,
-  pixel: [1, 1], ragged: RAGGED, rim: RIM, paper: [1, 1, 1, 1], ink: [0, 0, 0, 1],
+  pixel: [1, 1], ragged: 0, rim: 0, paper: [1, 1, 1, 1], ink: [0, 0, 0, 1],
+  lobes: [1, 0, 1, 0],
 });
 
 // `size` is the backing store. The shader works in CSS pixels.
 function write(burn, frame, size) {
+  const { rim, ragged } = edge_sizes(burn.viewport[0], burn.viewport[1]);
+
+  burn.rim = rim;
+  burn.ragged = ragged;
+
   burn.pixel[0] = burn.viewport[0] / size[0];
   burn.pixel[1] = burn.viewport[1] / size[1];
 
@@ -25,6 +31,13 @@ function write(burn, frame, size) {
   burn.progress = frame.progress;
   burn.mode = frame.mode;
   burn.seed = frame.seed;
+
+  for (let i = 0; i < 2; i++) {
+    const phase = lobe_phase(frame.seed, i);
+
+    burn.lobes[2 * i] = Math.cos(phase);
+    burn.lobes[2 * i + 1] = Math.sin(phase);
+  }
 
   burn.dark = Number(dark(frame.paper));
   burn.paper = frame.paper;

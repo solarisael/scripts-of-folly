@@ -23,9 +23,30 @@ macro_rules! engine_api {
     };
 }
 
+// Functions of their arguments only. They need no engine and no lock. The
+// native tests reach them through the same method names.
+macro_rules! pure_api {
+    ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty $body:block)*) => {
+        #[cfg(test)]
+        impl crate::DocumentEngine {
+            $(pub(crate) fn $name(&mut self, $($arg: $ty),*) -> $out { pure::$name($($arg),*) })*
+        }
+
+        mod pure {
+            use super::*;
+
+            $(
+                #[cfg_attr(target_arch = "wasm32", unsafe(no_mangle))]
+                pub extern "C" fn $name($($arg: $ty),*) -> $out $body
+            )*
+        }
+    };
+}
+
 mod awakening;
 mod budget;
 mod frame;
+mod loading;
 mod math;
 mod order;
 mod page;
@@ -34,6 +55,7 @@ mod spatial;
 mod table;
 use table::Table;
 mod transition;
+mod vram;
 mod window;
 mod zones;
 
@@ -61,6 +83,8 @@ pub struct DocumentEngine {
     window: window::State,
     zones: zones::State,
     transition: transition::State,
+    vram: vram::State,
+    loading: loading::State,
     stopped: bool,
     hidden: bool,
     document_hidden: bool,
@@ -81,6 +105,8 @@ impl DocumentEngine {
             window: window::State::new(),
             zones: zones::State::default(),
             transition: transition::State::default(),
+            vram: vram::State::default(),
+            loading: loading::State::default(),
             stopped: false,
             hidden: false,
             document_hidden: false,
@@ -96,6 +122,9 @@ impl DocumentEngine {
         self.route.transition(event);
         self.zones.transition(event);
         self.transition.on_event(event);
+
+        self.vram.transition(event);
+        self.loading.transition(event);
 
         self.spatial.transition(event);
         self.awakening.transition(event);
@@ -180,13 +209,30 @@ engine_api! {
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 #[cfg(target_arch = "wasm32")]
-fn invoke<T>(command: impl FnOnce(&mut DocumentEngine) -> T) -> T {
-    static INSTANCE: spin::Mutex<Option<DocumentEngine>> = spin::Mutex::new(None);
+static INSTANCE: spin::Mutex<Option<DocumentEngine>> = spin::Mutex::new(None);
 
-    let Some(mut instance) = INSTANCE.try_lock() else {
+// One copy of the lock and of the first construction serves every export.
+// Inline, that sequence was most of each small export. The lock catches a
+// call that enters the engine again: there is only one thread.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn enter() -> &'static mut DocumentEngine {
+    let Some(instance) = INSTANCE.try_lock() else {
         core::arch::wasm32::unreachable()
     };
-    command(instance.get_or_insert_with(DocumentEngine::new))
+
+    spin::MutexGuard::leak(instance).get_or_insert_with(DocumentEngine::new)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn invoke<T>(command: impl FnOnce(&mut DocumentEngine) -> T) -> T {
+    let result = command(enter());
+
+    // SAFETY: `enter` took the lock in this call and leaked its guard. The
+    // borrow of the engine ended with the command, and panics abort.
+    unsafe { INSTANCE.force_unlock() };
+
+    result
 }
 
 #[cfg(target_arch = "wasm32")]

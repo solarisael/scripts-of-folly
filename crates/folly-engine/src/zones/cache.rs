@@ -23,7 +23,7 @@ impl State {
         }
 
         if let Some(entry) = self.cache.iter().find(|entry| entry.id == id) {
-            return entry.ring;
+            return if entry.occluded { ZONE_RING_OCCLUDED } else { entry.ring };
         }
 
         if self.navigation.as_ref().is_some_and(|nav| nav.job.id == id)
@@ -41,7 +41,7 @@ impl State {
             let whole = bytes as u64;
             let charge = whole + u64::from((whole as f64) < bytes);
             if self.make_room(ring, charge, limit) {
-                self.cache.push(Entry { id, ring, bytes: charge });
+                self.cache.push(Entry { id, ring, bytes: charge, occluded: false });
                 return;
             }
         }

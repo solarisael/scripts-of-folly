@@ -34,6 +34,26 @@ export const FRAME_STATE = Object.freeze({
   VISIBILITY: 1,
 });
 
+export const LOADING_KIND = Object.freeze({
+  DOCUMENT: 0,
+  FONTS: 4,
+  GPU: 2,
+  IMAGE: 5,
+  PAGE: 1,
+  TEXT: 3,
+});
+
+export const LOADING_MS = Object.freeze({
+  REVEAL: 3000,
+});
+
+export const LOADING_STATE = Object.freeze({
+  ACTIVE: 2,
+  FINISHING: 3,
+  IDLE: 0,
+  WAITING: 1,
+});
+
 export const PAGE_ACTION = Object.freeze({
   ACCEPT: 32,
   ATTACH: 64,
@@ -91,6 +111,7 @@ export const TRANSITION_ACTION = Object.freeze({
 export const TRANSITION_MODE = Object.freeze({
   COVER: 0,
   REVEAL: 1,
+  THROUGH: 2,
 });
 
 export const TRANSITION_PHASE = Object.freeze({
@@ -99,6 +120,18 @@ export const TRANSITION_PHASE = Object.freeze({
   IDLE: 0,
   REVEALING: 4,
   SWAP_READY: 3,
+});
+
+export const VRAM_PRESSURE = Object.freeze({
+  CRITICAL: 2,
+  MODERATE: 1,
+  NONE: 0,
+});
+
+export const VRAM_TIER = Object.freeze({
+  CONSTRAINED: 1,
+  DESKTOP: 2,
+  DISCRETE: 3,
 });
 
 export const WINDOW_ACTION = Object.freeze({
@@ -135,6 +168,7 @@ export const ZONE_ACTION = Object.freeze({
 export const ZONE_RING = Object.freeze({
   ACTIVE: 3,
   COLD: 0,
+  OCCLUDED: 5,
   PARKED: 4,
   PREFETCHING: 1,
   WARM: 2,

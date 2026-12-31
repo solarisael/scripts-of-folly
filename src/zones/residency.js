@@ -28,7 +28,7 @@ export function discard(page) {
   release(prepared);
 }
 
-function cost(bytes = 0) {
+export function cost(bytes = 0) {
   if (!Number.isSafeInteger(bytes) || bytes < 0) throw new RangeError("Invalid zone byte cost");
 
   return bytes;
@@ -42,6 +42,8 @@ export async function load(view, options, id, url, signal) {
   let prepared;
 
   try {
+    // A shadow zone adopts the stylesheets of its own page.
+    page.sheets = await options.zone_styles?.(document, url, signal);
     prepared = await options.prepare?.({ id, url, root: page.root, document, signal });
     signal.throwIfAborted();
 
@@ -62,13 +64,13 @@ export async function load(view, options, id, url, signal) {
 }
 
 export function mount(page, options, router, restored) {
-  const { id, url, root, prepared } = page;
+  const { id, url, root, host, prepared } = page;
   const controller = new AbortController();
   page.controller = controller;
 
   try {
     page.frozen?.restore();
-    const handle = options.mount?.({ id, url, root, prepared, restored, router, signal: controller.signal });
+    const handle = options.mount?.({ id, url, root, host, prepared, restored, router, signal: controller.signal });
 
     if (controller.signal.aborted) release(handle);
     else {
@@ -81,6 +83,37 @@ export function mount(page, options, router, restored) {
     page.frozen = undefined;
     throw error;
   }
+}
+
+// The hooks that both isolation modes report in the same way.
+export function entered(options, page, url, restored) {
+  options.on_enter?.({ id: page.id, url, root: page.root, host: page.host, restored });
+}
+
+export function evicted(options, page) {
+  options.on_evict?.({ id: page.id, url: page.url, root: page.root });
+}
+
+// Light isolation: one root in the document. The router parks a zone that
+// the reader leaves: it detaches the root and keeps its last pictures.
+export function light_rooms(doc, options) {
+  const view = doc.defaultView;
+
+  return {
+    options,
+    direct: false,
+    start(page, router) { mount(page, options, router, false); },
+    hold: page => park(page, view),
+    place(previous, page) { previous.root.replaceWith(page.root); },
+    enter(previous, page, job, restored, router) {
+      mount(page, options, router, restored);
+      entered(options, page, job.url, restored);
+    },
+    layers() {},
+    find: (page, id) => doc.getElementById(id),
+    evict(page) { if (page) evicted(options, page); },
+    dispose(active, pages) { for (const page of pages) discard(page); },
+  };
 }
 
 export function park(page, view) {

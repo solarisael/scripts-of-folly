@@ -2,6 +2,7 @@ import { open_gpu } from "__REPO__/src/gpu/open_gpu.js";
 import { engine } from "__REPO__/src/engine/index.js";
 import { TRANSITION_MODE as mode, TRANSITION_PHASE as phase } from "__REPO__/src/engine/abi.generated.js";
 import { create_page_transition } from "__REPO__/src/transitions/index.js";
+import { create_zone_router } from "__REPO__/src/zones/index.js";
 
 const canvas = document.querySelector("canvas");
 const backend = new URL(location.href).searchParams.get("backend");
@@ -269,6 +270,158 @@ function identity(gpu) {
   return gpu.gl ? renderer && gpu.gl.getParameter(renderer.UNMASKED_RENDERER_WEBGL)
     : info && [info.vendor, info.architecture, info.description].join(" ");
 }
+
+// Two real pages in shadow zones. Both use #title and the same class names
+// with different rules, so a leak between the zones shows in the colours.
+const schemes = {
+  dark: { paper: "#151213", next: "#101a20", ink: "#efe6d2", menu: "#221b16" },
+  light: { paper: "#f7efde", next: "#e3ecea", ink: "#221a12", menu: "#eadfc6" },
+};
+const titles = { first: "rgb(214, 163, 74)", second: "rgb(96, 190, 178)" };
+
+function room_css(title, paper) {
+  return `main { display: block; min-height: 2600px; padding: 96px 0 0 300px; background: ${paper}; }
+#title { margin: 0 0 32px; font: 64px/1.1 Georgia, serif; color: ${title}; }
+.copy { max-width: 300px; margin: 0 0 22px; }`;
+}
+
+const copy = (name) => Array.from({ length: 14 }, (_, i) =>
+  `<p class="copy">${name} ${i + 1}. The seam holds where the gold was laid, and the room keeps its own light.</p>`).join("");
+
+let through;
+
+window.through_open = async (scheme) => {
+  const { paper, next, ink, menu } = schemes[scheme];
+  const hooks = [], starts = [], fetched = [];
+
+  document.documentElement.style.colorScheme = scheme;
+  document.body.style.cssText = `margin:0;background:${paper};color:${ink};font:18px/1.6 Georgia,serif`;
+
+  const style = document.createElement("style");
+  style.textContent = room_css(titles.first, paper);
+
+  const nav = document.createElement("nav");
+  nav.textContent = "Menu";
+  nav.style.cssText = `position:fixed;inset:0 auto 0 0;width:220px;padding:24px;box-sizing:border-box;z-index:60;background:${menu}`;
+
+  const main = document.createElement("main");
+  main.innerHTML = `<h1 id="title">The Gilded Seam</h1>${copy("First room")}`;
+
+  document.head.append(style);
+  document.body.append(nav, main);
+
+  const fetch = (url) => {
+    fetched.push(new URL(url).pathname);
+
+    return Promise.resolve(new Response(
+      `<!doctype html><title>Second room</title><style>${room_css(titles.second, next)}</style>` +
+      `<main><h1 id="title">The Quiet Kiln</h1>${copy("Second room")}</main>`,
+      { headers: { "Content-Type": "text/html" } },
+    ));
+  };
+
+  const hook = name => ({ id }) => hooks.push(`${name} ${id}`);
+  const router = create_zone_router({
+    isolation: "shadow", mode: () => "burn", fetch,
+    transition: {
+      through_ms: 4000,
+      on_transition_start: detail => starts.push(detail),
+      // The menu burns with the page. It is at the origin of the viewport.
+      burn_chrome(frame) { nav.style.clipPath = frame ? frame.clip() : ""; },
+    },
+    // A mark on the root proves that a return made no new nodes.
+    mount({ id, root }) { root.mark = `mounted ${id}`; hooks.push(`mount ${id}`); },
+    on_enter: hook("enter"), on_occlude: hook("occlude"), on_resume: hook("resume"), on_evict: hook("evict"),
+  });
+
+  check(router, "the zone router did not start");
+  through = { router, nav, style, hooks, starts, fetched };
+
+  // A router warms the GPU painter when the page is idle. Do not wait.
+  await router.warm_transition();
+
+  return through_state();
+};
+
+function through_state() {
+  const { nav, hooks, starts, fetched } = through;
+  const shown = [...document.querySelectorAll("canvas")].filter(c => c.style.display === "block");
+
+  const zones = [...document.querySelectorAll("[data-folly-zone]")].map((host) => {
+    const style = getComputedStyle(host);
+    const root = host.shadowRoot.querySelector("main");
+    const title = host.shadowRoot.getElementById("title");
+
+    return {
+      state: host.getAttribute("data-folly-zone"), title: title.textContent, color: getComputedStyle(title).color,
+      paper: getComputedStyle(root).backgroundColor, mark: root.mark,
+      z: style.zIndex, position: style.position, visibility: style.contentVisibility, contain: style.contain,
+      inert: host.inert, hidden: host.getAttribute("aria-hidden"), clip: host.style.clipPath.slice(0, 16),
+      rendered: root.checkVisibility({ contentVisibilityAuto: true }), sheets: host.shadowRoot.adoptedStyleSheets.length,
+    };
+  });
+
+  return {
+    zones, hooks: [...hooks], starts: [...starts], fetched: [...fetched], painter: started?.painter,
+    phase: api.transition_phase(), mode: api.transition_mode(), progress: api.transition_progress(),
+    light_titles: document.querySelectorAll("#title").length, mains: document.querySelectorAll("main").length,
+    canvas: shown.map(c => getComputedStyle(c).zIndex), menu: nav.style.clipPath.slice(0, 16),
+    path: location.pathname, title: document.title, scroll: scrollY,
+  };
+}
+
+// Resolves in the frame where the burn first passes `progress`.
+async function burning(progress) {
+  let frames = 0;
+
+  while (api.transition_phase() === phase.REVEALING && api.transition_progress() < progress) {
+    frames++;
+    await next();
+  }
+
+  return { ...through_state(), frames };
+}
+
+window.through_go = async (progress) => {
+  scrollTo(0, 400);
+  check(await through.router.navigate("room-b", [0.75, 0.5]), "the navigation was refused");
+
+  // The burn starts one microtask after the navigation settles.
+  await Promise.resolve();
+  check(api.transition_phase() === phase.REVEALING, "the navigation started no burn");
+
+  return burning(progress);
+};
+
+window.through_back = async (progress) => {
+  const popped = new Promise(resolve => addEventListener("popstate", resolve, { once: true }));
+  history.back();
+  await popped;
+
+  // The listener of the router already ran: the old room is live again.
+  const at_pop = through_state();
+  await Promise.resolve();
+
+  return { at_pop, ...await burning(progress) };
+};
+
+window.through_settle = async () => {
+  while (api.transition_phase() !== phase.IDLE) await next();
+  await next();
+
+  return through_state();
+};
+
+window.through_close = () => {
+  const { router, nav, style } = through;
+
+  router.dispose();
+
+  for (const node of [nav, style, ...document.querySelectorAll("main")]) node.remove();
+
+  document.body.style.cssText = "";
+  through = null;
+};
 
 window.burn = async () => {
   // Observe the same native device as the painter, including scoped errors.

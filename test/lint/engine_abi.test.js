@@ -29,6 +29,11 @@ beforeEach(async () => {
     pub const ZONE_RING_WARM: u32 = 2;
     pub const ZONE_RING_ACTIVE: u32 = 3;
     pub const ZONE_RING_PARKED: u32 = 4;
+    pub const ZONE_RING_OCCLUDED: u32 = 5;
+    pub const VRAM_TIER_DESKTOP: u32 = 2;
+    pub const VRAM_PRESSURE_NONE: u32 = 0;
+    pub const LOADING_KIND_DOCUMENT: u32 = 0;
+    pub const LOADING_STATE_IDLE: u32 = 0;
     pub const ZONE_ACTION_FETCH: u32 = 1;
     pub const ZONE_ACTION_CANCEL: u32 = 2;
     pub const ZONE_ACTION_READY: u32 = 3;
@@ -58,7 +63,7 @@ test("the ABI exports only Rust declarations and freezes nested budget choices",
   const abi = await import(generated);
   expect(abi.PAGE_ACTION).toEqual({ HOLD: 1 });
   expect(abi.FRAME_ACTION.REQUEST_FRAME).toBe(2);
-  expect(abi.ZONE_RING).toEqual({ COLD: 0, PREFETCHING: 1, WARM: 2, ACTIVE: 3, PARKED: 4 });
+  expect(abi.ZONE_RING).toEqual({ COLD: 0, PREFETCHING: 1, WARM: 2, ACTIVE: 3, PARKED: 4, OCCLUDED: 5 });
   expect(abi.ZONE_ACTION).toEqual({ FETCH: 1, CANCEL: 2, READY: 3, EVICT: 4 });
   expect(abi.BUDGET_ITEM.NONE).toBe(4294967295);
   expect(abi.BUDGET_LEVELS).toEqual([{ scale: 1, rate: 1 }, { scale: 0.5, rate: 0 }]);
