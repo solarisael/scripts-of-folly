@@ -1,4 +1,3 @@
-export const AURA_WGSL = String.raw`
 const aura_slot = 8u;
 
 // Two octaves of the house fbm give the field broad weather with a finer eddy riding on it.
@@ -81,4 +80,3 @@ fn aura_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   }
   return out;
 }
-`;

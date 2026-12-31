@@ -1,8 +1,5 @@
-import { WIDE_CAPTURE_PADDING } from "../blur_levels.js";
-
-export const CADENCE_ORACULAR_WGSL = String.raw`
 const cadence_oracular_slot = 13u;
-const cadence_oracular_padding = ${WIDE_CAPTURE_PADDING}.0;
+const cadence_oracular_padding = 64.0;
 
 // One reading of the line: 6 s across, 1.5 s resting at the right,
 // 3.5 s carried home, 1 s pause. Every turn is eased, so nothing wraps.
@@ -69,4 +66,3 @@ fn cadence_oracular_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.core_color = mix(out.core_color, lamp_white, 0.2 * beam * min(intensity, 1.5));
   return out;
 }
-`;

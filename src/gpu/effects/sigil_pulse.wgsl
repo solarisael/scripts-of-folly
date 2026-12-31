@@ -1,9 +1,3 @@
-import { BLUR_RADII } from "../blur_levels.js";
-
-// The widest blur level caps how far the ring can travel; beyond it the field stops growing.
-const WIDEST_BLUR = BLUR_RADII[BLUR_RADII.length - 1].toFixed(1);
-
-export const SIGIL_PULSE_WGSL = String.raw`
 const sigil_pulse_slot = 11u;
 
 fn sigil_pulse_attack(phase: f32) -> f32 {
@@ -42,7 +36,7 @@ fn sigil_pulse_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.behind = over_straight(out.behind, accent, soft_mask(uv, css_to_uv(vec2f(0.3 * em, 0.3 * em))) * 0.15 * intensity);
   out.behind = over_straight(out.behind, accent, soft_mask(uv, css_to_uv(vec2f(0.16 * em, 0.16 * em))) * 0.3 * intensity);
 
-  let reach_px = min((0.25 + 0.9 * clamp(motion, 0.0, 1.5)) * em, ${WIDEST_BLUR});
+  let reach_px = min((0.25 + 0.9 * clamp(motion, 0.0, 1.5)) * em, 28.0);
   let ring_strength = 0.7 * intensity * motion;
   let leading = sigil_pulse_ring(uv, phase, reach_px);
   let trailing = sigil_pulse_ring(uv, fract(phase + 0.5), reach_px) * 0.5;
@@ -55,4 +49,3 @@ fn sigil_pulse_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.core_alpha *= 1.0 - 0.08 * motion * (1.0 - lift);
   return out;
 }
-`;

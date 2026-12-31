@@ -24,8 +24,13 @@ export const TEXT_SHADERS = TEXT_PROGRAMS.map((key) => {
   const directory = key === "general" ? gpu_dir : `${gpu_dir}${key}/`;
 
   return {
-    source: `${gpu_dir}wgsl.js`,
-    name: "TEXT_WGSL",
+    source: key === "image_blur"
+      ? `${gpu_dir}image_blur.wgsl`
+      : key === "image_mix"
+        ? `${gpu_dir}image_mix.wgsl`
+        : "scripts/compose_text_wgsl.js",
+    resolve_path: `${gpu_dir}${key === "general" ? "text.wgsl" : `${key}.wgsl`}`,
+    name: key === "image_blur" || key === "image_mix" ? key : "TEXT_WGSL",
     key,
     shader: `${directory}wgsl.generated.js`,
     glsl: `${directory}glsl.generated.js`,
@@ -154,7 +159,7 @@ const read_source = async ({ source, name, key }) => {
 };
 
 export const shader_wgsl = async (shader) =>
-  resolve_wgsl(shader.source, await read_source(shader));
+  resolve_wgsl(shader.resolve_path ?? shader.source, await read_source(shader));
 
 // Returns the text of the generated modules of one shader.
 export const translate = async (shader, scratch) => {

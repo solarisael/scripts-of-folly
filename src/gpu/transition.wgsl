@@ -1,4 +1,3 @@
-export const TRANSITION_WGSL = String.raw`
 fn transition_noise(point: vec2f) -> f32 {
   let cell = floor(point);
   let local = fract(point);
@@ -242,4 +241,3 @@ fn transition_ink(uv: vec2f) -> vec4f {
 
   return vec4f(ink.rgb, ink.a * remaining);
 }
-`;

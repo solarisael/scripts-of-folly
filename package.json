@@ -21,7 +21,7 @@
     "book:build": "bun scripts/build_book.js",
     "book:check": "bun scripts/check_book.js",
     "lint": "sg scan src && sg test",
-    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/scene.wgsl scene/gaussian.wgsl scene/bokeh.wgsl vision/banner.wgsl terminal/terminal.wgsl playbooks/plaque/plaque.wgsl spatial/atlas.wgsl transitions/paper_burn.wgsl",
+    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/image_blur.wgsl gpu/image_mix.wgsl scene/scene.wgsl scene/gaussian.wgsl scene/bokeh.wgsl vision/banner.wgsl terminal/terminal.wgsl playbooks/plaque/plaque.wgsl spatial/atlas.wgsl transitions/paper_burn.wgsl",
     "test": "bun test",
     "features:build": "bun scripts/build_features.js",
     "features:check": "bun scripts/build_features.js --check",

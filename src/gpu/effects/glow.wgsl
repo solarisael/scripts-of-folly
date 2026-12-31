@@ -1,4 +1,3 @@
-export const GLOW_WGSL = String.raw`
 const glow_slot = 0u;
 
 // On paper a pale accent turns to grey smudge, so it gets a little more chroma.
@@ -44,4 +43,3 @@ fn glow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.behind = over_straight(out.behind, core_color, core * 0.5 * intensity * mix(1.0, flame, 0.35));
   return out;
 }
-`;

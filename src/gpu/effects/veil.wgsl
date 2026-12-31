@@ -1,4 +1,3 @@
-export const VEIL_WGSL = String.raw`
 const veil_slot = 12u;
 
 fn veil_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
@@ -57,4 +56,3 @@ fn veil_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.core_alpha *= clamp(clarity, clarity_floor, 1.0);
   return out;
 }
-`;

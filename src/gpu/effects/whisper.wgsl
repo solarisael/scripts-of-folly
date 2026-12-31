@@ -1,6 +1,3 @@
-import { WIDE_CAPTURE_PADDING } from "../blur_levels.js";
-
-export const WHISPER_WGSL = String.raw`
 const whisper_slot = 10u;
 
 // Fog condenses toward the page itself: white paper, or the dark page behind light text.
@@ -16,7 +13,7 @@ fn whisper_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let em = css_to_uv(vec2f(surface.z, surface.z));
   let letters = surface.x / max(surface.z, 1.0) * 0.9;
 
-  let padding = css_to_uv(vec2f(${WIDE_CAPTURE_PADDING}.0, ${WIDE_CAPTURE_PADDING}.0));
+  let padding = css_to_uv(vec2f(64.0, 64.0));
   let phrase_x = (uv.x - padding.x) / max(1.0 - 2.0 * padding.x, 0.001);
 
   // One exhale every 5 s of tempo, crossing the phrase in 1.6 s; the wake behind it lingers and settles.
@@ -61,4 +58,3 @@ fn whisper_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.behind = over_straight(out.behind, fog_color, near_fog * 0.22 * fog_amount);
   return out;
 }
-`;

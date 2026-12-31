@@ -1,6 +1,3 @@
-import { WIDE_CAPTURE_PADDING } from "../blur_levels.js";
-
-const DROWN_INK_WGSL = String.raw`
 const drown_slot = 20u;
 const drown_tau = 6.28318531;
 
@@ -98,89 +95,7 @@ fn drown_ink(uv: vec2f, ink: Ink, state: DrownState, near: f32, fleck: f32, cres
 
   return out;
 }
-`;
 
-export const DROWN_WGSL = DROWN_INK_WGSL + String.raw`
-const drown_padding_css = ${WIDE_CAPTURE_PADDING}.0;
-
-// Three drops share a 3.6 s beat, a third apart, and each lands somewhere new on the phrase.
-// A ring leaves fast and slows like water. Returns the radial push (xy, unit amplitude, em)
-// and the brightest crest under this point (z).
-fn drown_rings(em: vec2f, beat: f32) -> vec3f {
-  let reach = max((surface.xy - vec2f(2.0 * drown_padding_css)) * 0.5 / max(surface.z, 1.0), vec2f(0.3));
-  var push = vec2f(0.0);
-  var crest = 0.0;
-  for (var index = 0u; index < 3u; index = index + 1u) {
-    let lane = f32(index);
-    let cycle = beat + lane / 3.0;
-    let phase = fract(cycle);
-    let seed = lane + (floor(cycle) % 61.0) * 1.618;
-    let landing = vec2f(
-      hash21(vec2f(surface.x + seed, surface.y)),
-      hash21(vec2f(surface.y + seed, surface.x + 7.0)),
-    ) * 2.0 - 1.0;
-    let center = landing * reach * 0.8;
-    let rest = 1.0 - phase;
-    let radius = mix(0.12, 2.4, 1.0 - rest * rest);
-    let offset = em - center;
-    let distance_em = length(offset);
-    let band = (distance_em - radius) / 0.25;
-    let shape = sin(16.5 * (distance_em - radius)) * exp(-band * band);
-    let fade = pow(rest, 1.5) * smoothstep(0.0, 0.06, phase);
-    push += offset / max(distance_em, 0.001) * shape * fade;
-    crest = max(crest, smoothstep(0.7, 0.98, abs(shape)) * fade);
-  }
-  return vec3f(push, crest);
-}
-
-fn drown_motion(uv: vec2f, time: f32) -> vec2f {
-  let state = drown_state(time);
-
-  if (state.live == 0.0) { return uv; }
-
-  let em = drown_em(uv);
-  let rings = drown_rings(em, time * state.speed / 3.6).xy * 0.045 * state.live * clamp(state.intensity, 0.5, 1.5);
-  let drift = time * 0.2 * state.speed;
-  let sway = vec2f(
-    ink_fbm(vec3f(em * 0.5 + vec2f(drift, 0.0), drift * 0.5)),
-    ink_fbm(vec3f(em * 0.5 + vec2f(13.7, 5.1 - drift * 0.6), drift * 0.5 + 3.0)),
-  ) * 0.015 * state.live;
-
-  return drown_refract(uv, rings + sway, state);
-}
-
-fn drown_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
-  let state = drown_state(time);
-  let em = drown_em(uv);
-  var near = 0.0;
-  var crest = 0.0;
-
-  if (state.live > 0.0) {
-    near = drown_near(uv);
-
-    if (near * state.live > 0.0) {
-      crest = drown_rings(em, time * state.speed / 3.6).z;
-    }
-  }
-
-  // Caustics wander over the strokes; at motion 0.2 they hold still.
-  var fleck = 0.0;
-
-  if (ink.glyph_alpha > 0.0) {
-    let flow = time * 0.3 * state.speed * state.live;
-    let cell = em / 0.35;
-    let light = max(
-      ink_simplex(vec3f(cell.x + flow * 0.7, cell.y - flow * 0.4, flow)),
-      ink_simplex(vec3f(cell * 1.3 + vec2f(7.1 - flow * 0.5, 2.9 + flow * 0.3), flow * 1.2 + 4.0)),
-    );
-    fleck = smoothstep(0.55, 0.85, light);
-  }
-
-  return drown_ink(uv, ink, state, near, fleck, crest);
-}
-`;
-
-export const WATER_WGSL = DROWN_INK_WGSL + String.raw`
 fn water_frame(texel: vec2f, row: f32) -> vec4f {
   let atlas_uv = (texel + vec2f(0.0, row * 64.0)) / vec2f(512.0, 2048.0);
 
@@ -251,4 +166,3 @@ fn drown_single(uv: vec2f, time: f32) -> Ink {
 
   return ink;
 }
-`;

@@ -1,8 +1,5 @@
-import { WIDE_CAPTURE_PADDING } from "../blur_levels.js";
-
-export const NEON_WGSL = String.raw`
 const neon_slot = 1u;
-const neon_padding_css = ${WIDE_CAPTURE_PADDING}.0;
+const neon_padding_css = 64.0;
 
 // Raising the blurred mask pulls its falloff in toward the glyph so light clings to the strokes.
 fn neon_halo(uv: vec2f, radius: vec2f) -> f32 {
@@ -45,4 +42,3 @@ fn neon_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.core_color = mix(hot, accent, rim);
   return out;
 }
-`;

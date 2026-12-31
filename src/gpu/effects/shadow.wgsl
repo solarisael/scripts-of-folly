@@ -1,6 +1,3 @@
-import { WIDE_CAPTURE_PADDING } from "../blur_levels.js";
-
-export const SHADOW_WGSL = String.raw`
 const shadow_slot = 2u;
 
 // A tap is the glyph pushed along the light ray, blurred by its distance
@@ -26,9 +23,9 @@ fn shadow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   let offset = css_to_uv(vec2f(cos(angle), sin(angle)) * (em * 0.14 * intensity));
 
   // Only a single line has one floor; taller blocks keep the shadow upright.
-  let block_height = surface.y - ${WIDE_CAPTURE_PADDING}.0 * 2.0;
+  let block_height = surface.y - 64.0 * 2.0;
   let floor_squash = mix(0.9, 1.0, smoothstep(em * 2.2, em * 2.8, block_height));
-  let pivot_y = 1.0 - (${WIDE_CAPTURE_PADDING}.0 + em * 0.28) / max(surface.y, 1.0);
+  let pivot_y = 1.0 - (64.0 + em * 0.28) / max(surface.y, 1.0);
 
   let near = shadow_tap(uv, offset, 0.40, 2.0 / 16.0, 1.0, pivot_y);
   let middle = shadow_tap(uv, offset, 0.75, 5.0 / 16.0, floor_squash, pivot_y);
@@ -47,4 +44,3 @@ fn shadow_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.behind = over_straight(out.behind, tint, near * weights.x);
   return out;
 }
-`;

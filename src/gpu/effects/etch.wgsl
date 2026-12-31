@@ -1,4 +1,3 @@
-export const ETCH_WGSL = String.raw`
 const etch_slot = 9u;
 const etch_luma = vec3f(0.21, 0.72, 0.07);
 const etch_near_black = vec3f(0.035, 0.03, 0.028);
@@ -63,4 +62,3 @@ fn etch_shade(uv: vec2f, time: f32, ink: Ink) -> Ink {
   out.core_color = clamp(stone, vec3f(0.0), vec3f(1.0));
   return out;
 }
-`;
