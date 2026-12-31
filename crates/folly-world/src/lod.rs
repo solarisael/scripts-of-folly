@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use crate::{math};
+use crate::math;
 
 pub const WORLD_LOD_ACTIVE: u32 = 0;
 pub const WORLD_LOD_ADJACENT: u32 = 1;
@@ -15,6 +15,7 @@ pub const WORLD_PRESSURE_NONE: u32 = 0;
 pub const WORLD_PRESSURE_MODERATE: u32 = 1;
 pub const WORLD_PRESSURE_CRITICAL: u32 = 2;
 
+const MAX_CLOCK_MS: f64 = 9_007_199_254_740_991.0;
 const MAX_REGIONS: usize = 256;
 const LOD_HYSTERESIS: f32 = 0.08;
 const MAX_STEP_MS: f64 = 100.0;
@@ -96,18 +97,22 @@ fn finite3(v: [f32; 3]) -> bool {
 }
 
 fn valid_clock(now: f64) -> bool {
-    now.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(&now)
+    now.is_finite() && (0.0..=MAX_CLOCK_MS).contains(&now)
 }
 
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+fn sub3_f64(a: [f32; 3], b: [f32; 3]) -> [f64; 3] {
+    [
+        f64::from(a[0]) - f64::from(b[0]),
+        f64::from(a[1]) - f64::from(b[1]),
+        f64::from(a[2]) - f64::from(b[2]),
+    ]
 }
 
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -115,26 +120,35 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn len3(v: [f32; 3]) -> f32 {
-    math::sqrt(f64::from(dot3(v, v))) as f32
+fn len3_f64(v: [f64; 3]) -> f64 {
+    math::sqrt(dot3_f64(v, v))
 }
 
-fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
-    let l = len3(v);
-    if !l.is_finite() || l <= 1e-6 { fallback } else { [v[0] / l, v[1] / l, v[2] / l] }
+fn normalize3_f64(v: [f64; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l = len3_f64(v);
+    if !l.is_finite() || l <= 1e-9 {
+        fallback
+    } else {
+        [(v[0] / l) as f32, (v[1] / l) as f32, (v[2] / l) as f32]
+    }
 }
 
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+fn to_f64(v: [f32; 3]) -> [f64; 3] {
+    [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])]
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f64) -> [f32; 3] {
+    let s = 1.0 - t;
     [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
+        (f64::from(a[0]) * s + f64::from(b[0]) * t) as f32,
+        (f64::from(a[1]) * s + f64::from(b[1]) * t) as f32,
+        (f64::from(a[2]) * s + f64::from(b[2]) * t) as f32,
     ]
 }
 
-fn smootherstep(t: f64) -> f32 {
+fn smootherstep(t: f64) -> f64 {
     let x = t.clamp(0.0, 1.0);
-    (x * x * x * (x * (x * 6.0 - 15.0) + 10.0)) as f32
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
 }
 
 impl State {
@@ -153,7 +167,7 @@ impl State {
             near: 0.1,
             far: 4000.0,
             focus_dist: 10.0,
-            aperture: 0.025,
+            aperture: 0.35,
             flight: Flight::default(),
             transitions: Vec::new(),
             head: 0,
@@ -165,10 +179,10 @@ impl State {
     }
 
     fn rebuild_basis(&mut self) {
-        let fwd = normalize3(sub3(self.target, self.pos), [0.0, 0.0, -1.0]);
+        let fwd = normalize3_f64(sub3_f64(self.target, self.pos), [0.0, 0.0, -1.0]);
         let world_up = if fwd[1].abs() > 0.995 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-        let right = normalize3(cross3(fwd, world_up), [1.0, 0.0, 0.0]);
-        let up = normalize3(cross3(right, fwd), [0.0, 1.0, 0.0]);
+        let right = normalize3_f64(cross3_f64(to_f64(fwd), world_up), [1.0, 0.0, 0.0]);
+        let up = normalize3_f64(cross3_f64(to_f64(right), to_f64(fwd)), [0.0, 1.0, 0.0]);
         self.forward = fwd;
         self.right = right;
         self.up = up;
@@ -276,9 +290,9 @@ impl State {
             return false;
         }
         self.focus_dist = focus_dist;
-        self.aperture = aperture;
-        self.camera_buf[14] = focus_dist;
-        self.camera_buf[15] = aperture;
+        self.aperture = aperture.min(2.0);
+        self.camera_buf[14] = self.focus_dist;
+        self.camera_buf[15] = self.aperture;
         true
     }
 
@@ -291,11 +305,16 @@ impl State {
         now_ms: f64,
         reduced_motion: bool,
     ) -> bool {
-        if !finite3(to_pos) || !finite3(to_target) || !valid_clock(now_ms) || !duration_ms.is_finite() {
+        if !finite3(to_pos)
+            || !finite3(to_target)
+            || !valid_clock(now_ms)
+            || !duration_ms.is_finite()
+            || duration_ms < 0.0
+        {
             return false;
         }
         let travel_kind = if kind <= WORLD_TRAVEL_BOUNDED { kind } else { WORLD_TRAVEL_FLIGHT };
-        if reduced_motion || duration_ms <= 0.0 || travel_kind == WORLD_TRAVEL_PORTAL {
+        if reduced_motion || duration_ms == 0.0 || travel_kind == WORLD_TRAVEL_PORTAL {
             self.pos = to_pos;
             self.target = to_target;
             self.flight = Flight {
@@ -335,7 +354,7 @@ impl State {
         if !self.flight.active || self.flight.duration_ms <= 0.0 {
             return 1.0;
         }
-        smootherstep(self.flight.elapsed_ms / self.flight.duration_ms)
+        smootherstep(self.flight.elapsed_ms / self.flight.duration_ms) as f32
     }
 
     pub fn travel_kind(&self) -> u32 {
@@ -343,23 +362,24 @@ impl State {
     }
 
     fn sphere_in_frustum(&self, center: [f32; 3], radius: f32) -> bool {
-        let rel = sub3(center, self.pos);
-        let z = dot3(rel, self.forward);
-        if z + radius < self.near || z - radius > self.far {
+        let rel = sub3_f64(center, self.pos);
+        let r = f64::from(radius);
+        let z = dot3_f64(rel, to_f64(self.forward));
+        if z + r < f64::from(self.near) || z - r > f64::from(self.far) {
             return false;
         }
         let (s, c) = math::sin_cos(self.fov_rad * 0.5);
         if !s.is_finite() || !c.is_finite() || c <= 1e-4 {
             return true;
         }
-        let tan_v = s / c;
-        let tan_h = tan_v * self.aspect;
-        let depth = z.max(self.near);
-        let y = dot3(rel, self.up).abs();
-        let x = dot3(rel, self.right).abs();
-        let sec_v = math::sqrt(1.0 + f64::from(tan_v * tan_v)) as f32;
-        let sec_h = math::sqrt(1.0 + f64::from(tan_h * tan_h)) as f32;
-        y <= depth * tan_v + radius * sec_v && x <= depth * tan_h + radius * sec_h
+        let tan_v = f64::from(s) / f64::from(c);
+        let tan_h = tan_v * f64::from(self.aspect);
+        let depth = z.max(f64::from(self.near));
+        let y = dot3_f64(rel, to_f64(self.up)).abs();
+        let x = dot3_f64(rel, to_f64(self.right)).abs();
+        let sec_v = math::sqrt(1.0 + tan_v * tan_v);
+        let sec_h = math::sqrt(1.0 + tan_h * tan_h);
+        y <= depth * tan_v + r * sec_v && x <= depth * tan_h + r * sec_h
     }
 
     fn classify(&self, region: &Region, dist: f32, in_frustum: bool) -> u32 {
@@ -398,6 +418,10 @@ impl State {
     }
 
     pub fn tick(&mut self, now_ms: f64, reduced_motion: bool) -> u32 {
+        self.transitions.clear();
+        self.head = 0;
+        self.last_transition = Transition::default();
+
         if !valid_clock(now_ms) {
             return 0;
         }
@@ -426,14 +450,15 @@ impl State {
             self.rebuild_basis();
         }
 
-        self.transitions.clear();
-        self.head = 0;
-
         let len = self.regions.len();
         for i in 0..len {
             let region = self.regions[i];
-            let raw_dist = len3(sub3(region.center, self.pos));
-            let surface_dist = (raw_dist - region.radius).max(0.0);
+            let raw_dist = len3_f64(sub3_f64(region.center, self.pos));
+            let surface_dist = if raw_dist.is_finite() {
+                (raw_dist - f64::from(region.radius)).max(0.0).min(f64::from(f32::MAX)) as f32
+            } else {
+                f32::INFINITY
+            };
             let in_frustum = self.sphere_in_frustum(region.center, region.radius);
             let next_lod = self.classify(&region, surface_dist, in_frustum);
             let prev_lod = region.lod;

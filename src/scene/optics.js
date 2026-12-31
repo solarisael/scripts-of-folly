@@ -9,10 +9,14 @@ import { FRAG as BOKEH_FRAG, VERT as BOKEH_VERT } from "./bokeh_glsl.generated.j
 export const GAUSSIAN_SHADER = shader_module(gaussian_wgsl, { frag: GAUSSIAN_FRAG, vert: GAUSSIAN_VERT });
 export const BOKEH_SHADER = shader_module(bokeh_wgsl, { frag: BOKEH_FRAG, vert: BOKEH_VERT });
 
-// Computes mip chain dimensions for wide Gaussian radii (downsample 0..3).
-export function gaussian_chain_sizes(width, height, downsample) {
-  const levels = Math.max(0, Math.min(3, Math.floor(downsample)));
-  const sizes = [[Math.max(1, Math.floor(width)), Math.max(1, Math.floor(height))]];
+const safe_pos = (v, fallback = 1) => (Number.isFinite(v) && v > 0 ? v : fallback);
+const safe_nonneg = (v, fallback = 0) => (Number.isFinite(v) && v >= 0 ? v : fallback);
+
+export function gaussian_chain_sizes(width, height, downsample = 0) {
+  const w0 = Math.max(1, Math.floor(safe_pos(width, 1)));
+  const h0 = Math.max(1, Math.floor(safe_pos(height, 1)));
+  const levels = Math.max(0, Math.min(3, Math.floor(safe_nonneg(downsample, 0))));
+  const sizes = [[w0, h0]];
 
   for (let i = 0; i < levels; i++) {
     const [w, h] = sizes.at(-1);
@@ -21,10 +25,9 @@ export function gaussian_chain_sizes(width, height, downsample) {
   return sizes;
 }
 
-// Packs a Rust gaussian_plan() into the GaussianParams uniform block for one separable axis.
 export function gaussian_uniforms(plan, width, height, axis = "x") {
-  const w = Math.max(1, width);
-  const h = Math.max(1, height);
+  const w = safe_pos(width, 1);
+  const h = safe_pos(height, 1);
   const dir = axis === "y" ? [0, 1 / h] : [1 / w, 0];
   const taps = [
     [0, 0, 0, 0],
@@ -33,25 +36,39 @@ export function gaussian_uniforms(plan, width, height, axis = "x") {
     [0, 0, 0, 0],
     [0, 0, 0, 0],
   ];
-  const count = Math.min(9, Math.max(1, plan.taps.length));
+  const list = Array.isArray(plan?.taps) ? plan.taps : [];
+
+  if (!list.length) {
+    taps[0][0] = 0;
+    taps[0][1] = 1;
+    return { axis: [dir[0], dir[1], 1, 0], taps };
+  }
+
+  const count = Math.min(9, list.length);
 
   for (let i = 0; i < count; i++) {
     const slot = taps[i >> 1];
     const base = (i & 1) * 2;
-    slot[base] = plan.taps[i].offset;
-    slot[base + 1] = plan.taps[i].weight;
+    const item = list[i];
+    slot[base] = safe_nonneg(item?.offset, 0);
+    slot[base + 1] = safe_nonneg(item?.weight, i === 0 ? 1 : 0);
   }
 
   return { axis: [dir[0], dir[1], count, 0], taps };
 }
 
-// Packs a Rust bokeh_plan() into the BokehParams uniform block (camera-pure, time-free).
 export function bokeh_uniforms(plan, width, height) {
-  const w = Math.max(1, width);
-  const h = Math.max(1, height);
+  const w = safe_pos(width, 1);
+  const h = safe_pos(height, 1);
+  const focus_dist = safe_pos(plan?.focus_dist, 10);
+  const aperture = Math.min(2, safe_nonneg(plan?.aperture, 0));
+  const max_coc = Math.min(40, safe_nonneg(plan?.max_coc, 0));
+  const sample_count = Math.min(64, Math.max(16, Math.floor(safe_pos(plan?.sample_count, 32))));
+  const highlight_gain = safe_nonneg(plan?.highlight_gain, 1.6);
+  const near_scale = safe_nonneg(plan?.near_scale, 1.15);
 
   return {
-    lens: [1 / w, 1 / h, plan.focus_dist, plan.aperture],
-    quality: [plan.max_coc, plan.sample_count, plan.highlight_gain, plan.near_scale],
+    lens: [1 / w, 1 / h, focus_dist, aperture],
+    quality: [max_coc, sample_count, highlight_gain, near_scale],
   };
 }

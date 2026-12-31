@@ -24,7 +24,7 @@ const required_exports = [
   "world_fog_reset", "world_fog_step", "world_mantle_step", "world_depth_project",
   "world_effects_ptr", "world_optics_gaussian", "world_optics_bokeh", "world_optics_ptr",
   "world_acoustics_set_master", "world_acoustics_set_region", "world_acoustics_mix",
-  "world_acoustics_ptr",
+  "world_acoustics_ids_ptr", "world_acoustics_ptr",
 ];
 
 function abi_module() {
@@ -83,9 +83,12 @@ async function build_world(profile, env = process.env) {
   if (imports.length) throw new Error(`Unexpected ${profile} world imports: ${JSON.stringify(imports)}`);
 
   const missing = new Set(required_exports);
+  let has_memory = false;
   for (const entry of WebAssembly.Module.exports(module)) {
     if (entry.kind === "function") missing.delete(entry.name);
+    if (entry.kind === "memory" && entry.name === "memory") has_memory = true;
   }
+  if (!has_memory) throw new Error(`Missing ${profile} world memory export`);
   if (missing.size) throw new Error(`Missing ${profile} world exports: ${[...missing].join(", ")}`);
   return binary;
 }

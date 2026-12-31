@@ -103,18 +103,7 @@ const SHADERS = [
     shader: "src/scene/wgsl.generated.js",
     glsl: "src/scene/glsl.generated.js",
   },
-  {
-    source: "src/scene/gaussian.wgsl",
-    name: "gaussian",
-    shader: "src/scene/gaussian_wgsl.generated.js",
-    glsl: "src/scene/gaussian_glsl.generated.js",
-  },
-  {
-    source: "src/scene/bokeh.wgsl",
-    name: "bokeh",
-    shader: "src/scene/bokeh_wgsl.generated.js",
-    glsl: "src/scene/bokeh_glsl.generated.js",
-  },
+  ...OPTICS_SHADERS,
   TERMINAL_SHADER,
   ...PLAYBOOK_SHADERS,
 ];

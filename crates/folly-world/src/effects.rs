@@ -1,11 +1,13 @@
-use crate::{math};
+use core::f64::consts::TAU;
+use crate::math;
 
+const MAX_CLOCK_MS: f64 = 9_007_199_254_740_991.0;
 const MAX_STEP_MS: f64 = 100.0;
 const FOG_REVEAL_MS: f64 = 7000.0;
 const MAX_LINEAR_TAPS: usize = 9;
 
 fn valid_clock(now: f64) -> bool {
-    now.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(&now)
+    now.is_finite() && (0.0..=MAX_CLOCK_MS).contains(&now)
 }
 
 fn clamp01(v: f32) -> f32 {
@@ -32,20 +34,20 @@ impl State {
     pub fn fog_reset(&mut self) {
         self.fog_last = None;
         self.fog_elapsed_ms = 0.0;
+        self.effects_buf = [0.0; 8];
     }
 
     pub fn fog_step(&mut self, now_ms: f64, paused: bool, reduced_motion: bool) -> f32 {
-        if !valid_clock(now_ms) {
-            return (self.fog_elapsed_ms / 1000.0) as f32;
-        }
-        if paused {
-            self.fog_last = None;
-        } else {
-            let dt = self.fog_last.map_or(0.0, |last| {
-                if now_ms > last { (now_ms - last).min(MAX_STEP_MS) } else { 0.0 }
-            });
-            self.fog_last = Some(now_ms);
-            self.fog_elapsed_ms += if reduced_motion { dt * 0.15 } else { dt };
+        if valid_clock(now_ms) {
+            if paused {
+                self.fog_last = None;
+            } else {
+                let dt = self.fog_last.map_or(0.0, |last| {
+                    if now_ms > last { (now_ms - last).min(MAX_STEP_MS) } else { 0.0 }
+                });
+                self.fog_last = Some(now_ms);
+                self.fog_elapsed_ms += if reduced_motion { dt * 0.15 } else { dt };
+            }
         }
 
         let time_s = (self.fog_elapsed_ms / 1000.0) as f32;
@@ -55,11 +57,13 @@ impl State {
             let r = (self.fog_elapsed_ms / FOG_REVEAL_MS).clamp(0.0, 1.0);
             (r * r * (3.0 - 2.0 * r)) as f32
         };
-        let (s, c) = math::sin_cos(time_s * 0.18);
+        let drift_angle = ((self.fog_elapsed_ms * 0.00018) % TAU) as f32;
+        let breath_angle = ((self.fog_elapsed_ms * 0.00045) % TAU) as f32;
+        let (s, c) = math::sin_cos(drift_angle);
         let drift_x = if reduced_motion { 0.0 } else { s * 0.08 };
         let drift_y = if reduced_motion { 0.0 } else { c * 0.05 };
         let density = 0.65 + 0.35 * reveal;
-        let breath = if reduced_motion { 0.5 } else { 0.5 + 0.5 * math::sin_cos(time_s * 0.45).0 };
+        let breath = if reduced_motion { 0.5 } else { 0.5 + 0.5 * math::sin_cos(breath_angle).0 };
 
         self.effects_buf = [time_s, reveal, drift_x, drift_y, density, breath, 0.0, 0.0];
         time_s
@@ -76,8 +80,8 @@ impl State {
         let base_i = if intensity.is_finite() { intensity.clamp(0.0, 2.0) } else { 1.0 };
         let px = if pointer_x.is_finite() { pointer_x.clamp(0.0, 1.0) } else { 0.5 };
         let py = if pointer_y.is_finite() { pointer_y.clamp(0.0, 1.0) } else { 0.5 };
-        let t = if valid_clock(now_ms) { (now_ms / 1000.0) as f32 } else { 0.0 };
-        let pulse = if reduced_motion { 0.5 } else { 0.5 + 0.5 * math::sin_cos(t * 0.7).0 };
+        let angle = if valid_clock(now_ms) { ((now_ms * 0.0007) % TAU) as f32 } else { 0.0 };
+        let pulse = if reduced_motion { 0.5 } else { 0.5 + 0.5 * math::sin_cos(angle).0 };
         let glow = base_i * (0.82 + 0.18 * pulse);
         let warmth = 0.5 + 0.25 * pulse;
         self.effects_buf = [glow, px, py, pulse, warmth, base_i, 0.0, 0.0];
@@ -98,8 +102,7 @@ impl State {
         let inn = clamp01(inner);
         let nx = if pointer_x.is_finite() { (pointer_x.clamp(0.0, 1.0) - 0.5) * 2.0 } else { 0.0 };
         let ny = if pointer_y.is_finite() { (pointer_y.clamp(0.0, 1.0) - 0.5) * 2.0 } else { 0.0 };
-        let motion = if reduced_motion { 0.0 } else { 1.0 };
-        let shift = (d * 0.06).min(pad * 0.5) * motion;
+        let shift = (d * 0.06).min(pad * 0.5);
         let dx = if reduced_motion { 0.0 } else { nx * shift * (1.0 - 0.5 * inn) };
         let dy = if reduced_motion { 0.0 } else { ny * shift * (1.0 - 0.5 * inn) };
         let shadow_x = if reduced_motion { 0.0 } else { -nx * (d * 0.04) };
@@ -191,7 +194,7 @@ impl State {
         self.optics_buf = [0.0; 24];
         let focus = if focus_dist.is_finite() && focus_dist > 0.0 { focus_dist } else { 10.0 };
         let ap = if aperture.is_finite() && aperture >= 0.0 { aperture.min(2.0) } else { 0.0 };
-        let max_coc = if max_blur_px.is_finite() && max_blur_px > 0.0 { max_blur_px.min(40.0) } else { 14.0 };
+        let max_coc = if max_blur_px.is_finite() && max_blur_px >= 0.0 { max_blur_px.min(40.0) } else { 14.0 };
 
         let (samples, res_scale) = match budget_level {
             0 => (64u32, 1.0_f32),
