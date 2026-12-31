@@ -11,6 +11,9 @@
     "check:text-shader": "bun scripts/check_shader.js text",
     "engine:build": "bun scripts/build_engine.js",
     "engine:check": "bun scripts/build_engine.js --check",
+    "world:build": "bun scripts/build_world.js",
+    "world:check": "bun scripts/build_world.js --check",
+    "check:optics-shaders": "bun scripts/check_shader.js optics",
     "glsl:build": "bun scripts/build_glsl.js",
     "glsl:check": "bun scripts/build_glsl.js --check",
     "gpu:compare": "bun scripts/gpu_compare.js",
@@ -18,7 +21,7 @@
     "book:build": "bun scripts/build_book.js",
     "book:check": "bun scripts/check_book.js",
     "lint": "sg scan src && sg test",
-    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/wgsl.js vision/wgsl.js terminal/terminal.wgsl playbooks/plaque/plaque.wgsl spatial/atlas.wgsl transitions/paper_burn.wgsl",
+    "wgsl:check": "bun scripts/check_wgsl_purity.js src gpu/wgsl.js scene/scene.wgsl scene/gaussian.wgsl scene/bokeh.wgsl vision/wgsl.js terminal/terminal.wgsl playbooks/plaque/plaque.wgsl spatial/atlas.wgsl transitions/paper_burn.wgsl",
     "test": "bun test"
   },
   "dependencies": {
@@ -49,6 +52,8 @@
     "./loading": "./src/loading/index.js",
     "./scene": "./src/scene/index.js",
     "./scene/compositor": "./src/scene/compositor.js",
+    "./scene/optics": "./src/scene/optics.js",
+    "./world": "./src/world/index.js",
     "./spatial": "./src/spatial/index.js",
     "./spatial/input": "./src/spatial/input.js",
     "./zones": "./src/zones/index.js",

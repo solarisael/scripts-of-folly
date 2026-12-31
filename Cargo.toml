@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/folly-core", "crates/folly-compiler", "crates/folly-runtime", "crates/folly-engine"]
+members = ["crates/folly-core", "crates/folly-compiler", "crates/folly-runtime", "crates/folly-engine", "crates/folly-world"]
 resolver = "3"
 
 [workspace.package]

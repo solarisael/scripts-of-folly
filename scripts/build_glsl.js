@@ -75,6 +75,13 @@ export const ATLAS_SHADER = {
   glsl: "src/spatial/glsl.generated.js",
 };
 
+export const OPTICS_SHADERS = ["gaussian", "bokeh"].map((name) => ({
+  source: `src/scene/${name}.wgsl`,
+  name,
+  shader: `src/scene/${name}_wgsl.generated.js`,
+  glsl: `src/scene/${name}_glsl.generated.js`,
+}));
+
 export const BURN_SHADER = {
   source: "src/transitions/paper_burn.wgsl", name: "paper_burn",
   shader: "src/transitions/wgsl.generated.js", glsl: "src/transitions/glsl.generated.js",
@@ -91,10 +98,22 @@ const SHADERS = [
     glsl: "src/vision/glsl.generated.js",
   },
   {
-    source: "src/scene/wgsl.js",
-    name: "SCENE_WGSL",
+    source: "src/scene/scene.wgsl",
+    name: "scene",
     shader: "src/scene/wgsl.generated.js",
     glsl: "src/scene/glsl.generated.js",
+  },
+  {
+    source: "src/scene/gaussian.wgsl",
+    name: "gaussian",
+    shader: "src/scene/gaussian_wgsl.generated.js",
+    glsl: "src/scene/gaussian_glsl.generated.js",
+  },
+  {
+    source: "src/scene/bokeh.wgsl",
+    name: "bokeh",
+    shader: "src/scene/bokeh_wgsl.generated.js",
+    glsl: "src/scene/bokeh_glsl.generated.js",
   },
   TERMINAL_SHADER,
   ...PLAYBOOK_SHADERS,

@@ -1,4 +1,3 @@
-export const SCENE_WGSL = /* wgsl */ `
 struct Plane {
   frame: vec4f,
   rect: vec4f,
@@ -8,10 +7,12 @@ struct Plane {
 @group(0) @binding(1) var backdrop: texture_2d<f32>;
 @group(0) @binding(2) var image: texture_2d<f32>;
 @group(0) @binding(3) var image_sampler: sampler;
+
 struct Vertex {
   @builtin(position) position: vec4f,
   @location(0) uv: vec2f,
 };
+
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> Vertex {
   let x = f32((index << 1u) & 2u);
   let y = f32(index & 2u);
@@ -20,10 +21,12 @@ struct Vertex {
   out.uv = vec2f(x, y);
   return out;
 }
+
 fn read_backdrop(uv: vec2f) -> vec4f {
   let half_pixel = 0.5 / vec2f(textureDimensions(backdrop));
   return textureSampleLevel(backdrop, image_sampler, clamp(uv, half_pixel, 1.0 - half_pixel), 0.0);
 }
+
 fn filtered(uv: vec2f) -> vec4f {
   var sum = vec4f(0.0);
   var weight_sum = 0.0;
@@ -36,6 +39,7 @@ fn filtered(uv: vec2f) -> vec4f {
   }
   return sum / weight_sum;
 }
+
 @fragment fn fs_main(in: Vertex) -> @location(0) vec4f {
   let mode = plane.frame.z;
   var background = read_backdrop(in.uv);
@@ -72,4 +76,3 @@ fn filtered(uv: vec2f) -> vec4f {
   let foreground = textureSampleLevel(image, image_sampler, local, 0.0) * plane.effect.x;
   return foreground + background * (1.0 - foreground.a);
 }
-`;
