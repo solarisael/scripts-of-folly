@@ -82,7 +82,8 @@
     "./pretext/atlas": "./src/pretext/atlas_packer.js",
     "./terminal/wasm": "./src/terminal/wasm.js",
     "./vision/wasm": "./src/vision/wasm.js",
-    "./pretext/wasm": "./src/pretext/wasm.js"
+    "./pretext/wasm": "./src/pretext/wasm.js",
+    "./spatial/wasm": "./src/spatial/wasm.js"
   },
   "files": [
     "src",

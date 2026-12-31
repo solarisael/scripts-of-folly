@@ -8,6 +8,7 @@ members = [
   "crates/folly-pretext",
   "crates/folly-terminal",
   "crates/folly-vision",
+  "crates/folly-spatial",
 ]
 resolver = "3"
 

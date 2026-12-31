@@ -74,6 +74,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "folly-spatial"
+version = "0.1.0"
+dependencies = [
+ "dlmalloc",
+ "spin",
+]
+
+[[package]]
 name = "folly-terminal"
 version = "0.1.0"
 dependencies = [

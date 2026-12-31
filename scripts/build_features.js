@@ -63,6 +63,26 @@ const FEATURES = [
       "vision_aspect_cover", "vision_cover_ptr",
     ],
   },
+  {
+    pkg: "folly-spatial",
+    wasm_name: "folly_spatial.wasm",
+    out_dir: join(root, "src/spatial"),
+    crate_src: "crates/folly-spatial/src",
+    limit: 32_000,
+    groups: ["SPATIAL_CONSTELLATION", "SPATIAL_MOTH", "SPATIAL_CRUMB"],
+    exports: [
+      "spatial_zoom_plan", "spatial_zoom_eval", "spatial_zoom_ptr", "spatial_clamp_camera",
+      "spatial_depth_share", "spatial_label_share",
+      "spatial_labels_reset", "spatial_labels_add_obstacle", "spatial_labels_add_candidate",
+      "spatial_labels_solve", "spatial_labels_out_ptr",
+      "spatial_moths_seed", "spatial_moths_rebind", "spatial_moths_visible", "spatial_moths_ptr",
+      "spatial_lettering_assembly_duration", "spatial_lettering_canvas_span", "spatial_u32_out_ptr",
+      "spatial_rgba_alloc", "spatial_hull_build", "spatial_hull_slot", "spatial_f64_out_ptr",
+      "spatial_breath_at", "spatial_gather_at",
+      "spatial_crumbs_cut", "spatial_crumbs_step",
+      "spatial_crumbs_pos_ptr", "spatial_crumbs_col_ptr", "spatial_crumbs_total",
+    ],
+  },
 ];
 
 function abi_module(feature) {
